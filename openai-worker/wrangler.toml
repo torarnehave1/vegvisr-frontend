@@ -18,8 +18,8 @@ binding = "DB"
 database_name = "vegvisr_org"
 database_id = "507d1efd-1dda-45ef-971f-52d2c8e8afe8"
 
-# The whisper-1 switch. whisper-1 shuts down 26 Feb 2027. Uncomment to send every caller that
-# still asks for whisper-1 (json/text output) to gpt-transcribe instead — no app needs changing.
-# Requests for srt / vtt / verbose_json stay on whisper-1, since only it has timestamps.
-[vars]
-TRANSCRIBE_WHISPER1_AS = "gpt-transcribe"
+# The whisper-1 switch (TRANSCRIBE_WHISPER1_AS = "gpt-transcribe") moves whisper-1 json/text requests
+# to gpt-transcribe; srt / vtt / verbose_json stay on whisper-1. Set it as a DASHBOARD variable.
+# Do NOT add a [vars] block here: OPENAI_API_KEY and ENCRYPTION_MASTER_KEY are plain dashboard
+# variables, and a deploy with [vars] deletes them (outage 2026-11-30 20:35-20:36 UTC, version
+# 2b45d114, rolled back to 2f09a3a1).
