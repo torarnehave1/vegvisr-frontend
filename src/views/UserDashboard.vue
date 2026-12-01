@@ -148,140 +148,16 @@
           </div>
         </div>
 
-        <!-- AI Provider API Keys Section -->
+        <!-- AI Provider API Keys: moved to vegr.ai "My keys" (architect, 2026-12-01). Same storage
+             (user-keys-worker, user_api_keys); the administrator manages access there too. -->
         <div class="mb-3 mt-4">
-          <label class="form-label"><strong>🔑 AI Provider API Keys:</strong></label>
-          <div class="form-text text-start mb-3">
-            Add your own API keys to use your personal accounts with AI providers. Your keys are encrypted and stored securely.
+          <label class="form-label"><strong>AI Provider API Keys</strong></label>
+          <div class="form-text text-start mb-2">
+            Your API keys are now managed in VEGR.AI under "My keys". Keys you saved here are still there.
           </div>
-
-          <!-- Existing Keys List -->
-          <div v-if="userApiKeys.length > 0" class="mb-3">
-            <div class="list-group">
-              <div
-                v-for="key in userApiKeys"
-                :key="key.provider"
-                class="list-group-item d-flex justify-content-between align-items-center"
-              >
-                <div>
-                  <strong>{{ providerDisplayName(key.provider) }}</strong>
-                  <small class="text-muted d-block">
-                    {{ key.key_name || key.provider + ' API Key' }}
-                  </small>
-                  <small class="text-muted">
-                    Last used: {{ key.last_used ? new Date(key.last_used).toLocaleDateString() : 'Never' }}
-                  </small>
-                </div>
-                <div>
-                  <span
-                    :class="['badge', key.enabled ? 'bg-success' : 'bg-secondary']"
-                    class="me-2"
-                  >
-                    {{ key.enabled ? 'Active' : 'Disabled' }}
-                  </span>
-                  <button
-                    @click="deleteApiKey(key.provider)"
-                    class="btn btn-outline-danger btn-sm"
-                    :disabled="isDeletingKey"
-                  >
-                    <i class="fas fa-trash"></i>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div v-else class="alert alert-info">
-            <i class="fas fa-info-circle me-2"></i>
-            No API keys configured. Add your first API key below to use your own AI provider accounts.
-          </div>
-
-          <!-- Add New Key Form -->
-          <div v-if="showAddApiKey" class="card mt-3">
-            <div class="card-body">
-              <h6>Add New API Key</h6>
-
-              <div class="mb-3">
-                <label class="form-label">Provider</label>
-                <select
-                  class="form-select"
-                  v-model="newApiKey.provider"
-                >
-                  <option value="">Select a provider...</option>
-                  <option value="openai">OpenAI (GPT, DALL-E, Whisper)</option>
-                  <option value="anthropic">Anthropic (Claude)</option>
-                  <option value="grok">xAI (Grok)</option>
-                  <option value="perplexity">Perplexity</option>
-                  <option value="google">Google (Gemini)</option>
-                </select>
-              </div>
-
-              <div class="mb-3">
-                <label class="form-label">API Key</label>
-                <input
-                  type="password"
-                  class="form-control"
-                  v-model="newApiKey.apiKey"
-                  placeholder="sk-proj-... or your provider's API key"
-                  autocomplete="off"
-                />
-                <small class="form-text text-muted">
-                  Your key is encrypted before storage. We never log or expose plaintext keys.
-                </small>
-              </div>
-
-              <div class="mb-3">
-                <label class="form-label">Display Name (Optional)</label>
-                <input
-                  type="text"
-                  class="form-control"
-                  v-model="newApiKey.displayName"
-                  placeholder="e.g., My Personal OpenAI Key"
-                />
-              </div>
-
-              <div class="d-flex gap-2">
-                <button
-                  @click="saveApiKey"
-                  class="btn btn-primary"
-                  :disabled="!newApiKey.provider || !newApiKey.apiKey || isSavingApiKey"
-                >
-                  <span v-if="isSavingApiKey">
-                    <i class="fas fa-spinner fa-spin me-1"></i>
-                    Saving...
-                  </span>
-                  <span v-else>
-                    <i class="fas fa-save me-1"></i>
-                    Save API Key
-                  </span>
-                </button>
-                <button
-                  @click="cancelAddApiKey"
-                  class="btn btn-outline-secondary"
-                  :disabled="isSavingApiKey"
-                >
-                  Cancel
-                </button>
-              </div>
-
-              <div v-if="apiKeyMessage" class="mt-3">
-                <div
-                  :class="['alert', apiKeyMessage.type === 'success' ? 'alert-success' : 'alert-danger']"
-                >
-                  {{ apiKeyMessage.text }}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <button
-            v-if="!showAddApiKey"
-            @click="showAddApiKey = true"
-            class="btn btn-outline-primary btn-sm mt-2"
-          >
-            <i class="fas fa-plus me-1"></i>
-            Add API Key
-          </button>
+          <a href="https://vegr.ai/?view=keys" target="_blank" rel="noopener" class="btn btn-outline-primary btn-sm">
+            Open My keys in VEGR.AI
+          </a>
         </div>
 
         <div v-if="hasBrandingAccess" class="mt-4">
@@ -1101,7 +977,6 @@ export default {
     this.waitForStore()
     this.fetchUserData() // Fetch user data on mount
     this.newMystmkraUserId = ''
-    this.loadUserApiKeys() // Load user's API keys
 
     // Load affiliate stats for Superadmins
     if (this.userRole === 'Superadmin') {
