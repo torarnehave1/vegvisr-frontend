@@ -9,7 +9,8 @@
  *     NOT switched on in slice 1. This file only stores and lists grants.
  *
  * Only a Superadmin (config.Role = 'Superadmin', found from the X-API-Token session token) may read
- * or change grants. A Superadmin is always allowed every provider; no row is needed for them.
+ * or change grants. A Superadmin is treated like every other user (architect, 2026-12-01): no grant,
+ * no access. Only managing grants (this panel) needs the Superadmin role.
  *
  * The decrypted key never leaves this worker through these routes: the panel can write, replace and
  * delete a key, and sees only when it was saved and last used.
