@@ -15,7 +15,7 @@
  * The decrypted key never leaves this worker through these routes: the panel can write, replace and
  * delete a key, and sees only when it was saved and last used.
  */
-import { storeUserApiKey, deleteUserApiKey } from './utils/secretsManager.js'
+import { storeUserApiKey, deleteUserApiKey, getUserApiKey } from './utils/secretsManager.js'
 
 // The providers the Access panel grants. `google` is the user_api_keys name for Gemini. Kimi runs on
 // Cloudflare's model catalog (env.AI) with no key of its own, so it can only be 'platform'.
@@ -40,7 +40,59 @@ async function ensureSchema(env) {
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (user_id, provider)
     )`).run()
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS access_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_by TEXT,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`).run()
   schemaReady = true
+}
+
+/** Is the access check switched on? Off until the Superadmin turns it on in the panel (slice 2). */
+export async function isEnforced(env) {
+  await ensureSchema(env)
+  const row = await env.DB.prepare("SELECT value FROM access_settings WHERE key = 'enforced'").first()
+  return row?.value === '1'
+}
+
+/** PUT /admin/settings { enforced } — the on/off switch for the access check. */
+export async function putSettings(env, admin, body) {
+  await ensureSchema(env)
+  if (typeof body.enforced !== 'boolean') return { status: 400, body: { error: 'enforced must be true or false' } }
+  await env.DB.prepare(`
+    INSERT INTO access_settings (key, value, updated_by) VALUES ('enforced', ?1, ?2)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
+    .bind(body.enforced ? '1' : '0', admin.email || admin.userId).run()
+  return { status: 200, body: { success: true, enforced: body.enforced } }
+}
+
+/**
+ * GET /access/check?userId=&provider= — SERVICE BINDING ONLY (agent-worker, before each call).
+ * Answers whether the user may use the provider, the daily limit, and — when the grant says the
+ * user's assigned key pays — that key, decrypted. This is the only place an assigned key leaves the
+ * worker, and only over a binding (hostname not routable from the internet).
+ */
+export async function checkAccess(env, userId, provider) {
+  await ensureSchema(env)
+  const enforced = await isEnforced(env)
+  const g = await env.DB.prepare(
+    'SELECT allowed, key_source, daily_limit_usd FROM provider_access WHERE user_id = ?1 AND provider = ?2 LIMIT 1',
+  ).bind(userId, provider).first()
+  const allowed = Boolean(g && g.allowed)
+  const out = {
+    enforced, granted: allowed, keySource: g?.key_source || null,
+    dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : null, apiKey: null, keyMissing: false,
+  }
+  if (allowed && g.key_source === 'assigned') {
+    try {
+      out.apiKey = await getUserApiKey(env, userId, provider)
+    } catch {
+      out.keyMissing = true
+    }
+  }
+  return out
 }
 
 /** The Superadmin behind X-API-Token, or a ready error response. */
@@ -73,6 +125,7 @@ export async function listAccess(env) {
                     WHERE provider IN ('anthropic','openai','grok','google','perplexity')`).all(),
   ])
   return {
+    enforced: await isEnforced(env),
     providers: ACCESS_PROVIDERS,
     users: (users.results || []).map((u) => ({
       userId: u.user_id, email: u.email, name: u.display_name || null, role: u.Role || null,
@@ -172,6 +225,7 @@ export async function myAccess(env, userId) {
                     AND provider IN ('anthropic','openai','grok','google','perplexity')`).bind(userId).all(),
   ])
   return {
+    enforced: await isEnforced(env),
     providers: ACCESS_PROVIDERS,
     grants: (grants.results || []).map((g) => ({
       provider: g.provider, allowed: Boolean(g.allowed), keySource: g.key_source, dailyLimitUsd: g.daily_limit_usd,
