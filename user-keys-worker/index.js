@@ -23,6 +23,7 @@
  */
 
 import { storeUserApiKey, getUserApiKey, deleteUserApiKey, listUserApiKeys } from './src/utils/secretsManager.js'
+import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned } from './src/access.js'
 
 // CORS configuration (matches api-worker and anthropic-worker)
 const CORS_HEADERS = {
@@ -161,8 +162,10 @@ export default {
         if (!caller.ok) return caller.response
         const userId = caller.userId
 
-        // Get keys from D1
-        const keys = await listUserApiKeys(env, userId)
+        // Get keys from D1. A key a Superadmin assigned to this user (Access panel) is not shown
+        // to the user themselves — only to the binding callers and the panel.
+        const all = await listUserApiKeys(env, userId)
+        const keys = caller.viaBinding ? all : hideAssigned(all)
 
         return jsonResponse({
           userId,
@@ -239,6 +242,30 @@ export default {
           message: 'API key deleted successfully',
           provider
         })
+      }
+
+      // Access panel (vegr.ai), Superadmin only — see src/access.js.
+      //   GET    /admin/access                          users, grants, key dates
+      //   PUT    /admin/access                          { userId, provider, allowed, keySource, dailyLimitUsd }
+      //   PUT    /admin/user-api-keys                   { userId, provider, apiKey }
+      //   DELETE /admin/user-api-keys/:provider?userId=
+      if (path === '/admin/access' || path.startsWith('/admin/user-api-keys')) {
+        const admin = await resolveSuperadmin(request, env, jsonResponse)
+        if (!admin.ok) return admin.response
+        if (path === '/admin/access' && request.method === 'GET') return jsonResponse(await listAccess(env))
+        if (path === '/admin/access' && request.method === 'PUT') {
+          const r = await putAccess(env, admin, await request.json())
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/admin/user-api-keys' && request.method === 'PUT') {
+          const r = await putAssignedKey(env, admin, await request.json())
+          return jsonResponse(r.body, r.status)
+        }
+        if (path.startsWith('/admin/user-api-keys/') && request.method === 'DELETE') {
+          const provider = decodeURIComponent(path.split('/')[3] || '').toLowerCase()
+          const r = await deleteAssignedKey(env, (url.searchParams.get('userId') || '').trim(), provider)
+          return jsonResponse(r.body, r.status)
+        }
       }
 
       // 404 - Route not found
