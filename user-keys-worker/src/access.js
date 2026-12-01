@@ -19,7 +19,9 @@ import { storeUserApiKey, deleteUserApiKey } from './utils/secretsManager.js'
 
 // The providers the Access panel grants. `google` is the user_api_keys name for Gemini. Kimi runs on
 // Cloudflare's model catalog (env.AI) with no key of its own, so it can only be 'platform'.
-export const ACCESS_PROVIDERS = ['anthropic', 'openai', 'grok', 'google', 'kimi']
+// Perplexity added 2026-12-01 when the panel replaced the dashboard's key section (it had a Perplexity key option).
+export const ACCESS_PROVIDERS = ['anthropic', 'openai', 'grok', 'google', 'perplexity', 'kimi']
+export const KEY_PROVIDERS = ACCESS_PROVIDERS.filter((p) => p !== 'kimi')
 const KEYLESS = new Set(['kimi'])
 const ASSIGNED_PREFIX = 'assigned:'
 
@@ -68,7 +70,7 @@ export async function listAccess(env) {
     env.DB.prepare(`SELECT user_id, provider, allowed, key_source, daily_limit_usd, granted_by, updated_at
                     FROM provider_access`).all(),
     env.DB.prepare(`SELECT user_id, provider, display_name, updated_at, last_used FROM user_api_keys
-                    WHERE provider IN ('anthropic','openai','grok','google')`).all(),
+                    WHERE provider IN ('anthropic','openai','grok','google','perplexity')`).all(),
   ])
   return {
     providers: ACCESS_PROVIDERS,
@@ -133,7 +135,7 @@ export async function putAssignedKey(env, admin, body) {
   const apiKey = String(body.apiKey || '').trim()
   if (!userId || !apiKey) return { status: 400, body: { error: 'userId and apiKey are required' } }
   if (!ACCESS_PROVIDERS.includes(provider) || KEYLESS.has(provider)) {
-    return { status: 400, body: { error: 'provider must be one of: anthropic, openai, grok, google' } }
+    return { status: 400, body: { error: `provider must be one of: ${KEY_PROVIDERS.join(', ')}` } }
   }
   if (!(await userExists(env, userId))) return { status: 404, body: { error: `No user with id ${userId}` } }
   await storeUserApiKey(env, userId, provider, apiKey, {
@@ -148,4 +150,34 @@ export async function deleteAssignedKey(env, userId, provider) {
   if (!userId || !provider) return { status: 400, body: { error: 'userId and provider are required' } }
   await deleteUserApiKey(env, userId, provider)
   return { status: 200, body: { success: true, userId, provider } }
+}
+
+/** Is this user's key for this provider one a Superadmin assigned? The user may not change or delete it. */
+export async function isAssignedKey(env, userId, provider) {
+  const row = await env.DB.prepare('SELECT display_name FROM user_api_keys WHERE user_id = ?1 AND provider = ?2 LIMIT 1')
+    .bind(userId, String(provider || '').toLowerCase()).first()
+  return Boolean(row && isAssigned(row.display_name))
+}
+
+/**
+ * GET /access/me — the signed-in user's own view ("My keys" in vegr.ai): their grants, read-only, and
+ * their keys. A key the Superadmin assigned shows only that it exists (assigned: true), never its
+ * dates or name; the user's own keys show when they were saved and last used.
+ */
+export async function myAccess(env, userId) {
+  await ensureSchema(env)
+  const [grants, keys] = await Promise.all([
+    env.DB.prepare(`SELECT provider, allowed, key_source, daily_limit_usd FROM provider_access WHERE user_id = ?1`).bind(userId).all(),
+    env.DB.prepare(`SELECT provider, display_name, updated_at, last_used FROM user_api_keys WHERE user_id = ?1
+                    AND provider IN ('anthropic','openai','grok','google','perplexity')`).bind(userId).all(),
+  ])
+  return {
+    providers: ACCESS_PROVIDERS,
+    grants: (grants.results || []).map((g) => ({
+      provider: g.provider, allowed: Boolean(g.allowed), keySource: g.key_source, dailyLimitUsd: g.daily_limit_usd,
+    })),
+    keys: (keys.results || []).map((k) => isAssigned(k.display_name)
+      ? { provider: k.provider, assigned: true, updatedAt: null, lastUsed: null }
+      : { provider: k.provider, assigned: false, updatedAt: k.updated_at, lastUsed: k.last_used }),
+  }
 }

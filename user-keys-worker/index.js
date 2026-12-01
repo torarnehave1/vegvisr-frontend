@@ -23,7 +23,7 @@
  */
 
 import { storeUserApiKey, getUserApiKey, deleteUserApiKey, listUserApiKeys } from './src/utils/secretsManager.js'
-import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned } from './src/access.js'
+import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess } from './src/access.js'
 
 // CORS configuration (matches api-worker and anthropic-worker)
 const CORS_HEADERS = {
@@ -146,6 +146,11 @@ export default {
           return jsonResponse({ error: 'Mailbox passwords can only be set through the agent (set_mailbox_password).' }, 403)
         }
 
+        // A key the Superadmin assigned in the Access panel is not the user's to replace.
+        if (!caller.viaBinding && await isAssignedKey(env, userId, lowered)) {
+          return jsonResponse({ error: 'This key was set by the administrator and cannot be changed here.' }, 403)
+        }
+
         // Store encrypted key in D1 (includes metadata)
         await storeUserApiKey(env, userId, provider, apiKey, metadata || {})
 
@@ -234,6 +239,10 @@ export default {
           return jsonResponse({ error: 'Missing provider' }, 400)
         }
 
+        if (!caller.viaBinding && await isAssignedKey(env, userId, provider)) {
+          return jsonResponse({ error: 'This key was set by the administrator and cannot be deleted here.' }, 403)
+        }
+
         // Delete from D1
         await deleteUserApiKey(env, userId, provider)
 
@@ -242,6 +251,14 @@ export default {
           message: 'API key deleted successfully',
           provider
         })
+      }
+
+      // GET /access/me — any signed-in user: own grants and keys ("My keys" in vegr.ai).
+      if (path === '/access/me' && request.method === 'GET') {
+        const caller = await resolveCaller(request, env, null)
+        if (!caller.ok) return caller.response
+        if (caller.viaBinding) return jsonResponse({ error: 'Use X-API-Token' }, 400)
+        return jsonResponse(await myAccess(env, caller.userId))
       }
 
       // Access panel (vegr.ai), Superadmin only — see src/access.js.
