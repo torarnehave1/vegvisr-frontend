@@ -85,12 +85,15 @@ async function getUserApiKey(env, userId, provider) {
   }
 }
 
-async function getGeminiApiKeyForUser(env, userId) {
+// userOnly (2026-12-02): vegr.ai's chat sends X-Require-User-Key: 1 — access there follows the user's
+// own key (or one an administrator gave them), so the platform key must never pay for it.
+async function getGeminiApiKeyForUser(env, userId, { userOnly = false } = {}) {
   const providers = ['google', 'gemini']
   for (const provider of providers) {
     const key = await getUserApiKey(env, userId, provider)
     if (key) return key
   }
+  if (userOnly) return null
   return env.GOOGLE_GEMINI_API_KEY || env.GEMINI_API_KEY || null
 }
 
@@ -325,13 +328,14 @@ async function processGeminiChat(body, env, corsHeaders) {
     })
   }
 
-  const geminiKey = await getGeminiApiKeyForUser(env, resolvedUserId)
+  const userOnly = request.headers.get('X-Require-User-Key') === '1'
+  const geminiKey = await getGeminiApiKeyForUser(env, resolvedUserId, { userOnly })
 
   if (!geminiKey) {
     return new Response(JSON.stringify({
       error: 'Google Gemini API key not configured for this user. Please add a Gemini/Google key.'
     }), {
-      status: 401,
+      status: userOnly ? 403 : 401,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
     })
   }

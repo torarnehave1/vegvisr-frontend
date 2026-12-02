@@ -408,6 +408,15 @@ export default {
             apiKey = await getUserApiKey(userId, 'grok', env)
           }
 
+          // vegr.ai's chat sends X-Require-User-Key: 1 (2026-12-02): access there follows the user's own
+          // key (or one an administrator gave them), so the platform key must never pay for it.
+          if (!apiKey && request.headers.get('X-Require-User-Key') === '1') {
+            return new Response(JSON.stringify({ error: 'No Grok key for this user. Save one under My keys in vegr.ai.' }), {
+              status: 403,
+              headers: corsHeaders
+            })
+          }
+
           // Fallback to environment variable if no user key
           if (!apiKey) {
             apiKey = env.GROK_API_KEY
