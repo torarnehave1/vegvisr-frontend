@@ -23,7 +23,7 @@
  */
 
 import { storeUserApiKey, getUserApiKey, deleteUserApiKey, listUserApiKeys } from './src/utils/secretsManager.js'
-import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, putSettings, checkAccess, ACCESS_PROVIDERS } from './src/access.js'
+import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, checkAccess, logKeyEvent, emailOf, ACCESS_PROVIDERS } from './src/access.js'
 
 // CORS configuration (matches api-worker and anthropic-worker)
 const CORS_HEADERS = {
@@ -153,6 +153,9 @@ export default {
 
         // Store encrypted key in D1 (includes metadata)
         await storeUserApiKey(env, userId, provider, apiKey, metadata || {})
+        if (!isMailbox) {
+          await logKeyEvent(env, userId, lowered, 'user_saved', caller.viaBinding ? 'agent-worker' : await emailOf(env, userId))
+        }
 
         return jsonResponse({
           success: true,
@@ -245,6 +248,9 @@ export default {
 
         // Delete from D1
         await deleteUserApiKey(env, userId, provider)
+        if (!provider.toLowerCase().startsWith('imap:')) {
+          await logKeyEvent(env, userId, provider, 'user_deleted', caller.viaBinding ? 'agent-worker' : await emailOf(env, userId))
+        }
 
         return jsonResponse({
           success: true,
@@ -274,19 +280,15 @@ export default {
 
       // Access panel (vegr.ai), Superadmin only — see src/access.js.
       //   GET    /admin/access                          users, grants, key dates
-      //   PUT    /admin/access                          { userId, provider, allowed, keySource, dailyLimitUsd }
+      //   PUT    /admin/access                          { userId, provider, dailyLimitUsd }
       //   PUT    /admin/user-api-keys                   { userId, provider, apiKey }
       //   DELETE /admin/user-api-keys/:provider?userId=
-      if (path === '/admin/access' || path === '/admin/settings' || path.startsWith('/admin/user-api-keys')) {
+      if (path === '/admin/access' || path.startsWith('/admin/user-api-keys')) {
         const admin = await resolveSuperadmin(request, env, jsonResponse)
         if (!admin.ok) return admin.response
         if (path === '/admin/access' && request.method === 'GET') return jsonResponse(await listAccess(env))
         if (path === '/admin/access' && request.method === 'PUT') {
           const r = await putAccess(env, admin, await request.json())
-          return jsonResponse(r.body, r.status)
-        }
-        if (path === '/admin/settings' && request.method === 'PUT') {
-          const r = await putSettings(env, admin, await request.json())
           return jsonResponse(r.body, r.status)
         }
         if (path === '/admin/user-api-keys' && request.method === 'PUT') {
@@ -295,7 +297,7 @@ export default {
         }
         if (path.startsWith('/admin/user-api-keys/') && request.method === 'DELETE') {
           const provider = decodeURIComponent(path.split('/')[3] || '').toLowerCase()
-          const r = await deleteAssignedKey(env, (url.searchParams.get('userId') || '').trim(), provider)
+          const r = await deleteAssignedKey(env, admin, (url.searchParams.get('userId') || '').trim(), provider)
           return jsonResponse(r.body, r.status)
         }
       }

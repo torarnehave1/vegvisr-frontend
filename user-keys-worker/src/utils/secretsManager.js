@@ -80,7 +80,8 @@ export async function storeUserApiKey(env, userId, provider, plaintextApiKey, me
         encrypted_key = excluded.encrypted_key,
         key_name = excluded.key_name,
         display_name = excluded.display_name,
-        updated_at = CURRENT_TIMESTAMP
+        updated_at = CURRENT_TIMESTAMP,
+        last_used = NULL
     `).bind(userId, provider, encryptedApiKey, keyName, displayName).run()
 
     if (!result.success) {

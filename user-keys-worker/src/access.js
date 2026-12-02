@@ -1,5 +1,13 @@
 /**
- * Access grants: which user may use which AI provider, which key pays, and how much a day.
+ * Access in vegr.ai's chat, by KEY (architect, 2026-12-02 — replaces the grant + on/off switch model of
+ * 2026-12-01): a user may use a provider when a key for that provider exists under that user —
+ *   - a USER key, saved by the user under "My keys", or
+ *   - an ADMIN key, saved for the user by a Superadmin in Access (display_name 'assigned:<admin>').
+ * No key, no access. The platform's own keys never pay for vegr.ai's chat any more, and there is no
+ * switch. Every save and delete of a key is written to api_key_events, so who gave whom a key, and
+ * when, can be traced. provider_access now only carries an optional daily limit per user/provider.
+ *
+ * History (2026-12-01): grants per provider, paid by 'platform' or 'assigned', enforced by a switch.
  *
  * Added 2026-12-01 (slice 1 of the vegr.ai Access panel). The architect's decisions:
  *   - grants are per PROVIDER, not per model;
@@ -47,47 +55,79 @@ async function ensureSchema(env) {
       updated_by TEXT,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )`).run()
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS api_key_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      action TEXT NOT NULL,
+      actor TEXT,
+      at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`).run()
   schemaReady = true
 }
 
-/** Is the access check switched on? Off until the Superadmin turns it on in the panel (slice 2). */
-export async function isEnforced(env) {
-  await ensureSchema(env)
-  const row = await env.DB.prepare("SELECT value FROM access_settings WHERE key = 'enforced'").first()
-  return row?.value === '1'
+/**
+ * Record a key change. action: 'user_saved' | 'user_deleted' | 'admin_assigned' | 'admin_removed'.
+ * actor: the e-mail (or user id) of whoever made the change. Never throws: a failed log line must
+ * not undo a saved key, but it is logged to the console.
+ */
+export async function logKeyEvent(env, userId, provider, action, actor) {
+  try {
+    await ensureSchema(env)
+    await env.DB.prepare('INSERT INTO api_key_events (user_id, provider, action, actor) VALUES (?1, ?2, ?3, ?4)')
+      .bind(userId, String(provider).toLowerCase(), action, actor || null).run()
+  } catch (e) {
+    console.error('[access] key event not logged', action, provider, e?.message || e)
+  }
 }
 
-/** PUT /admin/settings { enforced } — the on/off switch for the access check. */
-export async function putSettings(env, admin, body) {
-  await ensureSchema(env)
-  if (typeof body.enforced !== 'boolean') return { status: 400, body: { error: 'enforced must be true or false' } }
-  await env.DB.prepare(`
-    INSERT INTO access_settings (key, value, updated_by) VALUES ('enforced', ?1, ?2)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
-    .bind(body.enforced ? '1' : '0', admin.email || admin.userId).run()
-  return { status: 200, body: { success: true, enforced: body.enforced } }
+/** The e-mail for a user id, for the event log. */
+export async function emailOf(env, userId) {
+  const row = await env.DB.prepare('SELECT email FROM config WHERE user_id = ?1 LIMIT 1').bind(userId).first()
+  return row?.email || userId
+}
+
+// Gemini keys are saved as 'google'; gemini-worker also reads 'gemini'.
+const KEY_NAMES = { google: ['google', 'gemini'] }
+const keyNamesOf = (provider) => KEY_NAMES[provider] || [provider]
+
+/** The user's key row for a provider (any of its stored names), or null. */
+async function keyRow(env, userId, provider) {
+  for (const name of keyNamesOf(provider)) {
+    const row = await env.DB.prepare(
+      'SELECT provider, display_name FROM user_api_keys WHERE user_id = ?1 AND provider = ?2 AND enabled = 1 LIMIT 1',
+    ).bind(userId, name).first()
+    if (row) return row
+  }
+  return null
 }
 
 /**
  * GET /access/check?userId=&provider= — SERVICE BINDING ONLY (agent-worker, before each call).
- * Answers whether the user may use the provider, the daily limit, and — when the grant says the
- * user's assigned key pays — that key, decrypted. This is the only place an assigned key leaves the
- * worker, and only over a binding (hostname not routable from the internet).
+ * granted = a key for this provider exists under this user (user key or admin key). For Anthropic the
+ * key is returned decrypted, because agent-worker calls Anthropic itself; the other providers' workers
+ * decrypt the user's key themselves from the userId. Kimi has no key, so it is never granted.
+ * `enforced` is always true: kept so an agent-worker from before 2026-12-02 reads this answer right.
  */
 export async function checkAccess(env, userId, provider) {
   await ensureSchema(env)
-  const enforced = await isEnforced(env)
   const g = await env.DB.prepare(
-    'SELECT allowed, key_source, daily_limit_usd FROM provider_access WHERE user_id = ?1 AND provider = ?2 LIMIT 1',
+    'SELECT daily_limit_usd FROM provider_access WHERE user_id = ?1 AND provider = ?2 LIMIT 1',
   ).bind(userId, provider).first()
-  const allowed = Boolean(g && g.allowed)
+  const row = KEYLESS.has(provider) ? null : await keyRow(env, userId, provider)
   const out = {
-    enforced, granted: allowed, keySource: g?.key_source || null,
-    dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : null, apiKey: null, keyMissing: false,
+    enforced: true,
+    granted: Boolean(row),
+    source: row ? (isAssigned(row.display_name) ? 'admin' : 'user') : null,
+    keySource: row ? 'assigned' : null,
+    dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : null,
+    apiKey: null,
+    keyMissing: false,
   }
-  if (allowed && g.key_source === 'assigned') {
+  if (row && provider === 'anthropic') {
     try {
-      out.apiKey = await getUserApiKey(env, userId, provider)
+      out.apiKey = await getUserApiKey(env, userId, row.provider)
     } catch {
       out.keyMissing = true
     }
@@ -116,16 +156,17 @@ export const hideAssigned = (keys) => keys.filter((k) => !isAssigned(k.displayNa
 /** GET /admin/access — every user, every grant, and every assigned key's dates (never the key). */
 export async function listAccess(env) {
   await ensureSchema(env)
-  const [users, grants, keys] = await Promise.all([
+  const [users, grants, keys, events] = await Promise.all([
     env.DB.prepare(`SELECT user_id, email, display_name, Role FROM config
                     WHERE user_id IS NOT NULL AND email IS NOT NULL ORDER BY lower(email)`).all(),
     env.DB.prepare(`SELECT user_id, provider, allowed, key_source, daily_limit_usd, granted_by, updated_at
                     FROM provider_access`).all(),
     env.DB.prepare(`SELECT user_id, provider, display_name, updated_at, last_used FROM user_api_keys
                     WHERE provider IN ('anthropic','openai','grok','google','perplexity')`).all(),
+    env.DB.prepare(`SELECT e.user_id, c.email, e.provider, e.action, e.actor, e.at FROM api_key_events e
+                    LEFT JOIN config c ON c.user_id = e.user_id ORDER BY e.id DESC LIMIT 200`).all(),
   ])
   return {
-    enforced: await isEnforced(env),
     providers: ACCESS_PROVIDERS,
     users: (users.results || []).map((u) => ({
       userId: u.user_id, email: u.email, name: u.display_name || null, role: u.Role || null,
@@ -137,7 +178,12 @@ export async function listAccess(env) {
     // Both kinds of key: one the Superadmin assigned, and one the user saved themselves (UserDashboard).
     keys: (keys.results || []).map((k) => ({
       userId: k.user_id, provider: k.provider, assigned: isAssigned(k.display_name),
+      assignedBy: isAssigned(k.display_name) ? String(k.display_name).slice(ASSIGNED_PREFIX.length) : null,
       updatedAt: k.updated_at, lastUsed: k.last_used,
+    })),
+    // Who saved or deleted which key, newest first (traceability, 2026-12-02).
+    events: (events.results || []).map((e) => ({
+      userId: e.user_id, email: e.email || null, provider: e.provider, action: e.action, actor: e.actor, at: e.at,
     })),
   }
 }
@@ -147,7 +193,7 @@ async function userExists(env, userId) {
   return Boolean(row)
 }
 
-/** PUT /admin/access — upsert one grant. */
+/** PUT /admin/access { userId, provider, dailyLimitUsd } — the optional daily limit for one user/provider. */
 export async function putAccess(env, admin, body) {
   await ensureSchema(env)
   const userId = String(body.userId || '').trim()
@@ -157,11 +203,6 @@ export async function putAccess(env, admin, body) {
     return { status: 400, body: { error: `provider must be one of: ${ACCESS_PROVIDERS.join(', ')}` } }
   }
   if (!(await userExists(env, userId))) return { status: 404, body: { error: `No user with id ${userId}` } }
-  const allowed = body.allowed !== false
-  const keySource = body.keySource === 'assigned' ? 'assigned' : 'platform'
-  if (keySource === 'assigned' && KEYLESS.has(provider)) {
-    return { status: 400, body: { error: `${provider} has no key of its own; it can only run on the platform.` } }
-  }
   let limit = null
   if (body.dailyLimitUsd !== undefined && body.dailyLimitUsd !== null && body.dailyLimitUsd !== '') {
     limit = Number(body.dailyLimitUsd)
@@ -171,14 +212,12 @@ export async function putAccess(env, admin, body) {
   }
   await env.DB.prepare(`
     INSERT INTO provider_access (user_id, provider, allowed, key_source, daily_limit_usd, granted_by)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    VALUES (?1, ?2, 1, 'key', ?3, ?4)
     ON CONFLICT(user_id, provider) DO UPDATE SET
-      allowed = excluded.allowed, key_source = excluded.key_source,
-      daily_limit_usd = excluded.daily_limit_usd, granted_by = excluded.granted_by,
-      updated_at = CURRENT_TIMESTAMP`)
-    .bind(userId, provider, allowed ? 1 : 0, keySource, limit, admin.email || admin.userId)
+      daily_limit_usd = excluded.daily_limit_usd, granted_by = excluded.granted_by, updated_at = CURRENT_TIMESTAMP`)
+    .bind(userId, provider, limit, admin.email || admin.userId)
     .run()
-  return { status: 200, body: { success: true, userId, provider, allowed, keySource, dailyLimitUsd: limit } }
+  return { status: 200, body: { success: true, userId, provider, dailyLimitUsd: limit } }
 }
 
 /** PUT /admin/user-api-keys — the Superadmin saves (or replaces) a key for another user. */
@@ -195,13 +234,15 @@ export async function putAssignedKey(env, admin, body) {
     keyName: `${provider} key assigned by ${admin.email || admin.userId}`,
     displayName: `${ASSIGNED_PREFIX}${admin.email || admin.userId}`,
   })
+  await logKeyEvent(env, userId, provider, 'admin_assigned', admin.email || admin.userId)
   return { status: 200, body: { success: true, userId, provider } }
 }
 
 /** DELETE /admin/user-api-keys/:provider?userId= */
-export async function deleteAssignedKey(env, userId, provider) {
+export async function deleteAssignedKey(env, admin, userId, provider) {
   if (!userId || !provider) return { status: 400, body: { error: 'userId and provider are required' } }
   await deleteUserApiKey(env, userId, provider)
+  await logKeyEvent(env, userId, provider, 'admin_removed', admin.email || admin.userId)
   return { status: 200, body: { success: true, userId, provider } }
 }
 
@@ -219,19 +260,22 @@ export async function isAssignedKey(env, userId, provider) {
  */
 export async function myAccess(env, userId) {
   await ensureSchema(env)
-  const [grants, keys] = await Promise.all([
-    env.DB.prepare(`SELECT provider, allowed, key_source, daily_limit_usd FROM provider_access WHERE user_id = ?1`).bind(userId).all(),
+  const [limits, keys] = await Promise.all([
+    env.DB.prepare(`SELECT provider, daily_limit_usd FROM provider_access WHERE user_id = ?1`).bind(userId).all(),
     env.DB.prepare(`SELECT provider, display_name, updated_at, last_used FROM user_api_keys WHERE user_id = ?1
-                    AND provider IN ('anthropic','openai','grok','google','perplexity')`).bind(userId).all(),
+                    AND provider IN ('anthropic','openai','grok','google','gemini','perplexity')`).bind(userId).all(),
   ])
+  // Access follows the key: a provider is open when a key for it exists (theirs or the administrator's).
+  const has = new Set((keys.results || []).map((k) => k.provider))
+  if (has.has('gemini')) has.add('google')
+  const limitOf = Object.fromEntries((limits.results || []).map((l) => [l.provider, l.daily_limit_usd]))
   return {
-    enforced: await isEnforced(env),
     providers: ACCESS_PROVIDERS,
-    grants: (grants.results || []).map((g) => ({
-      provider: g.provider, allowed: Boolean(g.allowed), keySource: g.key_source, dailyLimitUsd: g.daily_limit_usd,
+    grants: ACCESS_PROVIDERS.map((p) => ({
+      provider: p, allowed: has.has(p), dailyLimitUsd: limitOf[p] ?? null,
     })),
     keys: (keys.results || []).map((k) => isAssigned(k.display_name)
-      ? { provider: k.provider, assigned: true, updatedAt: null, lastUsed: null }
-      : { provider: k.provider, assigned: false, updatedAt: k.updated_at, lastUsed: k.last_used }),
+      ? { provider: k.provider === 'gemini' ? 'google' : k.provider, assigned: true, updatedAt: null, lastUsed: null }
+      : { provider: k.provider === 'gemini' ? 'google' : k.provider, assigned: false, updatedAt: k.updated_at, lastUsed: k.last_used }),
   }
 }
