@@ -45,6 +45,8 @@ function fakeD1() {
         },
         async first() {
           if (sql.includes('FROM flow_runs WHERE id')) return runs.get(a[0]) || null
+          // The flow owner's user id (providers.js ownerUserId): since 2026-12-02 every model step is paid with it.
+          if (sql.includes('SELECT user_id FROM config')) return { user_id: 'owner-' + a[0] }
           if (sql.includes("FROM flow_run_steps WHERE run_id = ?1 AND status = 'waiting'")) {
             return steps.filter((x) => x.run_id === a[0] && x.status === 'waiting' && x.kind === 'approval').sort((x, y) => y.seq - x.seq)[0] || null
           }

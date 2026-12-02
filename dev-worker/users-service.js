@@ -779,5 +779,6 @@ export async function importRecordingFromUrl(env, { actor, url, name, tags }) {
 
 export function transcribeContactRecording(env, { actor, recordingId, graphId, language }) {
   if (!String(recordingId || '').trim()) return Promise.resolve(fail(ERR.INVALID_INPUT, 'recordingId is required.'))
-  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language })
+  // requireUserKey (2026-12-02): transcription is paid with the caller's own OpenAI key, never the platform's.
+  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language, requireUserKey: true })
 }

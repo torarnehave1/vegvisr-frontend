@@ -39,6 +39,45 @@ async function decryptApiKey(encryptedBase64, masterKey) {
   return decoder.decode(decrypted)
 }
 
+/**
+ * Whose own OpenAI key may this request spend? (2026-11-30)
+ *
+ * Until now every route took `userId` from the body or form and looked up that user's key, and
+ * openai.vegvisr.org answers without a login — so anyone who knew a user's id could spend their
+ * key. A user id is now accepted from two callers only:
+ *   1. A worker on this account over a service binding that addresses this worker by its binding
+ *      name (https://openai-worker/...). That hostname is not routable from the internet, so it
+ *      cannot be forged (same rule as user-keys-worker's resolveCaller). Its `userId` is trusted.
+ *   2. Anyone with the user's login token in X-API-Token: the token decides the user and any
+ *      `userId` in the request is ignored.
+ * Every other request gets null: it still works, on the platform key.
+ */
+async function verifiedUserId(request, env, claimedUserId) {
+  if (new URL(request.url).hostname === 'openai-worker') return claimedUserId || null
+  const token = (request.headers.get('X-API-Token') || '').trim()
+  if (!token || !env.DB) return null
+  try {
+    const row = await env.DB
+      .prepare('SELECT user_id FROM config WHERE emailVerificationToken = ?1 LIMIT 1')
+      .bind(token)
+      .first()
+    return (row && row.user_id) || null
+  } catch (err) {
+    console.error('verifiedUserId failed:', err.message)
+    return null
+  }
+}
+
+/**
+ * vegr.ai (architect, 2026-12-02): access follows the user's own key, or one an administrator gave
+ * them. A caller from vegr.ai sends X-Require-User-Key: 1, and then the platform key never pays —
+ * the request is refused instead. Callers without the header are unchanged.
+ */
+function requiresUserKey(request) {
+  return request?.headers?.get('X-Require-User-Key') === '1'
+}
+const NO_USER_KEY = 'No OpenAI key for this user. Save one under My keys in vegr.ai (vegr.ai/?view=keys), or ask the administrator for one.'
+
 async function getUserApiKey(env, userId, provider) {
   if (!userId) return null
   if (!env.DB) return null
@@ -79,7 +118,7 @@ export default {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-user-id, X-API-Token, X-Email',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-user-id, X-API-Token, X-Email, X-Require-User-Key',
     };
 
     // Handle CORS preflight
@@ -207,7 +246,10 @@ async function handleChat(request, env, corsHeaders) {
     }
 
     // Get API key from D1 database or fall back to system key
-    const userKey = await getUserApiKey(env, userId, 'openai')
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai')
+    if (!userKey && requiresUserKey(request)) {
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     if (!openaiKey) {
       return new Response(JSON.stringify({
@@ -303,7 +345,13 @@ async function handleModelEndpoint(request, env, corsHeaders, modelName) {
       });
     }
 
-    const userKey = await getUserApiKey(env, userId, 'openai')
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai')
+
+    if (!userKey && requiresUserKey(request)) {
+
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     if (!openaiKey) {
       return new Response(JSON.stringify({
@@ -392,12 +440,18 @@ async function handleImages(request, env, corsHeaders) {
     // validateEditSize (both edges multiples of 16, ratio and pixel limits), qualities from
     // low to max, and a bill that has to be computed from the token usage.
     if (EDIT_MODELS.includes(model)) {
-      return await handleImagesV2(body, env, corsHeaders);
+      return await handleImagesV2(body, env, corsHeaders, request);
     }
 
     const { size = '1024x1024', quality = 'standard' } = body;
 
-    const userKey = await getUserApiKey(env, userId, 'openai')
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai')
+
+    if (!userKey && requiresUserKey(request)) {
+
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     if (!openaiKey) {
       return new Response(JSON.stringify({
@@ -473,7 +527,7 @@ async function handleImages(request, env, corsHeaders) {
 
 // Text-to-image on the gpt-image-2.5 family — POST /images with a model from EDIT_MODELS.
 // Same size, quality and cost rules as /images/edits below, without reference images.
-async function handleImagesV2(body, env, corsHeaders) {
+async function handleImagesV2(body, env, corsHeaders, request) {
   const { prompt, model, size = 'auto', quality = 'low', background, output_format, userId } = body;
 
   if (!EDIT_QUALITIES.includes(quality)) {
@@ -484,7 +538,13 @@ async function handleImagesV2(body, env, corsHeaders) {
     return jsonError(sizeCheck.reason, 400, corsHeaders);
   }
 
-  const userKey = await getUserApiKey(env, userId, 'openai');
+  const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai');
+
+  if (!userKey && requiresUserKey(request)) {
+
+    return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+
+  }
   const openaiKey = userKey || env.OPENAI_API_KEY;
   if (!openaiKey) {
     return jsonError('OpenAI API key not configured', 500, corsHeaders);
@@ -704,7 +764,10 @@ async function handleImageEdits(request, env, corsHeaders) {
 
     // Credential before any fetching: the same rule /generate-image learned the hard way, where
     // an image was generated and only then found to be unstorable.
-    const userKey = await getUserApiKey(env, userId, 'openai');
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai');
+    if (!userKey && requiresUserKey(request)) {
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     if (!openaiKey) {
       return jsonError('OpenAI API key not configured', 500, corsHeaders);
@@ -839,7 +902,13 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
       });
     }
 
-    const userKey = await getUserApiKey(env, userId, 'openai')
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai')
+
+    if (!userKey && requiresUserKey(request)) {
+
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     const keySource = userKey ? 'user' : 'system';
     if (!openaiKey) {
@@ -1100,6 +1169,8 @@ async function handleLiveTranscribe(request, env, corsHeaders) {
       const user = await liveUser(env, m.token);
       if (!user) return fail('Sign in to use live transcription', 4401);
       const userKey = await getUserApiKey(env, user.user_id, 'openai');
+      // vegr.ai sends requireUserKey: true (2026-12-02) — no platform key for its users.
+      if (!userKey && m.requireUserKey === true) return fail(NO_USER_KEY, 4403);
       const key = userKey || env.OPENAI_API_KEY;
       if (!key) return fail('OpenAI API key not configured', 4500);
 
@@ -1186,7 +1257,13 @@ async function handleBrandingGenerate(request, env, corsHeaders) {
       });
     }
 
-    const userKey = await getUserApiKey(env, userId, 'openai')
+    const userKey = await getUserApiKey(env, await verifiedUserId(request, env, userId), 'openai')
+
+    if (!userKey && requiresUserKey(request)) {
+
+      return new Response(JSON.stringify({ error: NO_USER_KEY, code: 'no_key' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+
+    }
     const openaiKey = userKey || env.OPENAI_API_KEY;
     if (!openaiKey) {
       return new Response(JSON.stringify({

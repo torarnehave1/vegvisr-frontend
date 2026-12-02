@@ -747,6 +747,14 @@ export const COMPOSE_FORMATS = {
  * never accepts an image either. openai-worker holds the allowlist of hosts it will fetch from;
  * this layer does not second-guess it, it reports what comes back.
  */
+/** The caller's user_id (user_api_keys is keyed by it), from the MCP actor's e-mail. */
+async function actorUserId(env, actor) {
+  if (actor?.userId) return actor.userId
+  if (!actor?.email || !env.vegvisr_org) return null
+  const row = await env.vegvisr_org.prepare('SELECT user_id FROM config WHERE email = ?1 LIMIT 1').bind(actor.email).first()
+  return row?.user_id || null
+}
+
 export async function composeImageForNode(
   env,
   { graphId, nodeId, prompt, referenceImageUrls, placement = 'header', format = null, quality = 'low', expectedVersion = null, actor },
@@ -781,10 +789,11 @@ export async function composeImageForNode(
 
   let res
   try {
+    // userId + X-Require-User-Key (2026-12-02): paid with the caller's own OpenAI key, never the platform's.
     res = await env.OPENAI_WORKER.fetch('https://openai-worker/images/edits', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: String(prompt).trim(), referenceImageUrls: refs, size, quality }),
+      headers: { 'Content-Type': 'application/json', 'X-Require-User-Key': '1' },
+      body: JSON.stringify({ prompt: String(prompt).trim(), referenceImageUrls: refs, size, quality, userId: await actorUserId(env, actor) }),
     })
   } catch (e) {
     console.error('[images] openai-worker unreachable:', e.message)
@@ -863,10 +872,11 @@ export async function generateImageWithOpenAI(env, { prompt, format = null, qual
 
   let res
   try {
+    // userId + X-Require-User-Key (2026-12-02): paid with the caller's own OpenAI key, never the platform's.
     res = await env.OPENAI_WORKER.fetch('https://openai-worker/images', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: String(prompt).trim(), model: OPENAI_IMAGE_MODEL, size, quality }),
+      headers: { 'Content-Type': 'application/json', 'X-Require-User-Key': '1' },
+      body: JSON.stringify({ prompt: String(prompt).trim(), model: OPENAI_IMAGE_MODEL, size, quality, userId: await actorUserId(env, actor) }),
     })
   } catch (e) {
     console.error('[images] openai-worker unreachable:', e.message)

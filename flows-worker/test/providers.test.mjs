@@ -51,17 +51,21 @@ test('no text says why: the stop reason, the tokens used and what the answer hel
   assert.equal(bare.error, 'the model returned no text')
 })
 
-const svc = (handler) => ({ fetch: async (url, init) => handler(url, JSON.parse(init.body)) })
+const svc = (handler) => ({ fetch: async (url, init) => handler(url, JSON.parse(init.body), init.headers || {}) })
+// The flow owner (2026-12-02: every model step needs one, since the platform key no longer pays).
+const OWNER = { ownerEmail: 'tor@example.com' }
+const ownerDb = () => dbWith({ 'tor@example.com': { user_id: 'owner-uuid' } })
 const reply = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
 test('askModel sends a grok model to grok-worker and a claude model to anthropic-worker', async () => {
   const seen = []
   const env = {
+    DB: ownerDb(),
     ANTHROPIC: svc((url, body) => { seen.push(['anthropic', url, body.model]); return reply({ content: [{ type: 'text', text: 'A' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }) }),
     GROK: svc((url, body) => { seen.push(['grok', url, body.model]); return reply({ choices: [{ message: { content: 'G' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) }),
   }
-  const a = await askModel(env, { model: 'claude-haiku-5-5', system: 's', user: 'u', maxTokens: 10 })
-  const g = await askModel(env, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10 })
+  const a = await askModel(env, { model: 'claude-haiku-5-5', system: 's', user: 'u', maxTokens: 10, ...OWNER })
+  const g = await askModel(env, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10, ...OWNER })
   assert.equal(a.text, 'A')
   assert.equal(g.text, 'G')
   assert.deepEqual(seen, [['anthropic', 'https://anthropic-worker/chat', 'claude-haiku-5-5'], ['grok', 'https://grok-worker/chat', 'grok-4']])
@@ -80,9 +84,9 @@ test('askModel never sends a model to a worker that cannot know it', async () =>
 })
 
 test('askModel reports a provider error and a thrown fetch without throwing', async () => {
-  const bad = await askModel({ GROK: svc(() => reply({ error: 'nope' }, 401)) }, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10 })
+  const bad = await askModel({ DB: ownerDb(), GROK: svc(() => reply({ error: 'nope' }, 401)) }, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10, ...OWNER })
   assert.match(bad.error, /HTTP 401.*nope/)
-  const down = await askModel({ GROK: { fetch: async () => { throw new Error('boom') } } }, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10 })
+  const down = await askModel({ DB: ownerDb(), GROK: { fetch: async () => { throw new Error('boom') } } }, { model: 'grok-4', system: 's', user: 'u', maxTokens: 10, ...OWNER })
   assert.match(down.error, /could not reach the model: boom/)
 })
 
@@ -170,26 +174,13 @@ test('a gemini model is never asked without a known owner, and gemini-worker\'s 
   assert.match(noKey.error, /HTTP 401.*Gemini API key not configured/)
 })
 
-test('askModel asks kimi through the AI binding: catalog id, the gateway, and only the model\'s own fields', async () => {
-  const seen = []
-  const AI = { async run(id, input, opts) { seen.push([id, input, opts]); return { choices: [{ message: { content: 'Hei fra Kimi', reasoning_content: 'tenker' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 4 } } } }
-  const r = await askModel({ AI }, { model: 'kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 800, ownerEmail: 'tor@example.com' })
-  assert.deepEqual(r, { ok: true, text: 'Hei fra Kimi', usage: { input_tokens: 7, output_tokens: 4 }, stopReason: 'stop' })
-  assert.deepEqual(seen, [['moonshotai/kimi-k3.1-pro', { messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'u' }], max_tokens: 800 }, { gateway: { id: 'default' } }]])
-  await askModel({ AI, AI_GATEWAY_ID: 'vegr' }, { model: 'kimi/kimi-k3.1-pro', system: '', user: 'u', maxTokens: 5 })
-  assert.deepEqual(seen[1], ['moonshotai/kimi-k3.1-pro', { messages: [{ role: 'user', content: 'u' }], max_tokens: 5 }, { gateway: { id: 'vegr' } }])
-})
-
-test('kimi failures are reported without throwing: no binding, a thrown run, an odd answer, reasoning but no text', async () => {
-  const noBinding = await askModel({}, { model: 'kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 10 })
-  assert.match(noBinding.error, /Workers AI binding AI is missing/)
-  const thrown = await askModel({ AI: { async run() { throw new Error('gateway not found') } } }, { model: 'kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 10 })
-  assert.match(thrown.error, /could not reach the model \(Cloudflare model catalog, moonshotai\/kimi-k3\.1-pro\): gateway not found/)
-  const odd = await askModel({ AI: { async run() { return { response: 'x' } } } }, { model: 'kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 10 })
-  assert.match(odd.error, /unexpected format/)
-  const spent = await askModel({ AI: { async run() { return { choices: [{ message: { content: '', reasoning_content: 'lang tanke' }, finish_reason: 'length' }], usage: { prompt_tokens: 9, completion_tokens: 10 } } } } }, { model: 'kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 10 })
-  assert.equal(spent.ok, false)
-  assert.match(spent.error, /stop reason max_tokens.*the answer held only: reasoning.*raise metadata\.maxTokens/)
+test('kimi is refused: it runs only on the platform account, which no longer pays for flows (2026-12-02)', async () => {
+  let runs = 0
+  const AI = { async run() { runs += 1; return {} } }
+  const r = await askModel({ AI, DB: ownerDb() }, { model: 'kimi/kimi-k3.1-pro', system: 's', user: 'u', maxTokens: 10, ...OWNER })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /no key of its own.*no longer pays/)
+  assert.equal(runs, 0)
 })
 
 test('grok and gpt models are asked with the flow owner\'s user id, so the owner\'s own key answers', async () => {
@@ -201,14 +192,20 @@ test('grok and gpt models are asked with the flow owner\'s user id, so the owner
   assert.deepEqual(seen, [['grok', 'owner-uuid', 'grok-4.5'], ['openai', 'owner-uuid', 'gpt-5']])
 })
 
-test('a grok or gpt model is still asked when the owner is unknown: the platform key is the fallback', async () => {
+test('no model is asked without a known owner, and every request says the owner\'s own key must pay (2026-12-02)', async () => {
+  let calls = 0
+  const any = svc(() => { calls += 1; return reply({}) })
+  for (const model of ['claude-haiku-5-5', 'grok-4.5', 'gpt-5']) {
+    const noOwner = await askModel({ ANTHROPIC: any, GROK: any, OPENAI: any, DB: dbWith({}) }, { model, system: 's', user: 'u', maxTokens: 10 })
+    assert.match(noOwner.error, /no owner e-mail/)
+  }
+  assert.equal(calls, 0)
   const seen = []
-  const GROK = svc((url, body) => { seen.push(['userId' in body, body.model]); return reply({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) })
-  assert.equal((await askModel({ GROK }, { model: 'grok-4.5', system: 's', user: 'u', maxTokens: 10 })).ok, true)
-  assert.equal((await askModel({ GROK, DB: dbWith({}) }, { model: 'grok-4.5', system: 's', user: 'u', maxTokens: 10, ownerEmail: 'who@example.com' })).ok, true)
-  assert.deepEqual(seen, [[false, 'grok-4.5'], [false, 'grok-4.5']])
-  const noKey = await askModel({ GROK: svc(() => reply({ error: 'Error: X AI API key not configured. Please add your Grok API key.' }, 401)) }, { model: 'grok-4.5', system: 's', user: 'u', maxTokens: 10 })
-  assert.match(noKey.error, /HTTP 401.*X AI API key not configured/)
+  const rec = svc((url, body, headers) => { seen.push([url, body.userId, headers['X-Require-User-Key']]); return reply({ content: [{ type: 'text', text: 'A' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }) })
+  await askModel({ DB: ownerDb(), ANTHROPIC: rec }, { model: 'claude-haiku-5-5', system: 's', user: 'u', maxTokens: 10, ...OWNER })
+  assert.deepEqual(seen, [['https://anthropic-worker/chat', 'owner-uuid', '1']])
+  const noKey = await askModel({ DB: ownerDb(), ANTHROPIC: svc(() => reply({ error: 'No Anthropic key for this user.', code: 'no_key' }, 403)) }, { model: 'claude-haiku-5-5', system: 's', user: 'u', maxTokens: 10, ...OWNER })
+  assert.match(noKey.error, /HTTP 403.*No Anthropic key/)
 })
 
 test('hasModelConnection counts the AI binding and gemini-worker too', () => {

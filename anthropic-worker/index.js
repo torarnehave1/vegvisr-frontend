@@ -256,6 +256,13 @@ async function handleChat(request, env, corsHeaders) {
 
   // Priority: caller-supplied key (service binding) > user D1 key > system fallback
   const userKey = apiKey || await getUserApiKey(env, userId, 'anthropic')
+  // X-Require-User-Key: 1 (vegr.ai and flows, 2026-12-02): the platform key never pays — refuse instead.
+  if (!userKey && request.headers.get('X-Require-User-Key') === '1') {
+    return new Response(JSON.stringify({
+      error: 'No Anthropic key for this user. Save one under My keys in vegr.ai (vegr.ai/?view=keys), or ask the administrator for one.',
+      code: 'no_key'
+    }), { status: 403, headers: corsHeaders })
+  }
   const ANTHROPIC_API_KEY = userKey || env.ANTHROPIC_API_KEY
 
   if (!ANTHROPIC_API_KEY) {

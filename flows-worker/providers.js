@@ -36,10 +36,14 @@
  * engine's cut-off check and cost cap in compile.js work the same for all of them.
  */
 
+// Since 2026-12-02 (architect): every model step is paid with the flow OWNER's own key (or one an
+// administrator gave them), never the platform's. The owner's user id goes with every request and
+// X-Require-User-Key: 1 makes the provider worker refuse rather than fall back to the platform key.
+// Kimi has no key of its own (Cloudflare's catalog on the platform account), so it is refused.
 export const PROVIDERS = {
-  anthropic: { binding: 'ANTHROPIC', url: 'https://anthropic-worker/chat', format: 'anthropic' },
-  grok: { binding: 'GROK', url: 'https://grok-worker/chat', format: 'openai', ownerKey: 'optional' },
-  openai: { binding: 'OPENAI', url: 'https://openai-worker/chat', format: 'openai', ownerKey: 'optional' },
+  anthropic: { binding: 'ANTHROPIC', url: 'https://anthropic-worker/chat', format: 'anthropic', ownerKey: 'required' },
+  grok: { binding: 'GROK', url: 'https://grok-worker/chat', format: 'openai', ownerKey: 'required' },
+  openai: { binding: 'OPENAI', url: 'https://openai-worker/chat', format: 'openai', ownerKey: 'required' },
   gemini: { binding: 'GEMINI', url: 'https://gemini-worker/chat', format: 'openai', ownerKey: 'required' },
   kimi: { binding: 'AI', catalogAuthor: 'moonshotai', format: 'openai' },
 }
@@ -70,7 +74,7 @@ export function providerFor(model) {
  */
 export function buildModelRequest(provider, { model, system, user, maxTokens, userId }) {
   if (PROVIDERS[provider]?.format === 'anthropic') {
-    return { model, system, max_tokens: maxTokens, messages: [{ role: 'user', content: user }] }
+    return { ...(userId ? { userId } : {}), model, system, max_tokens: maxTokens, messages: [{ role: 'user', content: user }] }
   }
   const messages = [...(system ? [{ role: 'system', content: system }] : []), { role: 'user', content: user }]
   if (provider === 'kimi') return { messages, max_tokens: maxTokens }
@@ -146,35 +150,16 @@ export async function askModel(env, { model, system, user, maxTokens, ownerEmail
   const p = PROVIDERS[provider]
   const id = modelId(model)
 
-  // Kimi: Cloudflare's model catalog through the AI binding, not a worker of ours.
+  // Kimi: Cloudflare's model catalog on the platform account — no key of the owner's can pay for it.
   if (p.catalogAuthor) {
-    const ai = env?.AI
-    if (typeof ai?.run !== 'function') {
-      return { ok: false, error: `no connection to Cloudflare's model catalog (the Workers AI binding AI is missing on flows-worker)` }
-    }
-    const catalogId = `${p.catalogAuthor}/${id}`
-    try {
-      const data = await ai.run(
-        catalogId,
-        buildModelRequest(provider, { system, user, maxTokens }),
-        { gateway: { id: env.AI_GATEWAY_ID || 'default' } },
-      )
-      if (!data || typeof data !== 'object' || !Array.isArray(data.choices)) {
-        return { ok: false, error: `${catalogId} answered in an unexpected format: ${JSON.stringify(data ?? null).slice(0, 300)}` }
-      }
-      return parseModelResponse(provider, data, maxTokens)
-    } catch (e) {
-      return { ok: false, error: `could not reach the model (Cloudflare model catalog, ${catalogId}): ${e?.message || e}` }
-    }
+    return { ok: false, error: `${model} has no key of its own and runs only on the platform account, which no longer pays for flows — pick a Claude, GPT, Grok or Gemini model` }
   }
-
   const svc = env?.[p.binding]
   if (!svc?.fetch) {
     return { ok: false, error: `no connection to the ${provider} worker (service binding ${p.binding} is missing on flows-worker)` }
   }
-  // The flow owner's user id goes with the question, so the worker can answer with the owner's
-  // own key. Gemini has no other key: without the id it is not asked. Grok and OpenAI fall back
-  // to the platform's key, so a missing id does not stop them.
+  // The flow owner's user id goes with the question, so the worker answers with the owner's own key.
+  // Without a known owner no model is asked (2026-12-02: the platform key no longer pays).
   let userId
   if (p.ownerKey) {
     const found = await ownerUserId(env, ownerEmail)
@@ -184,7 +169,7 @@ export async function askModel(env, { model, system, user, maxTokens, ownerEmail
   try {
     const res = await svc.fetch(p.url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Require-User-Key': '1' },
       body: JSON.stringify(buildModelRequest(provider, { model: id, system, user, maxTokens, userId })),
     })
     const data = await res.json().catch(() => ({}))
