@@ -882,8 +882,8 @@ function handleApiDocs(corsHeaders) {
         },
         put: {
           summary: "Replace the caller's story list (gated)",
-          description: 'Requires X-API-Token. Body { history: [], boards?: [], updatedAt: number }, at most 5 MB. Without boards, the stored boards are kept. Clip bytes are not in the list; they go to /v1/stories/files/{name}.',
-          responses: { 200: { description: '{ ok, updatedAt }' }, 400: { description: 'Bad body' }, 413: { description: 'Too large' } }
+          description: 'Requires X-API-Token. Body { history: [], boards?: [], updatedAt: number }, at most 5 MB. Without boards, the stored boards are kept. Clip bytes are not in the list; they go to /v1/stories/files/{name}. The replaced list is kept as history-backups/<ms>.json. Refused with 409 when an empty list would replace saved scenes, or when updatedAt is older than the stored one.',
+          responses: { 200: { description: '{ ok, updatedAt }' }, 400: { description: 'Bad body' }, 409: { description: 'Refused: empty list over saved scenes, or older than stored' }, 413: { description: 'Too large' } }
         }
       },
       '/v1/stories/files': {
@@ -906,9 +906,10 @@ function handleApiDocs(corsHeaders) {
           responses: { 200: { description: '{ ok, size }' } }
         },
         delete: {
-          summary: 'Delete one stored file (gated)',
+          summary: 'Move one stored file to the trash (gated)',
+          description: 'Never a permanent delete: the file moves to trash/<ms>-<name> under the caller, outside files/.',
           parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '{ ok }' } }
+          responses: { 200: { description: '{ ok, trashed }' }, 500: { description: 'Could not be moved to the trash; the file was kept' } }
         }
       },
       '/models': {
@@ -1745,18 +1746,31 @@ async function handleV1Stories(request, env, caller, path, corsHeaders) {
       if (!body || !Array.isArray(body.history) || typeof body.updatedAt !== 'number') {
         return v1Json({ error: 'Expected { history: [], updatedAt: number }.' }, 400, corsHeaders)
       }
+      // The stored list, read once: it guards this write and is backed up before it is replaced.
+      const prevObj = await env.STORIES.get(key)
+      const prevText = prevObj ? await prevObj.text() : null
+      let old = null
+      if (prevText) {
+        try { old = JSON.parse(prevText) } catch { /* unreadable old list: nothing to compare or keep */ }
+      }
+      const oldScenes = Array.isArray(old?.history) ? old.history.length : 0
+      // 2026-12-02: a browser holding an empty list overwrote 26 KB of scenes with [] and every
+      // clip was then deleted. An empty list never replaces scenes, and an older copy never
+      // replaces a newer one; the client keeps its own copy and syncs again later.
+      if (oldScenes > 0 && body.history.length === 0) {
+        return v1Json({ error: 'Refused: an empty story list would replace saved scenes.' }, 409, corsHeaders)
+      }
+      if (typeof old?.updatedAt === 'number' && body.updatedAt < old.updatedAt) {
+        return v1Json({ error: 'Refused: the stored story list is newer.', updatedAt: old.updatedAt }, 409, corsHeaders)
+      }
+      // Every replaced list is kept: history-backups/<time it was replaced>.json.
+      if (prevText) {
+        await env.STORIES.put(`${prefix}history-backups/${Date.now()}.json`, prevText, { httpMetadata: { contentType: 'application/json' } })
+      }
       // Story boards (Khalle's scene plans) ride along. A client that sends no `boards`
       // (an older Khalle) must not wipe them, so the stored ones are kept in that case.
       let boards = Array.isArray(body.boards) ? body.boards : undefined
-      if (boards === undefined) {
-        const prev = await env.STORIES.get(key)
-        if (prev) {
-          try {
-            const old = await prev.json()
-            if (Array.isArray(old?.boards)) boards = old.boards
-          } catch { /* unreadable old list: nothing to keep */ }
-        }
-      }
+      if (boards === undefined && Array.isArray(old?.boards)) boards = old.boards
       const saved = JSON.stringify(boards ? { history: body.history, boards, updatedAt: body.updatedAt } : { history: body.history, updatedAt: body.updatedAt })
       await env.STORIES.put(key, saved, { httpMetadata: { contentType: 'application/json' } })
       return v1Json({ ok: true, updatedAt: body.updatedAt }, 200, corsHeaders)
@@ -1805,8 +1819,23 @@ async function handleV1Stories(request, env, caller, path, corsHeaders) {
       return v1Json({ ok: true, size: bytes.byteLength }, 200, corsHeaders)
     }
     if (method === 'DELETE') {
-      await env.STORIES.delete(key)
-      return v1Json({ ok: true }, 200, corsHeaders)
+      // Never a permanent delete: the file moves to trash/<time>-<name> (outside files/, so the
+      // client's file list and sync never see or remove it). Restore = move it back.
+      const obj = await env.STORIES.get(key)
+      if (obj) {
+        const trashKey = `${prefix}trash/${Date.now()}-${fileMatch[1]}`
+        // Streamed through a FixedLengthStream: a clip can be up to 95 MB, too big to buffer.
+        const { readable, writable } = new FixedLengthStream(obj.size)
+        const piping = obj.body.pipeTo(writable)
+        await env.STORIES.put(trashKey, readable, { httpMetadata: obj.httpMetadata })
+        await piping
+        const check = await env.STORIES.head(trashKey)
+        if (!check || check.size !== obj.size) {
+          return v1Json({ error: 'The file could not be moved to the trash, so it was kept.' }, 500, corsHeaders)
+        }
+        await env.STORIES.delete(key)
+      }
+      return v1Json({ ok: true, trashed: !!obj }, 200, corsHeaders)
     }
     return v1Json({ error: 'Method not allowed' }, 405, corsHeaders)
   }
