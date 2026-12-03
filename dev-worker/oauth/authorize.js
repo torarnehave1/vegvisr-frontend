@@ -181,7 +181,7 @@ function consentForm(tx, scopes) {
     <input type="radio" name="toolset" value="starter">
     <span><strong>Starter</strong><br>
     <span class="detail">Graphs, nodes, node types, images and albums — for working with the editor and Garnet.
-    About ${STARTER_TOOLS.length} tools. Of the boxes below, only "Delete graphs" adds anything to Starter.</span></span>
+    About ${STARTER_TOOLS.length} tools. Of the boxes below, only two add anything to Starter: "Delete graphs" (delete a graph) and "Make content visible to people who are not signed in" (publish a graph — not web pages or code).</span></span>
   </label>
   <label class="optin">
     <input type="radio" name="toolset" value="all" checked>

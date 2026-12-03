@@ -74,10 +74,20 @@ describe('the Starter set', () => {
     assert.equal(toolIsOffered('delete_graph', d, { scopes: [...GRAPHS_ONLY, 'graph:delete'], toolSet: 'starter' }), true)
   })
 
-  test('ticking every box does not widen Starter', () => {
+  test('ticking every box does not widen Starter beyond the delete and publish boxes', () => {
     const tools = allTools()
     const count = (scopes) => tools.filter((t) => toolIsOffered(t.name, t.description, { scopes, toolSet: 'starter' })).length
-    assert.equal(count(KNOWN_SCOPES), count([...GRAPHS_ONLY, 'graph:delete']))
+    assert.equal(count(KNOWN_SCOPES), count([...GRAPHS_ONLY, 'graph:delete', 'graph:publish']))
+  })
+
+  test('Starter has unpublish_graph with graph scopes, and publish_graph only with the publish box', () => {
+    const offered = (scopes) => allTools().filter((t) => toolIsOffered(t.name, t.description, { scopes, toolSet: 'starter' })).map((t) => t.name)
+    const plain = offered(GRAPHS_ONLY)
+    assert.ok(plain.includes('unpublish_graph'))
+    assert.equal(plain.includes('publish_graph'), false)
+    const withPub = offered([...GRAPHS_ONLY, 'graph:publish'])
+    assert.ok(withPub.includes('publish_graph'))
+    assert.deepEqual(withPub.filter((n) => !plain.includes(n)), ['publish_graph'], 'the publish box adds only publish_graph to Starter')
   })
 })
 
@@ -144,7 +154,7 @@ describe('through the real request handler', () => {
   test('tools/list for a Starter grant is the starter list minus what needs an unticked box', async () => {
     const body = await rpc(ctxFor(GRAPHS_ONLY, 'starter'), 'tools/list')
     const names = body.result.tools.map((t) => t.name).sort()
-    assert.deepEqual(names, STARTER_TOOLS.filter((n) => n !== 'delete_graph').sort())
+    assert.deepEqual(names, STARTER_TOOLS.filter((n) => n !== 'delete_graph' && n !== 'publish_graph').sort())
   })
 
   test('tools/list for an old grant (no tool set) shows everything its scopes allow', async () => {
