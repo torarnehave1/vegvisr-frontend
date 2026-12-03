@@ -568,14 +568,24 @@ async function contactsCall(env, actor, path, payload) {
     address: c.address
       ? { street: str(c.address.street), postalCode: str(c.address.postalCode), city: str(c.address.city), country: str(c.address.country) }
       : null,
+    // When the contact was written to the address book (2026-12-03) — a bulk import shows the import date.
+    createdAt: str(c.createdAt),
   }))
-  return { ok: true, count: contacts.length, total: Number(data.total) || contacts.length, contacts }
+  // A window can hold no rows; its total is then 0, not the page length.
+  const total = data.total != null && !isNaN(Number(data.total)) ? Number(data.total) : contacts.length
+  return { ok: true, count: contacts.length, total, contacts }
 }
 
-export function listContacts(env, { actor, label = null, limit = 50, offset = 0 }) {
+export function listContacts(env, { actor, label = null, limit = 50, offset = 0, createdFrom = null, createdTo = null }) {
   const n = Math.min(Math.max(Number(limit) || 50, 1), 200)
+  const day = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim())
+  for (const v of [day(createdFrom), day(createdTo)]) {
+    if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return Promise.resolve(fail(ERR.INVALID_INPUT, `"${v}" is not a date. Use YYYY-MM-DD.`))
+  }
   return contactsCall(env, actor, '/contacts/list', {
     ...(label ? { label: String(label).trim() } : {}),
+    ...(day(createdFrom) ? { createdFrom: day(createdFrom) } : {}),
+    ...(day(createdTo) ? { createdTo: day(createdTo) } : {}),
     limit: n,
     offset: Math.max(Number(offset) || 0, 0),
   })

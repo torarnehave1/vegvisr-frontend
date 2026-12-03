@@ -2665,6 +2665,35 @@ describe('list_contacts / search_contacts read the caller\'s own ContactHub book
     assert.match(r.content[0].text, /contactId c1/)
   })
 
+  test('createdFrom/createdTo reach agent-worker, createdAt comes back, and an empty window totals 0', async () => {
+    const { env, calls } = withAgent({
+      total: 0,
+      contacts: [],
+    })
+    const { client } = await connect(env, READ)
+    const r = await callOk(client, 'list_contacts', { createdFrom: '2026-10-01', createdTo: '2026-10-31', label: 'HEINE' })
+    assert.equal(calls[0].body.createdFrom, '2026-10-01')
+    assert.equal(calls[0].body.createdTo, '2026-10-31')
+    assert.equal(calls[0].body.label, 'HEINE')
+    assert.equal(r.total, 0, 'an empty window is 0, not the page length')
+
+    const { env: env2 } = withAgent({
+      contacts: [{ id: 'c2', name: 'Ola', emails: [], phones: [], labels: [], organization: null, address: null, createdAt: '2026-10-14T09:00:00.000Z' }],
+    })
+    const { client: c2 } = await connect(env2, READ)
+    const r2 = await client.callTool.call(c2, { name: 'list_contacts', arguments: { createdFrom: '2026-10-01' } })
+    assert.equal(r2.structuredContent.contacts[0].createdAt, '2026-10-14T09:00:00.000Z')
+    assert.match(r2.content[0].text, /added 2026-10-14/)
+  })
+
+  test('a date that is not YYYY-MM-DD is refused before anything is asked', async () => {
+    const { env, calls } = withAgent()
+    const { client } = await connect(env, READ)
+    const e = await callErr(client, 'list_contacts', { createdFrom: 'oktober' })
+    assert.equal(e.code, gs.ERR.INVALID_INPUT)
+    assert.equal(calls.length, 0)
+  })
+
   test('search passes the query through', async () => {
     const { env, calls } = withAgent()
     const { client } = await connect(env, READ)

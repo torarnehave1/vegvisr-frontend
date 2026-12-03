@@ -5427,6 +5427,7 @@ ${result.warnings.join('\n')}` : ''),
         country: z.string().nullable(),
       })
       .nullable(),
+    createdAt: z.string().nullable(),
   })
   const contactLines = (r) => {
     const head = r.count === 0
@@ -5436,7 +5437,7 @@ ${result.warnings.join('\n')}` : ''),
       // contactId is in the TEXT as well as the structured result: clients (Claude.ai) show the
       // model only the text, and set_meeting_report could not be called without it (2026-10-21).
       (c) => `• ${c.name || '(no name)'} — ${c.emails[0] || 'no e-mail'} · ${c.phones[0] || 'no phone'}` +
-        `${c.labels.length ? ` · ${c.labels.join(', ')}` : ''} · contactId ${c.id}`,
+        `${c.labels.length ? ` · ${c.labels.join(', ')}` : ''}${c.createdAt ? ` · added ${c.createdAt.slice(0, 10)}` : ''} · contactId ${c.id}`,
     )
     return [head, ...lines].join('\n')
   }
@@ -5450,11 +5451,16 @@ ${result.warnings.join('\n')}` : ''),
         'label (e.g. "STILLEROM" — the label exactly as shown in ContactHub, without #). Returns ' +
         'name, e-mail addresses, phone numbers, labels, organization and first address — never ' +
         'notes or interaction history. THESE ARE OTHER PEOPLE\'S CONTACT DETAILS — filter by label ' +
-        'rather than paging through the whole book. To give one of them a platform account, pass ' +
-        'their name, e-mail and phone to register_user (check list_users first). Requires the ' +
-        'contacts:read scope.',
+        'rather than paging through the whole book. Each contact carries createdAt, when it was ' +
+        'added to the address book (a bulk import shows the import date). createdFrom/createdTo ' +
+        'count the contacts added in a period — `total` is then the true number in that window, ' +
+        'newest first, so "how many did I get in October?" is total with 2026-10-01..2026-10-31. ' +
+        'To give one of them a platform account, pass their name, e-mail and phone to ' +
+        'register_user (check list_users first). Requires the contacts:read scope.',
       inputSchema: {
         label: z.string().optional().describe('Only contacts with this ContactHub label, matched exactly (case-insensitive).'),
+        createdFrom: z.string().optional().describe('Only contacts added on or after this day, YYYY-MM-DD (UTC).'),
+        createdTo: z.string().optional().describe('Only contacts added on or before this day, YYYY-MM-DD (UTC, the whole day included).'),
         limit: z.number().int().optional().describe('Maximum contacts to return, 1–200. Default 50.'),
         offset: z.number().int().optional().describe('How many to skip, for paging.'),
       },
@@ -5466,7 +5472,7 @@ ${result.warnings.join('\n')}` : ''),
       },
       annotations: READ_ONLY,
     },
-    async ({ label, limit, offset }) => {
+    async ({ label, limit, offset, createdFrom, createdTo }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'contacts:read')
       if (scopeErr) return scopeErr
@@ -5474,7 +5480,7 @@ ${result.warnings.join('\n')}` : ''),
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
 
-      const r = await users.listContacts(env, { actor, label, limit, offset })
+      const r = await users.listContacts(env, { actor, label, limit, offset, createdFrom, createdTo })
       if (!r.ok) return fromService(r)
       const { ok: _o, ...payload } = r
       return ok({ success: true, ...payload }, contactLines(r))
