@@ -162,7 +162,12 @@ export const OPT_IN_SCOPE_DETAIL = {
     'the Superadmin role from here, and an email that already exists is refused instead of ' +
     'changed — only the group tags can be changed afterwards.',
   'graph:publish':
-    'Lets the assistant publish an html-node to a web address that is ALREADY set up, so that ' +
+    // Widened 2026-12-03 for publish_graph — same class: a graph becomes readable by people who
+    // are not signed in. Named first because it is the one most users tick the box for.
+    'Lets the assistant PUBLISH A GRAPH you own when you ask for it, so anyone with the link ' +
+    'can read it without signing in and it shows in the published lists on the sites. It can ' +
+    'be made private again (unpublish). ' +
+    'It also lets the assistant publish an html-node to a web address that is ALREADY set up, so that ' +
     'the page becomes visible to anyone on the internet. It cannot create new subdomains, and ' +
     'it can only publish to an address the node is already tied to — an attempt at another ' +
     'address is refused. A published page replaces what was there before. ' +

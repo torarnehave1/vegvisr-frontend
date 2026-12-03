@@ -299,9 +299,10 @@ normal API; a copy of the content here would only be a second place for it to le
 2. **A user with no phone number cannot connect** unless they arrive with a vegvisr.org session
    cookie. 13 of 46 users in `config` have a number on record; the rest must either be signed in
    at vegvisr.org in the same browser, or add a number to their profile.
-3. **`graph:publish` is grantable but has no tool.** `graphService.publishGraph()` exists and is
-   tested; no MCP tool calls it yet.
-   The other direction has one: `unpublish_graph` (2026-11-10) takes a published graph back to
+3. **`publish_graph` (2026-12-03) needs `graph:publish`.** It calls `graphService.publishGraph()`
+   on a graph the caller owns. Any user can grant the scope by ticking the opt-in box; a
+   connection made before that has no such tool until it reconnects with the box ticked.
+   The other direction: `unpublish_graph` (2026-11-10) takes a published graph back to
    private. It only narrows who can read a graph, so it needs `graph:write` and ownership, not
    `graph:publish`. It does not remove a `seoSlug` or a page put on a domain with
    `publish_html_node`; it reports the slug so the caller can say so.

@@ -1408,7 +1408,7 @@ export async function setGraphPassword(env, { graphId, password, actor = null, c
 /**
  * Publish a graph — the ONLY way publicationState becomes 'published' (rule 2).
  * Deliberately separate from updateMetadata so it can require graph:publish scope and be
- * audited as its own action. Not wired to an MCP tool in v1; the architecture is ready.
+ * audited as its own action. MCP tool: publish_graph (2026-12-03), behind graph:publish.
  */
 export async function publishGraph(env, { graphId, expectedVersion, actor }) {
   if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')

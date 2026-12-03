@@ -4881,7 +4881,7 @@ ${result.warnings.join('\n')}` : ''),
         'the rest. To add tags without reading first, send addMetaAreas instead: it keeps what ' +
         'is there. Meta-area tags are written #LIKETHIS, uppercase, separated by spaces. ' +
         'Anything you omit is left untouched. createdDate moves the graph\'s created date (see the field). ' +
-        'This cannot publish a graph (unpublish_graph takes one back to private) and ' +
+        'This cannot publish a graph (publish_graph does that, unpublish_graph takes one back to private) and ' +
         'cannot change who created it. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to update.'),
@@ -5080,12 +5080,113 @@ ${result.warnings.join('\n')}` : ''),
     },
   )
 
+  // ── publish_graph ─────────────────────────────────────────────────────────
+  //
+  // Added 2026-12-03 (architect: "en bruker må kunne gjøre dette"). The mirror of unpublish_graph
+  // and the first caller of graphService.publishGraph(). Publishing WIDENS who can read a graph —
+  // anyone on the internet, and the published lists on the sites — so it needs graph:publish, the
+  // opt-in box on the consent screen (architect decision 2026-12-03, option A), not graph:write.
+  // Any user may tick it; the Superadmin role is not needed. Ownership is still required.
+  server.registerTool(
+    'publish_graph',
+    {
+      title: 'Publish a graph (make it readable by anyone)',
+      description:
+        'Make a graph you own PUBLIC: anyone with the link can read it without signing in, and ' +
+        'it appears in lists and pages that show published graphs (e.g. the Articles list on a ' +
+        'site). Only do this when the user has asked for this graph to be published — never as ' +
+        'a side effect of other work. Nodes, edges, title and meta areas are untouched and the ' +
+        'graph keeps its id. Calling it on a graph that is already published changes nothing ' +
+        'and says so. A password-protected graph is reported in the result: the viewer still ' +
+        'asks for the password. unpublish_graph takes it back to private. This does not put a ' +
+        'page on a domain — that is publish_html_node. Requires the graph:publish scope.',
+      inputSchema: {
+        graphId: z.string().min(1).describe('The graph to publish.'),
+        expectedVersion: z
+          .number()
+          .int()
+          .optional()
+          .describe('Optional concurrency guard. Omit it to use the graph\'s current version.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        graphId: z.string(),
+        wasPublished: z.boolean(),
+        publicationState: z.string(),
+        passwordProtected: z.boolean(),
+        newVersion: z.number(),
+        title: z.string().nullable(),
+        metaArea: z.string().nullable(),
+        editorUrl: z.string(),
+        viewerUrl: z.string(),
+      },
+      // openWorldHint stays false: the change happens inside this system (a metadata flag), and
+      // the hint is reserved for tools whose effect leaves it (chat, publish_html_node). The
+      // widening is gated by graph:publish instead. Same call twice → same state.
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ graphId, expectedVersion }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:publish')
+      if (scopeErr) return scopeErr
+
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const access = await gs.checkAccess(env, actor, graphId, 'write')
+      if (!access.ok) return fromService(access)
+
+      let meta = {}
+      try {
+        meta = JSON.parse(access.graph.data)?.metadata || {}
+      } catch {
+        /* unparseable JSON has no metadata */
+      }
+      const passwordProtected = meta.passwordProtected === true
+      const pwNote = passwordProtected
+        ? '\nNote: the graph is password protected, so the viewer still asks visitors for the password.'
+        : ''
+
+      const current = await gs.currentVersion(env, graphId, actor)
+
+      if (access.isPublished) {
+        const links = gs.graphLinks(graphId, access.world)
+        return ok(
+          {
+            success: true,
+            graphId,
+            wasPublished: true,
+            publicationState: 'published',
+            passwordProtected,
+            newVersion: current,
+            title: meta.title || null,
+            metaArea: meta.metaArea || null,
+            ...links,
+          },
+          `Graph ${graphId} was already published, so nothing changed.\nViewer: ${links.viewerUrl}` + pwNote,
+        )
+      }
+
+      const version = Number.isInteger(expectedVersion) ? expectedVersion : current
+      const result = await gs.publishGraph(env, { graphId, expectedVersion: version, actor })
+      if (!result.ok) return fromService(result)
+
+      const { ok: _o, ...payload } = result
+      return ok(
+        { success: true, ...payload, wasPublished: false, passwordProtected },
+        `Published graph ${graphId}${result.title ? ` ("${result.title}")` : ''}. Anyone with the link can read it now.` +
+          pwNote +
+          `\nVersion is now ${result.newVersion}.\nViewer: ${result.viewerUrl}`,
+      )
+    },
+  )
+
   // ── unpublish_graph ───────────────────────────────────────────────────────
   //
   // Added 2026-11-10: two internal NIBI graphs (a payment voucher and a draft protocol) were
   // published and showed on nibi.no, and nothing here could take them back — the only fix was
   // the editor. Unpublishing only ever narrows who can read a graph, so it needs graph:write
-  // and ownership, not graph:publish. There is deliberately still no publish_graph tool.
+  // and ownership, not graph:publish. publish_graph (2026-12-03) is the other direction.
   server.registerTool(
     'unpublish_graph',
     {
@@ -5097,8 +5198,8 @@ ${result.warnings.join('\n')}` : ''),
         'graph that is not published changes nothing and says so. Two things it does NOT take ' +
         'down — tell the user when they apply: a page already put on a domain with ' +
         'publish_html_node stays live, and a graph with a seoSlug (reported in the result) is ' +
-        'still listed by the open list routes. There is no tool to publish a graph again: that ' +
-        'is done in the editor. Requires the graph:write scope.',
+        'still listed by the open list routes. publish_graph publishes it again. Requires the ' +
+        'graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to unpublish.'),
         expectedVersion: z
@@ -8900,6 +9001,7 @@ export const TOOL_NAMES = [
   'generate_image_openai',
   'update_graph_metadata',
   'set_graph_password',
+  'publish_graph',
   'unpublish_graph',
   'publish_html_node',
   'register_user',

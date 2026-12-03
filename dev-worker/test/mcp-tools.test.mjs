@@ -1805,12 +1805,88 @@ describe('unpublish_graph takes a published graph back to private', () => {
     assert.equal(e.code, gs.ERR.VERSION_CONFLICT)
   })
 
-  test('there is still no tool that publishes a graph', async () => {
+  test('unpublish_graph is listed for a read+write connection', async () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RW)
     const { tools } = await client.listTools()
     assert.ok(tools.some((x) => x.name === 'unpublish_graph'))
-    assert.ok(!tools.some((x) => x.name === 'publish_graph'))
+  })
+})
+
+describe('publish_graph makes a graph the caller owns public, behind graph:publish', () => {
+  const storedMeta = (raw, id) => JSON.parse(raw.prepare('SELECT data FROM knowledge_graphs WHERE id = ?').get(id).data).metadata
+  const ALICE_PUB = { ...ALICE_RW, auth: { ...ALICE_RW.auth, scope: ['graph:read', 'graph:write', 'graph:publish'] } }
+  const BOB_PUB = { ...BOB_RW, auth: { ...BOB_RW.auth, scope: ['graph:read', 'graph:write', 'graph:publish'] } }
+
+  test('a private graph becomes published, anonymous may read it, content is kept', async () => {
+    const { env, raw } = freshDb()
+    const { client } = await connect(env, ALICE_PUB)
+    const g = await callOk(client, 'create_graph', {
+      title: 'Article', metaArea: '#A',
+      nodes: [{ id: 'n1', label: 'Intro', type: 'fulltext', info: 'body' }],
+    })
+    assert.equal((await gs.checkReadAccess(env, null, g.graphId)).code, gs.ERR.FORBIDDEN_GRAPH, 'private before')
+    const r = await callOk(client, 'publish_graph', { graphId: g.graphId })
+    assert.equal(r.wasPublished, false)
+    assert.equal(r.publicationState, 'published')
+    assert.equal(r.passwordProtected, false)
+    assert.equal(r.newVersion, g.version + 1)
+    const meta = storedMeta(raw, g.graphId)
+    assert.equal(meta.publicationState, 'published')
+    assert.ok(meta.publishedAt)
+    assert.equal(meta.title, 'Article')
+    assert.equal((await gs.checkReadAccess(env, null, g.graphId)).ok, true, 'anonymous may read')
+    // And back again with unpublish_graph.
+    const u = await callOk(client, 'unpublish_graph', { graphId: g.graphId })
+    assert.equal(u.wasPublished, true)
+    assert.equal(storedMeta(raw, g.graphId).publicationState, 'private')
+  })
+
+  test('an already published graph is left alone: no new version', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_PUB)
+    const g = await callOk(client, 'create_graph', { title: 'T', metaArea: '#A' })
+    const first = await callOk(client, 'publish_graph', { graphId: g.graphId })
+    const again = await callOk(client, 'publish_graph', { graphId: g.graphId })
+    assert.equal(again.wasPublished, true)
+    assert.equal(again.newVersion, first.newVersion)
+  })
+
+  test('a read+write connection without graph:publish is refused, and nothing changes', async () => {
+    const { env, raw } = freshDb()
+    const { client } = await connect(env, ALICE_RW)
+    const g = await callOk(client, 'create_graph', { title: 'T', metaArea: '#A' })
+    const e = await callErr(client, 'publish_graph', { graphId: g.graphId })
+    assert.equal(e.code, gs.ERR.INSUFFICIENT_SCOPE)
+    assert.equal(e.requiredScope, 'graph:publish')
+    assert.equal(storedMeta(raw, g.graphId).publicationState, 'private')
+  })
+
+  test("another user's graph is refused even with the publish scope", async () => {
+    const { env, raw } = freshDb()
+    const { client: alice } = await connect(env, ALICE_PUB)
+    const g = await callOk(alice, 'create_graph', { title: 'Hers', metaArea: '#A' })
+    const { client: bob } = await connect(env, BOB_PUB)
+    assert.equal((await callErr(bob, 'publish_graph', { graphId: g.graphId })).code, gs.ERR.FORBIDDEN_GRAPH)
+    assert.equal(storedMeta(raw, g.graphId).publicationState, 'private')
+  })
+
+  test('a stale expectedVersion is a conflict', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_PUB)
+    const g = await callOk(client, 'create_graph', { title: 'T', metaArea: '#A' })
+    await callOk(client, 'update_graph_metadata', { graphId: g.graphId, fields: { metaArea: '#A #B' } })
+    const e = await callErr(client, 'publish_graph', { graphId: g.graphId, expectedVersion: g.version })
+    assert.equal(e.code, gs.ERR.VERSION_CONFLICT)
+  })
+
+  test('update_graph_metadata still cannot publish', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_PUB)
+    const g = await callOk(client, 'create_graph', { title: 'T', metaArea: '#A' })
+    const res = await client.callTool({ name: 'update_graph_metadata', arguments: { graphId: g.graphId, fields: { publicationState: 'published' } } })
+    const pub = (await gs.checkReadAccess(env, null, g.graphId)).ok
+    assert.equal(pub, false, JSON.stringify(res))
   })
 })
 
