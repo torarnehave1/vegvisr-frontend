@@ -124,6 +124,12 @@ service = "vemotion-worker"
 binding = "REALTIME_WORKER"
 service = "realtime-worker"
 
+# perplexity_search from the MCP tools (web-search-service.js, 2026-12-03). Sent with the caller's
+# userId and X-Require-User-Key: 1, so the caller's own Perplexity key pays, never the platform's.
+[[services]]
+binding = "PERPLEXITY_WORKER"
+service = "perplexity-worker"
+
 # The public origin this worker is reached on. It becomes the OAuth issuer and the RFC 9728
 # resource identifier (`<origin>/mcp`), which is the audience of every access token. Override it
 # in .dev.vars for local testing; the protected-resource document is only served for a request

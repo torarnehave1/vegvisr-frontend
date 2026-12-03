@@ -83,7 +83,7 @@ export default {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-user-role, X-API-Token, x-user-email',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-user-role, X-API-Token, x-user-email, X-Require-User-Key',
       'Content-Type': 'application/json'
     }
 
@@ -185,6 +185,20 @@ async function handleChat(request, env, corsHeaders) {
 
   // Get API key from D1 database or fall back to system key
   const userKey = await getUserApiKey(env, userId, 'perplexity')
+
+  // vegr.ai and the VEGR.AI MCP server send X-Require-User-Key: 1 (architect 2026-12-02/03): access
+  // follows the user's own key (or one an administrator gave them), so the platform key never
+  // pays for it. Callers without the header are unchanged.
+  if (!userKey && request.headers.get('X-Require-User-Key') === '1') {
+    return new Response(JSON.stringify({
+      error: 'No Perplexity key for this user. Save one under My keys in vegr.ai (vegr.ai/?view=keys), or ask the administrator for one.',
+      code: 'no_key'
+    }), {
+      status: 403,
+      headers: corsHeaders
+    })
+  }
+
   const PERPLEXITY_API_KEY = userKey || env.PERPLEXITY_API_KEY
 
   if (!PERPLEXITY_API_KEY) {

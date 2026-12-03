@@ -5772,3 +5772,76 @@ describe('realtime removals are two calls: a preview that changes nothing, then 
     assert.match(res.content[0].text, /VALID NOW · id t-2/)
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// perplexity_search (2026-12-03)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('perplexity_search searches the web through perplexity-worker with the caller\'s own key', () => {
+  /** perplexity-worker, faked as the PERPLEXITY_WORKER binding. Records every request. */
+  function perplexityWorker(body, status = 200) {
+    const calls = []
+    return {
+      calls,
+      fetch: async (url, init = {}) => {
+        calls.push({ url: String(url), headers: init.headers || {}, body: JSON.parse(init.body || '{}') })
+        return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+      },
+    }
+  }
+  const ANSWER = {
+    model: 'sonar-pro',
+    choices: [{ message: { content: 'Oslo is the capital of Norway [1].' } }],
+    citations: ['https://en.wikipedia.org/wiki/Oslo'],
+    search_results: [{ title: 'Oslo - Wikipedia', url: 'https://en.wikipedia.org/wiki/Oslo', snippet: 'Oslo is…', date: '2026-11-30' }],
+  }
+  function seededWith(worker) {
+    const { env, raw } = freshDb()
+    seedUsers(raw)
+    env.PERPLEXITY_WORKER = worker
+    return env
+  }
+
+  test('it sends the caller\'s user id and X-Require-User-Key, and returns the answer with its sources', async () => {
+    const w = perplexityWorker(ANSWER)
+    const { client } = await connect(seededWith(w), ALICE_RO)
+    const r = await callOk(client, 'perplexity_search', { query: 'capital of Norway' })
+    assert.equal(w.calls.length, 1)
+    assert.equal(w.calls[0].url, 'https://perplexity-worker/sonar-pro')
+    assert.equal(w.calls[0].headers['X-Require-User-Key'], '1')
+    assert.equal(w.calls[0].body.userId, 'u-alice', 'the user id from config, not the e-mail')
+    assert.equal(w.calls[0].body.search_recency_filter, null, 'any time, not the worker\'s month default')
+    assert.equal(r.answer, 'Oslo is the capital of Norway [1].')
+    assert.deepEqual(r.sources, [{ title: 'Oslo - Wikipedia', url: 'https://en.wikipedia.org/wiki/Oslo', snippet: 'Oslo is…', date: '2026-11-30' }])
+  })
+
+  test('model, recency and domains are passed on', async () => {
+    const w = perplexityWorker(ANSWER)
+    const { client } = await connect(seededWith(w), ALICE_RO)
+    await callOk(client, 'perplexity_search', { query: 'q', model: 'sonar', recency: 'week', domains: ['regjeringen.no'] })
+    assert.equal(w.calls[0].url, 'https://perplexity-worker/sonar')
+    assert.equal(w.calls[0].body.search_recency_filter, 'week')
+    assert.deepEqual(w.calls[0].body.search_domain_filter, ['regjeringen.no'])
+  })
+
+  test('no key for the user comes back as an error with reason no_key and the worker\'s words', async () => {
+    const w = perplexityWorker({ error: 'No Perplexity key for this user. Save one under My keys in vegr.ai.', code: 'no_key' }, 403)
+    const { client } = await connect(seededWith(w), ALICE_RO)
+    const e = await callErr(client, 'perplexity_search', { query: 'q' })
+    assert.equal(e.reason, 'no_key')
+    assert.match(e.message, /My keys/)
+  })
+
+  test('it needs graph:read and is read-only', async () => {
+    const w = perplexityWorker(ANSWER)
+    const env = seededWith(w)
+    const denied = await connect(env, { ...ALICE_RO, auth: { ...ALICE_RO.auth, scope: ['contacts:read'] } })
+    const e = await callErr(denied.client, 'perplexity_search', { query: 'q' })
+    assert.equal(e.requiredScope, 'graph:read')
+    assert.equal(w.calls.length, 0)
+    const { client } = await connect(env, ALICE_RO)
+    const { tools } = await client.listTools()
+    const t = tools.find((x) => x.name === 'perplexity_search')
+    assert.equal(t.annotations.readOnlyHint, true)
+    assert.ok(!('userId' in t.inputSchema.properties) && !('email' in t.inputSchema.properties))
+  })
+})
