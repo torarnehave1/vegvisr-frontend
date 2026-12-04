@@ -8,7 +8,8 @@
 //   1. Bindings: every KV / D1 / R2 / service binding on the running worker is written into the
 //      worker's wrangler.toml for this deploy (a declared one must have the same id, or the guard
 //      fails). Plain-text vars and secrets are left alone: --keep-vars and Cloudflare keep them.
-//      Any other binding type (Durable Object, queue, AI, …) fails the guard — add it by hand.
+//      Workers AI is copied too. Any other type (Durable Object, queue, …) fails the guard — add
+//      it by hand.
 //   2. Routes: every `pathname === '...'` route the running code serves must exist in the worker's
 //      own .js files.
 //   3. Runtime: production's compatibility_date / compatibility_flags and workers.dev setting are
@@ -76,6 +77,9 @@ for (const b of settings.bindings || []) {
   } else if (b.type === 'service') {
     toml += `\n[[services]]\nbinding = "${b.name}"\nservice = "${b.service}"\n` +
       (b.environment && b.environment !== 'production' ? `environment = "${b.environment}"\n` : '')
+  } else if (b.type === 'ai') {
+    if (/^\[ai\]/m.test(toml)) continue
+    toml += `\n[ai]\nbinding = "${b.name}"\n`
   } else {
     problems.push(`production has a ${b.type} binding "${b.name}" that this guard cannot copy — declare it in wrangler.toml`)
     continue
