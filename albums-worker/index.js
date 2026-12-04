@@ -325,6 +325,25 @@ const summarizeAlbum = (name, record) => {
   }
 }
 
+// READ ACCESS (2026-12-04). Until this date every signed-in user got the NAME of every album in
+// the shared namespace from GET /photo-albums, and the full record (every image key) of any album
+// from GET /photo-album — only the writes checked ownership. A starter user testing the MCP
+// server saw 48 album names belonging to the owner and other customers (NIBI, SODESIGN, …).
+//
+// The rule now: the Superadmin reads everything; anyone else reads an album they created, or one
+// that is published (isShared — its share link is public anyway, so reading it by name reveals
+// nothing new). An album with no recorded owner (createdBy null, from before ownership existed —
+// `agent-generated` is one, shared by every Agent-Builder user) is the Superadmin's only: nobody
+// can tell whose images are in it. Writes are unchanged — photos-worker /upload still lets anyone
+// add to an ownerless album, which is how generate_image keeps working for everyone.
+// The list shows only an album the caller OWNS (or everything, for the Superadmin) — never someone
+// else's published album, whose name is theirs to share through its link, not ours to list.
+const isAlbumOwner = (auth, record) =>
+  !!record?.createdBy && (record.createdBy === auth.userId || record.createdBy === auth.email)
+
+const canReadAlbum = (auth, record) =>
+  auth.role === 'Superadmin' || isAlbumOwner(auth, record) || (!!record?.createdBy && !!record?.isShared)
+
 const handleListPhotoAlbums = async (request, env) => {
   if (!env.PHOTO_ALBUMS) {
     return createErrorResponse('Album storage is not configured', 500)
@@ -336,18 +355,26 @@ const handleListPhotoAlbums = async (request, env) => {
   const url = new URL(request.url)
   const includeMeta = url.searchParams.get('includeMeta') === '1'
   const list = await env.PHOTO_ALBUMS.list({ prefix: PHOTO_ALBUM_PREFIX })
-  if (!includeMeta) {
+  const isSuperadmin = auth.role === 'Superadmin'
+
+  if (!includeMeta && isSuperadmin) {
     const albums = list.keys.map((key) => key.name.slice(PHOTO_ALBUM_PREFIX.length))
     return createResponse(JSON.stringify({ albums }), 200)
   }
 
-  const albums = await Promise.all(
+  // Anyone but the Superadmin needs each record read to know whose it is.
+  const rows = await Promise.all(
     list.keys.map(async (key) => {
       const name = key.name.slice(PHOTO_ALBUM_PREFIX.length)
       const record = await readPhotoAlbum(env, name)
-      return summarizeAlbum(name, record)
+      return { name, record }
     })
   )
+  const visible = isSuperadmin ? rows : rows.filter(({ record }) => isAlbumOwner(auth, record))
+  if (!includeMeta) {
+    return createResponse(JSON.stringify({ albums: visible.map(({ name }) => name) }), 200)
+  }
+  const albums = visible.map(({ name, record }) => summarizeAlbum(name, record))
   return createResponse(JSON.stringify({ albums }), 200)
 }
 
@@ -365,7 +392,8 @@ const handleGetPhotoAlbum = async (request, env) => {
     return createErrorResponse('Album name is required', 400)
   }
   const album = await readPhotoAlbum(env, name)
-  if (!album) {
+  // Someone else's album answers exactly like a missing one, so a name cannot be probed.
+  if (!album || !canReadAlbum(auth, album)) {
     return createErrorResponse('Album not found', 404)
   }
   return createResponse(JSON.stringify(album), 200)

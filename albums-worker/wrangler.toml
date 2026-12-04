@@ -1,0 +1,31 @@
+# albums-worker (vegvisr-albums-worker) — photo album records in KV → albums.vegvisr.org
+#
+# Tracked in git (public repo): names and ids ONLY — never a key, password, e-mail or phone.
+# Deployed by .github/workflows/deploy-albums-worker.yml (tests → owner's approval → guard →
+# deploy → live check). Before this file existed (2026-12-04) the worker was only ever deployed
+# by hand, so the guard (predeploy-guard.mjs) compares this file with the RUNNING worker first:
+# it refuses to deploy if production has a binding this file lacks or serves a route this source
+# does not, and it copies production's compatibility_date / compatibility_flags / workers.dev
+# setting into this file so a deploy never changes them by accident.
+#
+# No `routes` here ON PURPOSE: with none configured, wrangler leaves the worker's existing
+# routes / custom domain (albums.vegvisr.org) exactly as they are in Cloudflare.
+# No [vars] block ON PURPOSE: the deploy uses --keep-vars, so anything set in the dashboard stays.
+name = "vegvisr-albums-worker"
+main = "index.js"
+compatibility_date = "2024-09-23"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "PHOTO_ALBUMS"
+id = "baaee7b2eac9483990ab74df37547e86"
+
+[[d1_databases]]
+binding = "vegvisr_org"
+database_name = "vegvisr_org"
+database_id = "507d1efd-1dda-45ef-971f-52d2c8e8afe8"
+
+# World Founder storage: mints a proxy token at agent-worker (/world-photos/token).
+[[services]]
+binding = "AGENT_WORKER"
+service = "agent-worker"

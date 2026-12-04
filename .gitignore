@@ -56,6 +56,8 @@ main-worker/wrangler.toml
 # agent-worker (code in Agent-Builder): same rule — no secrets, vars kept on the dashboard
 # (.github/workflows/deploy-agent-worker.yml).
 !/agent-worker-deploy/wrangler.toml
+# albums-worker: same rule — names and ids only (.github/workflows/deploy-albums-worker.yml).
+!/albums-worker/wrangler.toml
 nodetest.js
 
 # Documentation with potential secrets

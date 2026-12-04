@@ -1,0 +1,78 @@
+# Deploys albums-worker (vegvisr-albums-worker → albums.vegvisr.org, photo album records)
+# from GitHub: syntax check + read-access tests → the owner's approval → guard → wrangler deploy
+# → live check.
+#
+# Same gate as deploy-dev-worker.yml: the deploy job runs in the `mcp-production` environment,
+# which has a required reviewer, and CLOUDFLARE_API_TOKEN exists ONLY as a secret of that
+# environment. Never add it as a repository secret.
+#
+# albums-worker/wrangler.toml is tracked (public repo): names and ids only. The worker was only
+# ever deployed by hand before 2026-12-04, so predeploy-guard.mjs compares the toml and index.js
+# with the RUNNING worker before anything is deployed (see that file).
+name: Deploy albums-worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'albums-worker/**'
+      - '.github/workflows/deploy-albums-worker.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-albums-worker
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 1/4 syntax check + read-access tests
+        run: |
+          node --check albums-worker/index.js
+          node albums-worker/test-read-access.mjs
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: mcp-production
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 5d9b2060ef095c777711a8649c24914e
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+
+      - name: Check the Cloudflare token is set
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Environment secret CLOUDFLARE_API_TOKEN is missing — gh secret set CLOUDFLARE_API_TOKEN --env mcp-production"
+            exit 1
+          fi
+
+      - name: 2/4 guard (compare with the running worker)
+        run: node albums-worker/predeploy-guard.mjs
+
+      - name: 3/4 deploy
+        working-directory: albums-worker
+        run: npx wrangler deploy --keep-vars
+
+      - name: 4/4 live check (albums.vegvisr.org answers, list still needs a token)
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://albums.vegvisr.org/health)
+          echo "albums.vegvisr.org/health → HTTP $code"
+          case "$code" in 200) ;; *) echo "::error::albums-worker /health did not answer 200 after deploy"; exit 1;; esac
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://albums.vegvisr.org/photo-albums)
+          echo "GET /photo-albums without a token → HTTP $code"
+          case "$code" in 401) ;; *) echo "::error::/photo-albums did not answer 401 without a token"; exit 1;; esac
