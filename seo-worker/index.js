@@ -264,6 +264,32 @@ async function handleGenerate(request, env, corsHeaders) {
         console.log('Storing mapping for graphId:', graphId)
         await env.SEO_PAGES.put(mappingKey(worldHost, graphId), slug)
 
+        // The graph's earlier page on the platform host (seo.vegvisr.org/graph/<slug>) now points
+        // at the World's page, so the two never compete in search (architect, 2026-12-04). The
+        // platform mapping is kept, so a later republish under a new World slug moves the target.
+        // The record keeps title/description/ogImage, so /meta-by-graph still answers.
+        if (worldHost) {
+          const platformSlug = await env.SEO_PAGES.get(mappingKey(null, graphId))
+          if (platformSlug) {
+            const old = JSON.parse((await env.SEO_PAGES.get(pageKey(null, platformSlug))) || 'null')
+            if (old && old.graphId === graphId) {
+              await env.SEO_PAGES.put(
+                pageKey(null, platformSlug),
+                JSON.stringify({
+                  graphId,
+                  slug: platformSlug,
+                  title,
+                  description,
+                  ogImage,
+                  redirectToUrl: worldPage.canonicalUrl,
+                  movedAt: new Date().toISOString(),
+                })
+              )
+              console.log('Platform page redirected to World page:', platformSlug, '->', worldPage.canonicalUrl)
+            }
+          }
+        }
+
         console.log('Successfully stored data in KV')
       } catch (kvError) {
         console.error('KV storage error:', kvError)
@@ -345,6 +371,15 @@ async function handleGraphPage(request, env, url, corsHeaders) {
   }
 
   // Old slug of a graph that has since been republished under another one.
+  // A platform page whose graph has since been published on its World's own SEO host.
+  // ?format=json still answers from the record (it keeps title, description, ogImage).
+  if (pageData.redirectToUrl && (url.searchParams.get('format') || '').toLowerCase() !== 'json') {
+    return new Response(null, {
+      status: 301,
+      headers: { ...corsHeaders, Location: `${pageData.redirectToUrl}${isRawRoute ? '/raw' : ''}` },
+    })
+  }
+
   if (pageData.redirectTo && pageData.redirectTo !== slug) {
     const target = new URL(url)
     if (worldHost) target.host = worldHost
