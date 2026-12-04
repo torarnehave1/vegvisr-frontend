@@ -362,13 +362,15 @@ const handleListR2Images = async (request, env) => {
       if (!auth.valid) {
         return createErrorResponse(auth.error, 401)
       }
+      // An ownerless album (createdBy null — `agent-generated` and others from before ownership)
+      // is the Superadmin's only: nobody can tell whose images are in it. Until 2026-12-04 the
+      // `album.createdBy &&` here let ANY signed-in user read it. Same rule as albums-worker.
+      // Someone else's album answers 404, like a missing one, so names cannot be probed.
       if (
         auth.role !== 'Superadmin' &&
-        album.createdBy &&
-        album.createdBy !== auth.userId &&
-        album.createdBy !== auth.email
+        (!album.createdBy || (album.createdBy !== auth.userId && album.createdBy !== auth.email))
       ) {
-        return createErrorResponse('Unauthorized to view this album', 403)
+        return createErrorResponse('Album not found', 404)
       }
     }
     // Per-image opt-out (album.hiddenImages, set from the Photos app). It applies to the SHARE-LINK

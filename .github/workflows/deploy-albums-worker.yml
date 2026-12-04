@@ -7,7 +7,7 @@
 # environment. Never add it as a repository secret.
 #
 # albums-worker/wrangler.toml is tracked (public repo): names and ids only. The worker was only
-# ever deployed by hand before 2026-12-04, so predeploy-guard.mjs compares the toml and index.js
+# ever deployed by hand before 2026-12-04, so scripts/worker-predeploy-guard.mjs compares the toml and index.js
 # with the RUNNING worker before anything is deployed (see that file).
 name: Deploy albums-worker
 
@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - 'albums-worker/**'
+      - 'scripts/worker-predeploy-guard.mjs'
       - '.github/workflows/deploy-albums-worker.yml'
   workflow_dispatch:
 
@@ -62,7 +63,7 @@ jobs:
           fi
 
       - name: 2/4 guard (compare with the running worker)
-        run: node albums-worker/predeploy-guard.mjs
+        run: node scripts/worker-predeploy-guard.mjs albums-worker
 
       - name: 3/4 deploy
         working-directory: albums-worker

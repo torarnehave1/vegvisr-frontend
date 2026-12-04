@@ -1,0 +1,34 @@
+# photos-worker (vegvisr-photos-worker) — photo upload, gallery and album views → photos-api.vegvisr.org
+#
+# Tracked in git (public repo): names and ids ONLY — never a key, password, e-mail or phone.
+# Deployed by .github/workflows/deploy-photos-worker.yml (tests → owner's approval → guard →
+# deploy → live check). Before 2026-12-04 the worker was only ever deployed by hand, so
+# scripts/worker-predeploy-guard.mjs compares this file with the RUNNING worker first: it copies
+# production's R2 buckets and any other KV/D1/service binding not declared here into the CI
+# checkout, refuses to deploy if the running code serves a route this source lacks, and pins
+# production's compatibility_date / flags / workers.dev setting.
+#
+# No `routes` here ON PURPOSE: with none configured, wrangler leaves the existing route / custom
+# domain (photos-api.vegvisr.org) exactly as it is in Cloudflare.
+# No [vars] block ON PURPOSE: PHOTOS_BASE_URL, FAVICONS_BASE_URL and OPENAI_WORKER_BASE_URL, if
+# set, live in the dashboard; the deploy uses --keep-vars so they stay.
+name = "vegvisr-photos-worker"
+main = "index.js"
+compatibility_date = "2024-09-23"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "PHOTO_ALBUMS"
+id = "baaee7b2eac9483990ab74df37547e86"
+
+[[d1_databases]]
+binding = "vegvisr_org"
+database_name = "vegvisr_org"
+database_id = "507d1efd-1dda-45ef-971f-52d2c8e8afe8"
+
+# World Founder storage: mints a proxy token at agent-worker.
+[[services]]
+binding = "AGENT_WORKER"
+service = "agent-worker"
+
+# PHOTOS_BUCKET and FAVICONS_BUCKET (R2) are copied from production by the guard at deploy time.

@@ -58,6 +58,8 @@ main-worker/wrangler.toml
 !/agent-worker-deploy/wrangler.toml
 # albums-worker: same rule — names and ids only (.github/workflows/deploy-albums-worker.yml).
 !/albums-worker/wrangler.toml
+# photos-worker: same rule (.github/workflows/deploy-photos-worker.yml).
+!/photos-worker/wrangler.toml
 nodetest.js
 
 # Documentation with potential secrets

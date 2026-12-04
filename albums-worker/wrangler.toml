@@ -3,7 +3,7 @@
 # Tracked in git (public repo): names and ids ONLY — never a key, password, e-mail or phone.
 # Deployed by .github/workflows/deploy-albums-worker.yml (tests → owner's approval → guard →
 # deploy → live check). Before this file existed (2026-12-04) the worker was only ever deployed
-# by hand, so the guard (predeploy-guard.mjs) compares this file with the RUNNING worker first:
+# by hand, so the guard (scripts/worker-predeploy-guard.mjs) compares this file with the RUNNING worker first:
 # it refuses to deploy if production has a binding this file lacks or serves a route this source
 # does not, and it copies production's compatibility_date / compatibility_flags / workers.dev
 # setting into this file so a deploy never changes them by accident.
