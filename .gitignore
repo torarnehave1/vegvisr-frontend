@@ -60,6 +60,8 @@ main-worker/wrangler.toml
 !/albums-worker/wrangler.toml
 # photos-worker: same rule (.github/workflows/deploy-photos-worker.yml).
 !/photos-worker/wrangler.toml
+# api-worker: same rule (.github/workflows/deploy-api-worker.yml).
+!/api-worker/wrangler.toml
 nodetest.js
 
 # Documentation with potential secrets

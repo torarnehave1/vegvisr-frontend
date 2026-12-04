@@ -1067,6 +1067,7 @@ import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/userStore'
+import { fetchPhotoLibrary } from '@/utils/photoLibrary'
 import { useAppBuilderStore } from '@/stores/appBuilderStore'
 import ImageSelector from '@/components/ImageSelector.vue'
 
@@ -2356,11 +2357,18 @@ const injectAIHelper = (htmlCode) => {
     }
 
     // Portfolio Images function
-    async function getPortfolioImages(quality = 'balanced') {
-      console.log('🎨 Fetching portfolio images with quality:', quality);
+    // Since 2026-12-04 a generated app can no longer list the whole shared photo bucket (that
+    // endpoint served every photo to anyone). Pass the shareId of a PUBLISHED album instead —
+    // Photos app → Share → the last part of https://seo.vegvisr.org/album/<shareId>.
+    async function getPortfolioImages(quality = 'balanced', shareId = '') {
+      console.log('🎨 Fetching portfolio images with quality:', quality, 'share:', shareId || '(none)');
+      if (!shareId) {
+        console.warn('🎨 getPortfolioImages needs the shareId of a published album: getPortfolioImages(quality, shareId)');
+        return [];
+      }
 
       try {
-        const response = await fetch('https://api.vegvisr.org/list-r2-images?size=small');
+        const response = await fetch('https://photos-api.vegvisr.org/list-r2-images?share=' + encodeURIComponent(shareId));
 
         if (!response.ok) {
           throw new Error('Failed to fetch portfolio images');
@@ -2684,9 +2692,7 @@ const openPortfolioModal = async () => {
   loadingPortfolioImages.value = true
 
   try {
-    const response = await fetch('https://api.vegvisr.org/list-r2-images?size=small')
-    const data = await response.json()
-    portfolioImages.value = data.images || []
+    portfolioImages.value = await fetchPhotoLibrary(userStore)
   } catch (error) {
     console.error('Error fetching portfolio images:', error)
     portfolioImages.value = []
@@ -2817,9 +2823,7 @@ const openPortfolioImagePicker = async () => {
   selectedPortfolioImages.value = [] // Clear previous selections
 
   try {
-    const response = await fetch('https://api.vegvisr.org/list-r2-images?size=small')
-    const data = await response.json()
-    portfolioImages.value = data.images || []
+    portfolioImages.value = await fetchPhotoLibrary(userStore)
   } catch (error) {
     console.error('Error fetching portfolio images:', error)
     portfolioImages.value = []

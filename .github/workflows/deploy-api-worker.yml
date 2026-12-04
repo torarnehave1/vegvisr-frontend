@@ -1,0 +1,82 @@
+# Deploys api-worker (vegvisr-api-worker → api.vegvisr.org) from GitHub:
+# syntax check → the owner's approval → guard → wrangler deploy → live check.
+#
+# Same gate as deploy-dev-worker.yml: the deploy job runs in the `mcp-production` environment,
+# which has a required reviewer, and CLOUDFLARE_API_TOKEN exists ONLY as a secret of that
+# environment. Never add it as a repository secret.
+#
+# api-worker was only ever deployed by hand before 2026-12-04. Its tracked wrangler.toml holds no
+# bindings: scripts/worker-predeploy-guard.mjs copies them from the RUNNING worker and stops the
+# deploy if production has anything this source would remove. --keep-vars keeps every key that
+# lives in the dashboard.
+name: Deploy api-worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'api-worker/**'
+      - 'scripts/worker-predeploy-guard.mjs'
+      - '.github/workflows/deploy-api-worker.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-api-worker
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 1/4 syntax check
+        run: node --check api-worker/index.js
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: mcp-production
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 5d9b2060ef095c777711a8649c24914e
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts
+        working-directory: api-worker
+
+      - name: Check the Cloudflare token is set
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Environment secret CLOUDFLARE_API_TOKEN is missing — gh secret set CLOUDFLARE_API_TOKEN --env mcp-production"
+            exit 1
+          fi
+
+      - name: 2/4 guard (compare with the running worker)
+        run: node scripts/worker-predeploy-guard.mjs api-worker
+
+      - name: 3/4 deploy
+        working-directory: api-worker
+        run: npx wrangler deploy --keep-vars
+
+      - name: 4/4 live check (api.vegvisr.org answers; the photo bucket is no longer public)
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/health)
+          echo "api.vegvisr.org/health → HTTP $code"
+          case "$code" in 200) ;; *) echo "::error::api-worker /health did not answer 200 after deploy"; exit 1;; esac
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/style-templates)
+          echo "api.vegvisr.org/style-templates → HTTP $code"
+          case "$code" in 200) ;; *) echo "::error::/style-templates did not answer 200 after deploy"; exit 1;; esac
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/list-r2-images)
+          echo "GET /list-r2-images without a token → HTTP $code"
+          case "$code" in 401) ;; *) echo "::error::/list-r2-images answered $code without a token (expected 401)"; exit 1;; esac

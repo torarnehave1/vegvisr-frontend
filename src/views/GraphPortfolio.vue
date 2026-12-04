@@ -1058,6 +1058,7 @@ import { useRouter } from 'vue-router'
 import { useKnowledgeGraphStore } from '@/stores/knowledgeGraphStore'
 import { usePortfolioStore } from '@/stores/portfolioStore'
 import { useUserStore } from '@/stores/userStore'
+import { fetchPhotoLibrary } from '@/utils/photoLibrary'
 import { useContentFilter } from '@/composables/useContentFilter'
 import { fetchChatSessionCount, deleteChatSessionsByGraph } from '@/composables/useChatSessions'
 import { Modal } from 'bootstrap'
@@ -2695,9 +2696,7 @@ const resetMetaAreas = async () => {
 
 const fetchR2Images = async () => {
   try {
-    const res = await fetch('https://api.vegvisr.org/list-r2-images?size=small')
-    const data = await res.json()
-    r2Images.value = data.images
+    r2Images.value = await fetchPhotoLibrary(userStore)
   } catch {
     // Error fetching R2 images
   }

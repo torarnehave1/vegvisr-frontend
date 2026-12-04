@@ -2704,6 +2704,7 @@ import { ref, onMounted, computed, watch, nextTick, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Modal } from 'bootstrap'
 import { useUserStore } from '@/stores/userStore'
+import { fetchPhotoLibrary } from '@/utils/photoLibrary'
 import { useKnowledgeGraphStore } from '@/stores/knowledgeGraphStore'
 import { useBranding } from '@/composables/useBranding'
 import { fetchChatSessionCount } from '@/composables/useChatSessions'
@@ -6855,9 +6856,7 @@ const openPortfolioImageModal = async () => {
   loadingPortfolioImages.value = true
 
   try {
-    const response = await fetch('https://api.vegvisr.org/list-r2-images?size=small')
-    const data = await response.json()
-    portfolioImages.value = data.images || []
+    portfolioImages.value = await fetchPhotoLibrary(userStore)
   } catch (error) {
     console.error('Error fetching portfolio images:', error)
     portfolioImages.value = []

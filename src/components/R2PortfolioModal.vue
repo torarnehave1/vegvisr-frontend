@@ -242,6 +242,10 @@
 
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
+import { useUserStore } from '@/stores/userStore'
+import { fetchPhotoLibrary, fetchPhotoAlbumNames } from '@/utils/photoLibrary'
+
+const userStore = useUserStore()
 
 const props = defineProps({
   isOpen: {
@@ -427,23 +431,11 @@ const getOutputImageUrl = (baseUrl) => {
   return baseUrl + params
 }
 
-const buildListUrl = () => {
-  const url = new URL('https://api.vegvisr.org/list-r2-images?size=small')
-  if (selectedAlbum.value) {
-    url.searchParams.set('album', selectedAlbum.value)
-  }
-  return url.toString()
-}
 
 const fetchAlbums = async () => {
   try {
     albumError.value = ''
-    const res = await fetch('https://api.vegvisr.org/photo-albums')
-    if (!res.ok) {
-      throw new Error(`HTTP error! status: ${res.status}`)
-    }
-    const data = await res.json()
-    albums.value = Array.isArray(data?.albums) ? data.albums : []
+    albums.value = await fetchPhotoAlbumNames(userStore)
     if (selectedAlbum.value && !albums.value.includes(selectedAlbum.value)) {
       selectedAlbum.value = ''
     }
@@ -457,14 +449,7 @@ const fetchAlbums = async () => {
 const fetchR2Images = async () => {
   try {
     console.log('🖼️ Fetching R2 portfolio images...')
-    const res = await fetch(buildListUrl())
-
-    if (!res.ok) {
-      throw new Error(`HTTP error! status: ${res.status}`)
-    }
-
-    const data = await res.json()
-    r2Images.value = data.images || []
+    r2Images.value = await fetchPhotoLibrary(userStore, { album: selectedAlbum.value })
     console.log(`✅ Successfully loaded ${r2Images.value.length} portfolio images`)
   } catch (error) {
     console.error('❌ Error fetching R2 images:', error)

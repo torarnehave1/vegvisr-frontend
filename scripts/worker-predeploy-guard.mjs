@@ -9,14 +9,15 @@
 //      worker's wrangler.toml for this deploy (a declared one must have the same id, or the guard
 //      fails). Plain-text vars and secrets are left alone: --keep-vars and Cloudflare keep them.
 //      Any other binding type (Durable Object, queue, AI, …) fails the guard — add it by hand.
-//   2. Routes: every `pathname === '...'` route the running code serves must exist in index.js.
+//   2. Routes: every `pathname === '...'` route the running code serves must exist in the worker's
+//      own .js files.
 //   3. Runtime: production's compatibility_date / compatibility_flags and workers.dev setting are
 //      copied into wrangler.toml.
 // Any mismatch fails the job with the exact difference, and nothing is deployed. The toml edits
 // are made in the CI checkout only; git is never changed.
 //
 //   node scripts/worker-predeploy-guard.mjs <worker-dir>   (needs CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID)
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const dir = resolve(process.argv[2] || '.')
@@ -93,9 +94,14 @@ if (!res.ok) {
 const live = await res.text()
 const routesIn = (code) => new Set([...code.matchAll(/pathname\s*===\s*['"]([^'"]+)['"]/g)].map((m) => m[1]))
 const liveRoutes = routesIn(live)
-const ourRoutes = routesIn(readFileSync(srcPath, 'utf8'))
+// Every .js file of the worker, not just index.js: a multi-file worker's routes can live in modules.
+const sourceFiles = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) =>
+  e.name === 'node_modules' || e.name.startsWith('.') ? []
+    : e.isDirectory() ? sourceFiles(join(d, e.name))
+      : /\.(m?js)$/.test(e.name) ? [join(d, e.name)] : [])
+const ourRoutes = routesIn(sourceFiles(dir).map((f) => readFileSync(f, 'utf8')).join('\n'))
 const missing = [...liveRoutes].filter((r) => !ourRoutes.has(r))
-if (missing.length) problems.push(`the running worker serves ${missing.join(', ')}, which index.js does not — deploying would delete them`)
+if (missing.length) problems.push(`the running worker serves ${missing.join(', ')}, which this source does not — deploying would delete them`)
 console.log(`live routes: ${[...liveRoutes].join(', ')}`)
 
 if (problems.length) {

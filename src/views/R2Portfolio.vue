@@ -14,6 +14,10 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
+import { useUserStore } from '@/stores/userStore'
+import { fetchPhotoLibrary } from '@/utils/photoLibrary'
+
+const userStore = useUserStore()
 
 // Define emits for parent component communication
 const emit = defineEmits(['image-selected'])
@@ -65,14 +69,7 @@ const selectImage = (img) => {
 onMounted(async () => {
   try {
     console.log('🖼️ Fetching R2 portfolio images...')
-    const res = await fetch('https://api.vegvisr.org/list-r2-images?size=small')
-
-    if (!res.ok) {
-      throw new Error(`HTTP error! status: ${res.status}`)
-    }
-
-    const data = await res.json()
-    images.value = data.images || []
+    images.value = await fetchPhotoLibrary(userStore)
     console.log(`✅ Successfully loaded ${images.value.length} portfolio images`)
   } catch (error) {
     console.error('❌ Error fetching R2 images:', error)

@@ -1756,7 +1756,21 @@ const handleGenerateImagePrompt = async (request, env) => {
   }
 }
 
+// Until 2026-12-04 this listed the first 1000 objects of the shared photo bucket to anyone on the
+// internet, without a token (864 images). The app's pickers now read the user's OWN photos from
+// photos-api.vegvisr.org/list-r2-images (src/utils/photoLibrary.js). This copy is kept for the
+// Superadmin only; everyone else is told where to go.
 const handleListR2Images = async (request, env) => {
+  const token = request.headers.get('X-API-Token') || ''
+  const user = token
+    ? await env.vegvisr_org.prepare('SELECT Role FROM config WHERE emailVerificationToken = ?').bind(token).first().catch(() => null)
+    : null
+  if (!user) {
+    return createErrorResponse('Sign in required. Your photos are at https://photos-api.vegvisr.org/list-r2-images (send X-API-Token).', 401)
+  }
+  if (user.Role !== 'Superadmin') {
+    return createErrorResponse('Use https://photos-api.vegvisr.org/list-r2-images for your own photos.', 403)
+  }
   const list = await env.MY_R2_BUCKET.list()
   // Only include common image extensions
   const images = list.objects

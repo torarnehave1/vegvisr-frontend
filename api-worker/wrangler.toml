@@ -1,0 +1,16 @@
+# api-worker (vegvisr-api-worker) → api.vegvisr.org
+#
+# Tracked in git (public repo): names and ids ONLY — never a key, password, e-mail or phone.
+# Deployed by .github/workflows/deploy-api-worker.yml (syntax check → owner's approval → guard →
+# deploy → live check). Before 2026-12-04 the worker was only ever deployed by hand, so
+# scripts/worker-predeploy-guard.mjs fills in every KV / D1 / R2 / service binding from the
+# RUNNING worker at deploy time, refuses to deploy if production has a binding of another kind or
+# serves a route this source lacks, and pins production's compatibility_date / flags / workers.dev.
+#
+# No bindings, routes or [vars] here ON PURPOSE: the guard copies the bindings, wrangler leaves
+# the existing route (api.vegvisr.org) alone when none is configured, and --keep-vars keeps every
+# dashboard variable and secret (API keys live there, never here).
+name = "vegvisr-api-worker"
+main = "index.js"
+compatibility_date = "2025-03-13"
+workers_dev = true
