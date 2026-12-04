@@ -869,6 +869,13 @@ const handleUpload = async (request, env) => {
           502
         )
       }
+      // The display name the uploader gave (VidoCut, Khalle send the original file name). The
+      // world-mode album listing reads it from this central namespace by key, the same as the
+      // shared-bucket path below; until 2026-12-04 this branch skipped it, so a founder's uploads
+      // showed only their timestamp key.
+      if (metadataInput.name || metadataInput.displayName || metadataInput.tags.length > 0) {
+        await writeImageMetadata(env, body.key, metadataInput)
+      }
       uploadedKeys.push(body.key)
       continue
     }
