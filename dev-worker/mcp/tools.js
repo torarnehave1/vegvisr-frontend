@@ -451,12 +451,19 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
       if (!result.ok) return fromService(result)
 
       const { ok: _o, ...payload } = result
+      // A World graph is NOT private to its creator: checkAccess() lets every member of the World
+      // (its tag), its founder and a Superadmin read and change it. Until 2026-12-04 this text said
+      // "nobody else can see it" for World graphs too, and a client told its user the opposite of
+      // the truth.
       return ok(
         { success: true, ...payload },
-        `Created private graph "${result.title}" (${result.graphId}) at version ${result.version}` +
-          (result.world ? `, stored in ${result.world}'s own storage.\n` : '.\n') +
+        (result.world
+          ? `Created graph "${result.title}" (${result.graphId}) at version ${result.version}, stored in ${result.world}'s own storage.\n`
+          : `Created private graph "${result.title}" (${result.graphId}) at version ${result.version}.\n`) +
           `Editor: ${result.editorUrl}\nViewer: ${result.viewerUrl}\n` +
-          `It is private — nobody else can see it until you publish it explicitly.`,
+          (result.world
+            ? `Every member of ${result.world}, its founder and a Superadmin can read and change it. It is not on the public web until you publish it.`
+            : `It is private — nobody else can see it until you publish it explicitly.`),
       )
     },
   )
