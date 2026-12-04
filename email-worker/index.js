@@ -448,11 +448,13 @@ async function resolveWhiteLabelSender(env2, redirectUrl) {
   if (!host || host.endsWith("vegvisr.org"))
     return null;
   let founderEmail = null;
+  let holderEmail = null;
   let matchedDomain = null;
   for (const cand of domainCandidates(host)) {
-    const row = await env2.vegvisr_org.prepare("SELECT founder_email FROM world_founders WHERE domain = ?").bind(cand).first();
+    const row = await env2.vegvisr_org.prepare("SELECT founder_email, account_holder_email FROM world_founders WHERE domain = ?").bind(cand).first();
     if (row?.founder_email) {
       founderEmail = row.founder_email;
+      holderEmail = row.account_holder_email || null;
       matchedDomain = cand;
       break;
     }
@@ -477,10 +479,15 @@ async function resolveWhiteLabelSender(env2, redirectUrl) {
   }
   if (!founderEmail)
     return null;
-  const data2 = await loadUserSettings(env2, founderEmail);
-  const settings = data2.settings || {};
-  const accounts2 = Array.isArray(settings.emailAccounts) ? settings.emailAccounts : [];
-  const passwords2 = settings.emailAccountPasswords || {};
+  // A World is two accounts that may differ: founder_email is the account the person SIGNS IN
+  // to, account_holder_email the account that holds the World (its Cloudflare account, and its
+  // sending mailboxes). Reading only the founder broke vitalinnsikt.no on 2026-12-04: the founder
+  // was moved to the person's sign-in account, which has no mailboxes, so no sender was found and
+  // the World's login template was skipped for the built-in Vegvisr e-mail.
+  // Founder first, holder only when the founder's settings give no sender (architect 2026-12-04,
+  // A2): every World whose founder has a mailbox keeps exactly the sender it had. Holder-first
+  // would have changed the sender of iamazing.page, lydmorah.net and movemetime.com unreviewed.
+  // Also changes slowyou.training (founder has no mailbox): it gets a World sender and template.
   // A World may NAME its sending address in its email-brand node (metadata.fromEmail).
   // Prefer it. The heuristic below only INFERS a sender — it takes an account on the same
   // domain, else the profile default — and picks the wrong address whenever the intended
@@ -489,8 +496,23 @@ async function resolveWhiteLabelSender(env2, redirectUrl) {
   // without a brand fromEmail behaves exactly as before.
   const brandMeta = await resolveWorldEmailBrand(env2, matchedDomain);
   const brandFrom = String(brandMeta?.fromEmail || "").trim().toLowerCase();
-  const brandNamed = brandFrom ? accounts2.find((a) => a.email && a.email.toLowerCase() === brandFrom && passwords2[a.id]) : null;
-  const account2 = brandNamed || accounts2.find((a) => a.email && a.email.toLowerCase().endsWith("@" + matchedDomain) && passwords2[a.id]) || accounts2.find((a) => a.isDefault && passwords2[a.id]) || accounts2.find((a) => passwords2[a.id]);
+  let account2 = null;
+  let passwords2 = {};
+  // Exact strings: loadUserSettings matches config.email exactly, as it always has.
+  const settingsOwners = [founderEmail, holderEmail].filter((e, i, all) => e && all.findIndex((x) => String(x).toLowerCase() === String(e).toLowerCase()) === i);
+  for (const owner of settingsOwners) {
+    const data2 = await loadUserSettings(env2, owner);
+    const settings = data2.settings || {};
+    const accounts2 = Array.isArray(settings.emailAccounts) ? settings.emailAccounts : [];
+    const pw = settings.emailAccountPasswords || {};
+    const brandNamed = brandFrom ? accounts2.find((a) => a.email && a.email.toLowerCase() === brandFrom && pw[a.id]) : null;
+    const found = brandNamed || accounts2.find((a) => a.email && a.email.toLowerCase().endsWith("@" + matchedDomain) && pw[a.id]) || accounts2.find((a) => a.isDefault && pw[a.id]) || accounts2.find((a) => pw[a.id]);
+    if (found) {
+      account2 = found;
+      passwords2 = pw;
+      break;
+    }
+  }
   if (!account2)
     return null;
   const appPassword2 = passwords2[account2.id];
