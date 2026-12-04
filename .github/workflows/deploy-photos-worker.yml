@@ -35,7 +35,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: 1/4 syntax check + read-access tests
+      - name: 1/4 syntax check + access tests
         run: |
           node --check photos-worker/index.js
           node photos-worker/test-read-access.mjs
@@ -69,7 +69,7 @@ jobs:
         working-directory: photos-worker
         run: npx wrangler deploy --keep-vars
 
-      - name: 4/4 live check (photos-api.vegvisr.org answers, an unpublished album still needs a token)
+      - name: 4/4 live check (photos-api.vegvisr.org answers; an unpublished album and the whole bucket need a token)
         run: |
           code=$(curl -s -o /dev/null -w '%{http_code}' https://photos-api.vegvisr.org/health)
           echo "photos-api.vegvisr.org/health → HTTP $code"
@@ -77,3 +77,6 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' 'https://photos-api.vegvisr.org/list-r2-images?album=agent-generated')
           echo "GET /list-r2-images?album=agent-generated without a token → HTTP $code"
           case "$code" in 401) ;; *) echo "::error::an unpublished album answered $code without a token (expected 401)"; exit 1;; esac
+          code=$(curl -s -o /dev/null -w '%{http_code}' 'https://photos-api.vegvisr.org/list-r2-images')
+          echo "GET /list-r2-images (whole bucket) without a token → HTTP $code"
+          case "$code" in 401) ;; *) echo "::error::the whole bucket answered $code without a token (expected 401)"; exit 1;; esac

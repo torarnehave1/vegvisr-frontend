@@ -121,6 +121,92 @@ const enrichImageWithMetadata = async (env, image) => {
   }
 }
 
+// --- Who may see and change which photo in the SHARED bucket (2026-12-04) --------------------
+// Until this date GET /list-r2-images listed every photo in the shared bucket to anyone, without
+// a token (2 443 images), and /delete-r2-image, /trash/*, /image-metadata let any signed-in user
+// act on any key. The shared bucket has no per-object owner, so ownership is derived:
+//   - a key is the caller's if it is in an album they own, or they uploaded it (an `upload:`
+//     index entry, written by /upload from this date on — older uploads have none);
+//   - a key may be CHANGED (deleted, re-tagged, overwritten) only if it is the caller's AND sits in
+//     no album owned by anyone else or by no one — deleting cascades through every album, so a key
+//     shared with someone else's album is not the caller's alone to remove;
+//   - the Superadmin sees and changes everything, as before.
+// World Founders' own buckets are untouched: their requests never reach these checks.
+const UPLOAD_INDEX_PREFIX = 'upload:'
+const uploadIndexKey = (owner, key) => `${UPLOAD_INDEX_PREFIX}${owner}/${key}`
+const ownerIdsOf = (auth) => [auth.email, auth.userId].filter(Boolean)
+
+const recordUploadOwner = async (env, auth, key) => {
+  const owner = auth.email || auth.userId
+  if (!env.PHOTO_ALBUMS || !owner) return
+  await env.PHOTO_ALBUMS.put(uploadIndexKey(owner, key), new Date().toISOString())
+}
+
+const forgetUploadOwner = async (env, owner, key) => {
+  if (!env.PHOTO_ALBUMS || !owner) return
+  await env.PHOTO_ALBUMS.delete(uploadIndexKey(owner, key))
+}
+
+const uploadedBy = async (env, auth, key) => {
+  if (!env.PHOTO_ALBUMS) return null
+  for (const owner of ownerIdsOf(auth)) {
+    if (await env.PHOTO_ALBUMS.get(uploadIndexKey(owner, key))) return owner
+  }
+  return null
+}
+
+// One pass over the album records: keys in the caller's own albums, and keys in anyone else's
+// (or in an ownerless album).
+const albumKeyIndex = async (env, auth) => {
+  const own = new Set()
+  const foreign = new Set()
+  if (!env.PHOTO_ALBUMS) return { own, foreign }
+  const ids = ownerIdsOf(auth)
+  let cursor
+  do {
+    const page = await env.PHOTO_ALBUMS.list({ prefix: PHOTO_ALBUM_PREFIX, cursor })
+    for (const entry of page.keys) {
+      const album = await readPhotoAlbum(env, entry.name.slice(PHOTO_ALBUM_PREFIX.length))
+      if (!album || !Array.isArray(album.images)) continue
+      const target = album.createdBy && ids.includes(album.createdBy) ? own : foreign
+      for (const key of album.images) target.add(key)
+    }
+    cursor = page.list_complete === false ? page.cursor : undefined
+  } while (cursor)
+  return { own, foreign }
+}
+
+const canSeeKey = async (env, auth, key, index = null) => {
+  if (auth.role === 'Superadmin') return true
+  const idx = index || await albumKeyIndex(env, auth)
+  return idx.own.has(key) || !!(await uploadedBy(env, auth, key))
+}
+
+const canChangeKey = async (env, auth, key, index = null) => {
+  if (auth.role === 'Superadmin') return true
+  const idx = index || await albumKeyIndex(env, auth)
+  if (idx.foreign.has(key)) return false
+  return idx.own.has(key) || !!(await uploadedBy(env, auth, key))
+}
+
+// The caller's own photos in the shared bucket: their albums' keys plus their indexed uploads.
+const listOwnSharedKeys = async (env, auth) => {
+  const { own } = await albumKeyIndex(env, auth)
+  const uploaded = new Map()
+  for (const owner of ownerIdsOf(auth)) {
+    let cursor
+    do {
+      const page = await env.PHOTO_ALBUMS.list({ prefix: `${UPLOAD_INDEX_PREFIX}${owner}/`, cursor })
+      for (const entry of page.keys) {
+        uploaded.set(entry.name.slice(`${UPLOAD_INDEX_PREFIX}${owner}/`.length), null)
+      }
+      cursor = page.list_complete === false ? page.cursor : undefined
+    } while (cursor)
+  }
+  const keys = new Set([...own, ...uploaded.keys()])
+  return [...keys].filter((key) => !key.startsWith('trash/'))
+}
+
 const validateAuth = async (request, env) => {
   const apiToken = request.headers.get('X-API-Token')
   if (!apiToken) {
@@ -426,6 +512,19 @@ const handleListR2Images = async (request, env) => {
     }
   }
 
+  // The whole shared bucket is the Superadmin's view only. Before 2026-12-04 it was served to
+  // anyone, without a token. Everyone else sees their own photos: their albums + their uploads.
+  if (!listAuth.valid) {
+    return createErrorResponse(listAuth.error, 401)
+  }
+  if (listAuth.role !== 'Superadmin') {
+    const keys = await listOwnSharedKeys(env, listAuth)
+    const images = await Promise.all(keys
+      .filter((key) => GALLERY_MEDIA.test(key))
+      .map(async (key) => enrichImageWithMetadata(env, { key, url: `${baseUrl}${key}`, uploaded: null })))
+    return createResponse(JSON.stringify({ images, scope: 'own' }), 200)
+  }
+
   // R2 list() returns max 1000 objects per call — paginate with cursor to get all
   const allObjects = []
   let cursor
@@ -475,8 +574,10 @@ const handleListTrashImages = async (request, env) => {
     let originalKey = fallbackKey
     let deletedAt = fallbackDeletedAt
 
+    let deletedBy = null
     try {
       const head = await env.PHOTOS_BUCKET.head(obj.key)
+      deletedBy = head?.customMetadata?.deletedBy || null
       if (head?.customMetadata?.originalKey) {
         originalKey = head.customMetadata.originalKey
       }
@@ -486,6 +587,9 @@ const handleListTrashImages = async (request, env) => {
     } catch {
       // ignore head errors
     }
+    // The shared trash is everyone's: a user sees only what they deleted (deletedBy is recorded
+    // from 2026-12-04; older trash is the Superadmin's).
+    if (auth.role !== 'Superadmin' && !(deletedBy && ownerIdsOf(auth).includes(deletedBy))) continue
 
     items.push({
       trashKey: obj.key,
@@ -528,7 +632,8 @@ const handleRestoreTrashImage = async (request, env) => {
   }
 
   const trashObject = await env.PHOTOS_BUCKET.get(trashKey)
-  if (!trashObject) {
+  const trashedBy = trashObject?.customMetadata?.deletedBy || null
+  if (!trashObject || (auth.role !== 'Superadmin' && !(trashedBy && ownerIdsOf(auth).includes(trashedBy)))) {
     return createErrorResponse('Trash object not found', 404)
   }
 
@@ -545,11 +650,20 @@ const handleRestoreTrashImage = async (request, env) => {
   if (existing && !overwrite) {
     return createErrorResponse('Destination already exists', 409)
   }
+  // Overwriting a live photo is changing it: only allowed if that photo is the caller's to change.
+  if (existing && auth.role !== 'Superadmin' && !(await canChangeKey(env, auth, originalKey))) {
+    return createErrorResponse('Destination already exists', 409)
+  }
 
   await env.PHOTOS_BUCKET.put(originalKey, trashObject.body, {
     httpMetadata: trashObject.httpMetadata
   })
   await env.PHOTOS_BUCKET.delete(trashKey)
+  // The restored photo is the deleter's again (it left every album when it was deleted).
+  const restoredOwner = trashObject.customMetadata?.uploadedBy || trashedBy
+  if (restoredOwner) {
+    await env.PHOTO_ALBUMS?.put(uploadIndexKey(restoredOwner, originalKey), new Date().toISOString())
+  }
 
   return createResponse(JSON.stringify({ restored: originalKey, trashed: trashKey }), 200)
 }
@@ -581,6 +695,13 @@ const handleDeleteTrashImage = async (request, env) => {
     return createResponse(JSON.stringify(res.body), 200)
   }
 
+  if (auth.role !== 'Superadmin') {
+    const head = await env.PHOTOS_BUCKET.head(trashKey)
+    const trashedBy = head?.customMetadata?.deletedBy || null
+    if (!head || !(trashedBy && ownerIdsOf(auth).includes(trashedBy))) {
+      return createErrorResponse('Trash object not found', 404)
+    }
+  }
   await env.PHOTOS_BUCKET.delete(trashKey)
   return createResponse(JSON.stringify({ deleted: trashKey }), 200)
 }
@@ -609,6 +730,11 @@ const handleDeleteR2Image = async (request, env) => {
     return createResponse(JSON.stringify(res.body), 200)
   }
 
+  // Someone else's photo answers like a missing one. A photo that is also in another person's
+  // album (or an ownerless one) is not the caller's alone: the delete cascades through every album.
+  if (!(await canChangeKey(env, auth, key))) {
+    return createErrorResponse('Image not found', 404)
+  }
   const image = await env.PHOTOS_BUCKET.get(key)
   if (!image) {
     return createErrorResponse('Image not found', 404)
@@ -616,14 +742,18 @@ const handleDeleteR2Image = async (request, env) => {
 
   const deletedAt = new Date().toISOString()
   const trashKey = `trash/${Date.now()}-${key}`
+  const uploader = await uploadedBy(env, auth, key)
   await env.PHOTOS_BUCKET.put(trashKey, image.body, {
     httpMetadata: image.httpMetadata,
     customMetadata: {
       originalKey: key,
-      deletedAt
+      deletedAt,
+      deletedBy: auth.email || auth.userId || '',
+      ...(uploader ? { uploadedBy: uploader } : {})
     }
   })
   await env.PHOTOS_BUCKET.delete(key)
+  if (uploader) await forgetUploadOwner(env, uploader, key)
 
   if (env.PHOTO_ALBUMS) {
     const list = await env.PHOTO_ALBUMS.list({ prefix: PHOTO_ALBUM_PREFIX })
@@ -743,12 +873,21 @@ const handleUpload = async (request, env) => {
       continue
     }
 
+    // A chosen `filename` can name a photo that already exists — overwriting it replaces that
+    // photo for everyone who uses it. Only allowed when the existing photo is the caller's to change.
+    if (auth.role !== 'Superadmin' && (await env.PHOTOS_BUCKET.head(fileName))) {
+      if (!(await canChangeKey(env, auth, fileName))) {
+        return createErrorResponse(`A photo named ${fileName} already exists — choose another filename`, 409)
+      }
+    }
+
     await env.PHOTOS_BUCKET.put(fileName, file.stream(), {
       httpMetadata: { contentType }
     })
     if (metadataInput.name || metadataInput.displayName || metadataInput.tags.length > 0) {
       await writeImageMetadata(env, fileName, metadataInput)
     }
+    await recordUploadOwner(env, auth, fileName)
     uploadedKeys.push(fileName)
   }
 
@@ -819,6 +958,9 @@ const handleImageMetadata = async (request, env) => {
     if (!key) {
       return createErrorResponse('key is required', 400)
     }
+    if (!(await canSeeKey(env, auth, key))) {
+      return createErrorResponse('Image not found', 404)
+    }
     const metadata = await readImageMetadata(env, key)
     return createResponse(JSON.stringify({
       key,
@@ -841,7 +983,7 @@ const handleImageMetadata = async (request, env) => {
   }
 
   const exists = await env.PHOTOS_BUCKET.head(key)
-  if (!exists) {
+  if (!exists || !(await canChangeKey(env, auth, key))) {
     return createErrorResponse('Image not found', 404)
   }
 
@@ -869,7 +1011,7 @@ const handleSuggestImageMetadata = async (request, env) => {
   }
 
   const exists = await env.PHOTOS_BUCKET.head(key)
-  if (!exists) {
+  if (!exists || !(await canSeeKey(env, auth, key))) {
     return createErrorResponse('Image not found', 404)
   }
 
