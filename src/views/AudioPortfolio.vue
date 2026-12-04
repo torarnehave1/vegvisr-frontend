@@ -749,9 +749,11 @@ const uploadAudioDirectly = async () => {
 
     const uploadResponse = await fetch(`${NORWEGIAN_WORKER_URL}/upload`, {
       method: 'POST',
-      headers: {
+      // X-API-Token: the file goes to the person's own R2 bucket when they have one (2026-12-04);
+      // without it the upload worker uses the shared bucket.
+      headers: authHeaders({
         'X-File-Name': encodeURIComponent(file.name),
-      },
+      }),
       body: file,
     })
 

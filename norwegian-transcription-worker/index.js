@@ -50,7 +50,7 @@ var arrayBufferToBase64 = (buffer) => {
 var corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Chunk-Index, X-Total-Chunks, X-Upload-Id, X-User-Email"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Chunk-Index, X-Total-Chunks, X-Upload-Id, X-User-Email, X-API-Token"
 };
 var createResponse = (body, status = 200, headers = {}) => {
   return new Response(body, {
@@ -167,11 +167,64 @@ var getAudioContentType = (fileName) => {
       return "audio/wav";
   }
 };
+// Whose upload this is (2026-12-04). The R2 bucket is chosen by this email, so it is never taken on
+// a caller's word: a service-binding call (agent-worker: env.NORWEGIAN_AUDIO.fetch with the bare
+// hostname, which no DNS name resolves to, so a public request cannot carry it) already
+// authenticated its user and passes the email; a public caller proves it with X-API-Token (the
+// person's emailVerificationToken) and the token's email is used. Anyone else uploads to the
+// shared bucket, as every upload did before.
+var isServiceBindingRequest = (request) => {
+  try {
+    return new URL(request.url).hostname === "norwegian-transcription-worker";
+  } catch {
+    return false;
+  }
+};
+async function resolveUploader(request, env, claimedEmail) {
+  const claimed = String(claimedEmail || "").trim().toLowerCase();
+  if (isServiceBindingRequest(request)) return claimed;
+  const token = (request.headers.get("X-API-Token") || "").trim();
+  if (!token || !env.vegvisr_org) return "";
+  try {
+    const row = await env.vegvisr_org.prepare("SELECT email FROM config WHERE emailVerificationToken = ?").bind(token).first();
+    return String(row?.email || "").trim().toLowerCase();
+  } catch {
+    return "";
+  }
+}
+// Audio from a URL: the shared bucket by key (audio.vegvisr.org, or an R2 storage URL), or a
+// person's own bucket through its public address (config.cf_r2_public_base). Any other host is
+// refused, so this never fetches an arbitrary URL.
+async function loadAudioFromUrl(audioUrl, env) {
+  let r2Key = null;
+  if (audioUrl.includes("audio.vegvisr.org/")) r2Key = audioUrl.split("audio.vegvisr.org/")[1];
+  else if (audioUrl.includes(".r2.cloudflarestorage.com/")) r2Key = audioUrl.split(".r2.cloudflarestorage.com/")[1];
+  if (r2Key) {
+    const obj = await env.NORWEGIAN_AUDIO_BUCKET.get(r2Key);
+    if (!obj) return { error: `Audio file not found: ${r2Key}`, status: 404 };
+    return { buffer: await obj.arrayBuffer(), r2Key, fileName: obj.customMetadata?.originalFileName || "audio.wav" };
+  }
+  let u;
+  try { u = new URL(audioUrl); } catch { return { error: `Invalid audio URL format: ${audioUrl}`, status: 400 }; }
+  if (u.protocol !== "https:" || !env.vegvisr_org) return { error: `Invalid audio URL format: ${audioUrl}`, status: 400 };
+  let known = null;
+  try {
+    known = await env.vegvisr_org.prepare("SELECT 1 AS ok FROM config WHERE cf_r2_public_base = ? OR cf_r2_public_base = ? LIMIT 1").bind(u.origin, u.origin + "/").first();
+  } catch {
+  }
+  if (!known) return { error: `Invalid audio URL format: ${audioUrl} (not audio.vegvisr.org or a known recordings address)`, status: 400 };
+  const res = await fetch(u.toString());
+  if (!res.ok) return { error: `Audio file not found: ${u.pathname} (${res.status})`, status: res.status === 404 ? 404 : 502 };
+  const key = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+  return { buffer: await res.arrayBuffer(), r2Key: key, fileName: key.split("/").pop() || "audio.wav" };
+}
 async function resolveOwnAudioR2(email, env) {
   if (!email || !env.vegvisr_org) return null;
   try {
     const row = await env.vegvisr_org.prepare("SELECT cf_r2_account_id, cf_r2_bucket, cf_r2_access_key_id, cf_r2_secret, cf_r2_public_base FROM config WHERE email = ?").bind(email).first();
-    if (!row || !row.cf_r2_bucket || !row.cf_r2_account_id || !row.cf_r2_access_key_id || !row.cf_r2_secret) return null;
+    // No public address: the file could not be played or read back, so it goes to the shared
+    // bucket instead (2026-12-04; before, the upload answered audioUrl null and the caller failed).
+    if (!row || !row.cf_r2_bucket || !row.cf_r2_account_id || !row.cf_r2_access_key_id || !row.cf_r2_secret || !row.cf_r2_public_base) return null;
     return {
       bucket: row.cf_r2_bucket,
       accountId: row.cf_r2_account_id,
@@ -285,7 +338,7 @@ var handleUpload = async (request, env) => {
   try {
     const contentType = request.headers.get("Content-Type");
     const fileName = request.headers.get("X-File-Name") || "audio.wav";
-    const userEmail = (request.headers.get("X-User-Email") || "").trim().toLowerCase();
+    const userEmail = await resolveUploader(request, env, request.headers.get("X-User-Email"));
     console.log("\u{1F4E4} Norwegian Upload request:", {
       fileName,
       contentType,
@@ -350,7 +403,7 @@ var handleUploadInit = async (request, env) => {
     const timestamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
     const r2Key = `audio/${timestamp}-${filename}`;
     const customMetadata = { originalFileName: filename, service: "norwegian-transcription" };
-    const ownR2 = await resolveOwnAudioR2((userEmail || "").trim().toLowerCase(), env);
+    const ownR2 = await resolveOwnAudioR2(await resolveUploader(request, env, userEmail), env);
     if (ownR2) {
       const created = await r2CreateMultipartUpload(ownR2.bucket, r2Key, effectiveType, customMetadata, ownR2.accessKeyId, ownR2.secret, ownR2.accountId);
       if (!created.ok) return createErrorResponse(`R2 CreateMultipartUpload failed (${created.status}): ${created.error}`, 502);
@@ -369,7 +422,7 @@ var handleUploadPart = async (request, env) => {
     const key = String(url.searchParams.get("key") || "");
     const uploadId = String(url.searchParams.get("uploadId") || "");
     const partNumber = Number(url.searchParams.get("partNumber") || "");
-    const userEmail = (url.searchParams.get("userEmail") || "").trim().toLowerCase();
+    const userEmail = await resolveUploader(request, env, url.searchParams.get("userEmail"));
     if (!key || !uploadId) return createErrorResponse("key and uploadId are required", 400);
     if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 1e4) {
       return createErrorResponse("partNumber must be an integer between 1 and 10000", 400);
@@ -397,7 +450,7 @@ var handleUploadComplete = async (request, env) => {
     if (!Array.isArray(parts) || !parts.length) return createErrorResponse("parts are required", 400);
     const normalizedParts = parts.map((p) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag || "") })).filter((p) => Number.isInteger(p.partNumber) && p.partNumber > 0 && p.etag).sort((a, b) => a.partNumber - b.partNumber);
     if (!normalizedParts.length) return createErrorResponse("No valid parts were provided", 400);
-    const ownR2 = await resolveOwnAudioR2((userEmail || "").trim().toLowerCase(), env);
+    const ownR2 = await resolveOwnAudioR2(await resolveUploader(request, env, userEmail), env);
     let audioUrl;
     if (ownR2) {
       const completed = await r2CompleteMultipartUpload(ownR2.bucket, key, uploadId, normalizedParts, ownR2.accessKeyId, ownR2.secret, ownR2.accountId);
@@ -426,7 +479,7 @@ var handleUploadAbort = async (request, env) => {
   try {
     const { key, uploadId, userEmail } = await request.json();
     if (!key || !uploadId) return createErrorResponse("key and uploadId are required", 400);
-    const ownR2 = await resolveOwnAudioR2((userEmail || "").trim().toLowerCase(), env);
+    const ownR2 = await resolveOwnAudioR2(await resolveUploader(request, env, userEmail), env);
     if (ownR2) {
       await r2AbortMultipartUpload(ownR2.bucket, key, uploadId, ownR2.accessKeyId, ownR2.secret, ownR2.accountId);
     } else {
@@ -538,25 +591,13 @@ var handleNorwegianTranscribe = async (request, env) => {
       audioUrl,
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
-    let r2Key;
-    if (audioUrl.includes("audio.vegvisr.org/")) {
-      r2Key = audioUrl.split("audio.vegvisr.org/")[1];
-    } else if (audioUrl.includes(".r2.cloudflarestorage.com/")) {
-      r2Key = audioUrl.split(".r2.cloudflarestorage.com/")[1];
-    } else {
-      console.error("URL parsing failed:", {
-        audioUrl,
-        expectedPatterns: ["audio.vegvisr.org/", ".r2.cloudflarestorage.com/"]
-      });
-      return createErrorResponse(`Invalid audio URL format: ${audioUrl}`, 400);
+    const loaded = await loadAudioFromUrl(audioUrl, env);
+    if (loaded.error) {
+      console.error("Audio not loaded:", { audioUrl, error: loaded.error });
+      return createErrorResponse(loaded.error, loaded.status);
     }
-    console.log("\u{1F4E5} Downloading audio from R2:", { r2Key, bucketBinding: "NORWEGIAN_AUDIO_BUCKET" });
-    const audioObject = await env.NORWEGIAN_AUDIO_BUCKET.get(r2Key);
-    if (!audioObject) {
-      console.error("R2 file not found:", { r2Key, bucketBinding: "NORWEGIAN_AUDIO_BUCKET" });
-      return createErrorResponse(`Audio file not found: ${r2Key}`, 404);
-    }
-    const audioBuffer = await audioObject.arrayBuffer();
+    const r2Key = loaded.r2Key;
+    const audioBuffer = loaded.buffer;
     console.log("\u{1F4C1} Audio downloaded:", {
       size: audioBuffer.byteLength,
       sizeMB: (audioBuffer.byteLength / 1024 / 1024).toFixed(2)
@@ -567,7 +608,7 @@ var handleNorwegianTranscribe = async (request, env) => {
       contentType: detectedFormat.contentType,
       extension: detectedFormat.extension
     });
-    const originalFileName = audioObject.customMetadata?.originalFileName || "audio.wav";
+    const originalFileName = loaded.fileName;
     const correctedFileName = originalFileName.replace(/\.[^.]+$/, detectedFormat.extension);
     const base64Audio = arrayBufferToBase64(audioBuffer);
     console.log("\u{1F3AF} Audio processing details:", {
@@ -882,20 +923,10 @@ ${instructions}`;
           return createErrorResponse("Missing required audioUrl parameter", 400);
         }
         console.log("\u{1F3A4} Diarization request:", { audioUrl, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
-        let r2Key;
-        if (audioUrl.includes("audio.vegvisr.org/")) {
-          r2Key = audioUrl.split("audio.vegvisr.org/")[1];
-        } else if (audioUrl.includes(".r2.cloudflarestorage.com/")) {
-          r2Key = audioUrl.split(".r2.cloudflarestorage.com/")[1];
-        } else {
-          return createErrorResponse(`Invalid audio URL format: ${audioUrl}`, 400);
-        }
-        console.log("\u{1F4E5} Downloading audio from R2:", { r2Key });
-        const audioObject = await env.NORWEGIAN_AUDIO_BUCKET.get(r2Key);
-        if (!audioObject) {
-          return createErrorResponse(`Audio file not found: ${r2Key}`, 404);
-        }
-        const audioBuffer = await audioObject.arrayBuffer();
+        const loaded = await loadAudioFromUrl(audioUrl, env);
+        if (loaded.error) return createErrorResponse(loaded.error, loaded.status);
+        const r2Key = loaded.r2Key;
+        const audioBuffer = loaded.buffer;
         console.log("\u{1F4C1} Audio downloaded:", {
           size: audioBuffer.byteLength,
           sizeMB: (audioBuffer.byteLength / 1024 / 1024).toFixed(2)

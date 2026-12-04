@@ -621,7 +621,8 @@ async function saveClip() {
     const fileName = `clip-${Date.now()}.wav`
     const uploadRes = await fetch(`${NORWEGIAN_WORKER_URL}/upload`, {
       method: 'POST',
-      headers: { 'X-File-Name': encodeURIComponent(fileName) },
+      // X-API-Token: the clip goes to the person's own R2 bucket when they have one (2026-12-04).
+      headers: { 'X-File-Name': encodeURIComponent(fileName), 'X-API-Token': userStore.emailVerificationToken || '' },
       body: blob
     })
     if (!uploadRes.ok) throw new Error(`Upload failed: ${uploadRes.status}`)
