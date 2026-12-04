@@ -12,6 +12,46 @@
  * - Supports custom domains via branding
  */
 
+// A World's own SEO host: seo.<World domain> (e.g. seo.enkelendring.no), attached to that World's
+// brand proxy, which passes it through to this worker with x-original-hostname set (2026-12-04).
+// Its pages live under their own KV keys, so a World's slugs never collide with the platform's or
+// another World's, and every URL in the page (canonical, og:url) names the World's host.
+const PLATFORM_SEO_HOST = 'seo.vegvisr.org'
+
+function worldSeoHost(host) {
+  const h = String(host || '').trim().toLowerCase()
+  if (!h || h === PLATFORM_SEO_HOST) return null
+  return /^seo\.[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h) ? h : null
+}
+
+const pageKey = (host, slug) => (host ? `host:${host}:graph:${slug}` : `graph:${slug}`)
+const mappingKey = (host, graphId) => (host ? `host:${host}:mapping:${graphId}` : `mapping:${graphId}`)
+
+// The host a /graph/ request was made on: a World's brand proxy says so in x-original-hostname.
+function servedWorldHost(request, url) {
+  return worldSeoHost(request.headers.get('x-original-hostname') || url.hostname)
+}
+
+async function kgFetch(env, target, init) {
+  return env?.KG_WORKER ? env.KG_WORKER.fetch(target, init) : fetch(target, init)
+}
+
+// The World's name and logo, from the same /branding.json its own hosts answer. Never throws.
+async function fetchWorldBrand(world, host) {
+  for (const h of [host, `editor.${world}`]) {
+    try {
+      const r = await fetch(`https://${h}/branding.json`, { cf: { cacheTtl: 300 } })
+      if (!r.ok || !(r.headers.get('content-type') || '').includes('json')) continue
+      const b = await r.json()
+      const name = b?.brand?.name
+      if (name && name !== 'Vegvisr') return { name, logoUrl: b?.brand?.logoUrl || '' }
+    } catch {
+      // try the next host
+    }
+  }
+  return { name: world, logoUrl: '' }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
@@ -85,6 +125,7 @@ async function handleGenerate(request, env, corsHeaders) {
       keywords,
       graphData,
       createdByApp,
+      host: requestedHost,
     } = data
 
     // Detect origin domain from request headers (for reverse proxy support)
@@ -133,6 +174,47 @@ async function handleGenerate(request, env, corsHeaders) {
       )
     }
 
+    // A page for a World's own SEO host. Only for a graph that lives in that World, checked with the
+    // caller's own credential against the knowledge-graph worker — never taken from the request.
+    let worldHost = null
+    let world = null
+    let brand = null
+    if (requestedHost && String(requestedHost).toLowerCase() !== PLATFORM_SEO_HOST) {
+      worldHost = worldSeoHost(requestedHost)
+      if (!worldHost) {
+        return new Response(
+          JSON.stringify({ error: `"${requestedHost}" is not a World SEO host (seo.<World domain>).` }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+      world = worldHost.slice('seo.'.length)
+      const token = request.headers.get('X-API-Token') || ''
+      const check = await kgFetch(env, `https://knowledge.vegvisr.org/getknowgraph?id=${encodeURIComponent(graphId)}`, {
+        headers: token ? { 'X-API-Token': token } : {},
+      })
+      const graphWorld = String(check.headers.get('X-Graph-World') || '').toLowerCase()
+      if (!check.ok || graphWorld !== world) {
+        const reason = !check.ok
+          ? `the graph could not be read with your sign-in (${check.status})`
+          : `the graph lives in ${graphWorld || 'the platform, not a World'}`
+        return new Response(
+          JSON.stringify({ error: `Not published on ${worldHost}: ${reason}.` }),
+          { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+      brand = await fetchWorldBrand(world, worldHost)
+    }
+
+    const worldPage = worldHost
+      ? {
+          canonicalUrl: `https://${worldHost}/graph/${slug}`,
+          siteName: brand.name,
+          logoUrl: brand.logoUrl,
+          viewUrl: `https://editor.${world}/view?graphId=${encodeURIComponent(graphId)}`,
+          homeUrl: `https://${world}`,
+        }
+      : {}
+
     // Generate the static HTML with dynamic origin domain
     const html = generateStaticHTML({
       graphId,
@@ -143,6 +225,7 @@ async function handleGenerate(request, env, corsHeaders) {
       keywords,
       graphData,
       originDomain, // Pass the detected domain
+      ...worldPage,
     })
 
     // Store in KV (if env.SEO_PAGES is configured)
@@ -159,26 +242,27 @@ async function handleGenerate(request, env, corsHeaders) {
           html,
           createdByApp: createdByApp || 'gnew-viewer',
           createdAt: new Date().toISOString(),
+          ...(worldHost ? { host: worldHost, world, ...worldPage } : {}),
         }
 
         // A graph republished under a new slug leaves its old page behind. Turn
         // the old key into a redirect so the old URL follows the graph instead
         // of serving a stale copy forever.
-        const previousSlug = await env.SEO_PAGES.get(`mapping:${graphId}`)
+        const previousSlug = await env.SEO_PAGES.get(mappingKey(worldHost, graphId))
         if (previousSlug && previousSlug !== slug) {
           console.log('Slug changed, redirecting old slug:', previousSlug, '->', slug)
           await env.SEO_PAGES.put(
-            `graph:${previousSlug}`,
+            pageKey(worldHost, previousSlug),
             JSON.stringify({ graphId, redirectTo: slug, movedAt: new Date().toISOString() })
           )
         }
 
         console.log('Storing page data for slug:', slug)
-        await env.SEO_PAGES.put(`graph:${slug}`, JSON.stringify(pageData))
+        await env.SEO_PAGES.put(pageKey(worldHost, slug), JSON.stringify(pageData))
 
         // Also store a mapping from graphId to slug
         console.log('Storing mapping for graphId:', graphId)
-        await env.SEO_PAGES.put(`mapping:${graphId}`, slug)
+        await env.SEO_PAGES.put(mappingKey(worldHost, graphId), slug)
 
         console.log('Successfully stored data in KV')
       } catch (kvError) {
@@ -192,7 +276,7 @@ async function handleGenerate(request, env, corsHeaders) {
     return new Response(
       JSON.stringify({
         success: true,
-        url: `https://seo.vegvisr.org/graph/${slug}`,
+        url: `https://${worldHost || PLATFORM_SEO_HOST}/graph/${slug}`,
         slug,
       }),
       {
@@ -237,13 +321,14 @@ async function handleGraphPage(request, env, url, corsHeaders) {
   }
 
   // Try to get the page from KV
+  const worldHost = servedWorldHost(request, url)
   let pageData = null
   console.log('Looking for slug:', slug)
   console.log('KV binding available:', !!env.SEO_PAGES)
 
   if (env.SEO_PAGES) {
     try {
-      const stored = await env.SEO_PAGES.get(`graph:${slug}`)
+      const stored = await env.SEO_PAGES.get(pageKey(worldHost, slug))
       console.log('KV get result for graph:' + slug + ':', stored ? 'found' : 'not found')
       if (stored) {
         pageData = JSON.parse(stored)
@@ -262,6 +347,7 @@ async function handleGraphPage(request, env, url, corsHeaders) {
   // Old slug of a graph that has since been republished under another one.
   if (pageData.redirectTo && pageData.redirectTo !== slug) {
     const target = new URL(url)
+    if (worldHost) target.host = worldHost
     target.pathname = `/graph/${pageData.redirectTo}${isRawRoute ? '/raw' : ''}`
     return new Response(null, {
       status: 301,
@@ -319,6 +405,13 @@ async function handleGraphPage(request, env, url, corsHeaders) {
             keywords: pageData.keywords,
             graphData: liveGraphData,
             originDomain: url.hostname,
+            ...(pageData.host ? {
+              canonicalUrl: pageData.canonicalUrl,
+              siteName: pageData.siteName,
+              logoUrl: pageData.logoUrl,
+              viewUrl: pageData.viewUrl,
+              homeUrl: pageData.homeUrl,
+            } : {}),
             maxNodes: Number.POSITIVE_INFINITY,
             maxNodeInfoLength: null,
             includeHiddenNodes: true,
@@ -370,7 +463,10 @@ async function handleGraphPage(request, env, url, corsHeaders) {
     const createdByApp = pageData.createdByApp || 'gnew-viewer'
     console.log('Page created by:', createdByApp)
 
-    if (createdByApp === 'knowledge-editor') {
+    if (pageData.viewUrl) {
+      // A World's page: open it in the editor on the World's own host.
+      redirectUrl = pageData.viewUrl
+    } else if (createdByApp === 'knowledge-editor') {
       // Knowledge-Editor: redirect to view-only mode
       redirectUrl = `https://editor.vegvisr.org/view?graphId=${pageData.graphId}`
     } else {
@@ -586,14 +682,24 @@ function generateStaticHTML(options) {
     maxNodes = Number.POSITIVE_INFINITY,
     maxNodeInfoLength = null,
     includeHiddenNodes = false,
+    // Set for a World's own SEO host (seo.<World domain>); otherwise the platform's values.
+    canonicalUrl = null,
+    siteName: worldSiteName = null,
+    logoUrl = null,
+    viewUrl = null,
+    homeUrl = null,
   } = options
 
-  // Always use seo.vegvisr.org for the canonical graph URL
-  // The originDomain is only used for branding/siteName
-  const url = `https://seo.vegvisr.org/graph/${slug}`
-  const siteName = originDomain === 'www.universi.no' || originDomain === 'universi.no'
-    ? 'Universi'
-    : 'Vegvisr Org'
+  // seo.vegvisr.org is the canonical graph URL, except for a World's page, which is canonical on
+  // the World's own seo.<domain>. The originDomain is only used for branding/siteName.
+  const url = canonicalUrl || `https://seo.vegvisr.org/graph/${slug}`
+  const siteName = worldSiteName
+    ? escapeHtml(worldSiteName)
+    : originDomain === 'www.universi.no' || originDomain === 'universi.no'
+      ? 'Universi'
+      : 'Vegvisr Org'
+  const interactiveUrl = viewUrl || `https://${originDomain}/gnew-viewer?graphId=${graphId}`
+  const siteHome = homeUrl || `https://${originDomain}`
   const defaultImage = 'https://vegvisr.imgix.net/default-og-image.jpg?w=1200&h=630&fit=crop&auto=compress,format'
 
   // Facebook requires minimum 200x200px, recommends 1200x630px for optimal display
@@ -665,7 +771,7 @@ function generateStaticHTML(options) {
       "name": siteName,
       "logo": {
         "@type": "ImageObject",
-        "url": "https://www.vegvisr.org/favicon.ico"
+        "url": logoUrl || "https://www.vegvisr.org/favicon.ico"
       }
     },
     "mainEntityOfPage": {
@@ -932,7 +1038,7 @@ function generateStaticHTML(options) {
     <div class="cta-section">
       <h3>🎯 Explore the Interactive Knowledge Graph</h3>
       <p>This is a static preview for search engines and social media. View the full interactive version with all features, visualizations, and connections.</p>
-      <a href="https://${originDomain}/gnew-viewer?graphId=${graphId}" class="cta-button">
+      <a href="${escapeHtml(interactiveUrl)}" class="cta-button">
         View Interactive Graph →
       </a>
     </div>
@@ -940,8 +1046,8 @@ function generateStaticHTML(options) {
     <footer>
       <p>Powered by <strong>${siteName}</strong> - Visual Knowledge Management</p>
       <p style="margin-top: 0.5rem;">
-        <a href="https://${originDomain}" style="color: #667eea; text-decoration: none;">Home</a> •
-        <a href="https://${originDomain}/about" style="color: #667eea; text-decoration: none;">About</a>
+        <a href="${escapeHtml(siteHome)}" style="color: #667eea; text-decoration: none;">Home</a>${homeUrl ? '' : ` •
+        <a href="https://${originDomain}/about" style="color: #667eea; text-decoration: none;">About</a>`}
       </p>
     </footer>
   </div>
