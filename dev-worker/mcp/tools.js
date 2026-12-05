@@ -1313,7 +1313,7 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         'never overwritten. Pass expectedVersion (from get_graph) to have a concurrent change ' +
         'refused with VERSION_CONFLICT instead of interleaving. A node of type "portfolio-image" (label, ' +
         'path = image address) sets the graph\'s card image in portfolios and graph-portfolio pages: the ' +
-        'first such node wins. Requires the graph:write scope.',
+        'first such node wins; without one the card shows the graph\'s header image. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to add the node to.'),
         node: NodeInput,
@@ -4892,10 +4892,12 @@ ${result.warnings.join('\n')}` : ''),
         'Anything you omit is left untouched. createdDate moves the graph\'s created date (see the field). ' +
         'This cannot publish a graph (publish_graph does that, unpublish_graph takes one back to private) and ' +
         'cannot change who created it. It also cannot set the graph\'s CARD IMAGE (the picture on its card in ' +
-        'portfolios, graph-portfolio pages and maps, portfolioImagePath): that is not a metadata field but the ' +
-        'path of the graph\'s FIRST node of type "portfolio-image". To set it, add_node a portfolio-image node ' +
-        '(label, path = the image address; get_node_types type "portfolio-image" shows the shape) to that graph; ' +
-        'to change it, update_node that node\'s path. Requires the graph:write scope.',
+        'portfolios, graph-portfolio pages and maps, portfolioImagePath): that is not a metadata field. It is ' +
+        'the path of the graph\'s FIRST node of type "portfolio-image", or, when it has none, the graph\'s ' +
+        'header image (the first ![Header|…](address) in its nodes) — so a graph with a header already has a ' +
+        'card picture and needs nothing more. Only to show a DIFFERENT picture than the header, add_node a ' +
+        'portfolio-image node (label, path = the image address; get_node_types type "portfolio-image" shows the ' +
+        'shape), or update_node the path of the one it has. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to update.'),
         fields: z
@@ -8403,7 +8405,7 @@ ${result.warnings.join('\n')}` : ''),
       description:
         'Every graph in ONE call, oldest first, with light fields only: id, title, meta area, ' +
         'publication state, node count, version number, the node types it contains, its card image (the address in ' +
-        'its first portfolio-image node, or null), the hostnames it is live at, ' +
+        'its first portfolio-image node, else its header image, or null), the hostnames it is live at, ' +
         'created and updated dates (UTC) and World. No description ' +
         'and no content. scope "mine" (default) is the graphs you own, as list_my_graphs counts ' +
         'them; scope "all" is everything you can see, as search_graphs counts it. metaArea narrows ' +
@@ -8467,7 +8469,7 @@ ${result.warnings.join('\n')}` : ''),
             sharedMode: z.enum(['read', 'write']).optional().describe('With sharedVia: whether that share lets you change the graph.'),
             sharedWith: z.array(z.object({ world: z.string(), mode: z.enum(['read', 'write']) })).optional().describe('Every World this graph is shared with (share_graph_with_world).'),
             nodeTypes: z.array(z.string()).optional().describe('The distinct node types in this graph, e.g. ["fulltext","youtube-video"]. Absent with brief.'),
-            image: z.string().nullable().optional().describe("The graph's card image: the address held by its first portfolio-image node. Null when it has none."),
+            image: z.string().nullable().optional().describe("The graph's card image: the address held by its first portfolio-image node, else its header image. Null when it has neither."),
             headerImage: z.string().nullable().optional().describe("The graph's header image: the address in the first ![Header|…](address) element of its nodes. Null when it has none."),
             publishedDomains: z.array(z.string()).optional().describe('Hostnames this graph serves a live page at. Empty for a graph that publishes nowhere.'),
             nodes: z.array(z.object({ id: z.string(), label: z.string().nullable(), type: z.string().nullable(), updatedAt: z.string().nullable().optional().describe("When the node's content last changed (UTC). Null: not written since nodes began to carry a time."), year: z.number().optional().describe('History lines: the event\'s year (metadata.year; a decimal year places it within the year).'), lane: z.string().optional().describe('History lines: the event\'s lane (metadata.lane).'), lanes: z.array(z.object({ key: z.string(), name: z.string() })).optional().describe('On a history-line header node: its lanes, top to bottom.') })).optional(),

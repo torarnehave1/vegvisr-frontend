@@ -2706,7 +2706,7 @@ export async function searchText(env, { query, scope = 'all', graphIds = null, a
  * Who sees what is exactly listMyGraphs' rule ('mine') or searchGraphs' rule ('all').
  */
 // The address of a ![Header|…](address) element; only https addresses are passed on.
-function headerImageOf(text) {
+export function headerImageOf(text) {
   const m = /^!\[Header[^\]]*\]\(\s*(https:\/\/[^)\s]+)\s*\)/.exec(typeof text === 'string' ? text : '')
   return m ? m[1] : null
 }
@@ -2862,9 +2862,10 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     ...(shareMap.has(r.id) ? { sharedWith: shareMap.get(r.id).map((x) => ({ world: x.world, mode: x.mode })) } : {}),
     // Which node types the graph contains, so a map can filter on "has a youtube-video".
     nodeTypes: parseList(r.node_types_json).filter((t) => t != null).map(String).sort(),
-    // The graph's card image: the path of its first portfolio-image node, exactly as
-    // /getknowgraphsummaries picks portfolioImagePath. A map draws it on a course (2026-11-16).
-    image: typeof r.image_path === 'string' && r.image_path ? r.image_path : null,
+    // The graph's card image: the path of its first portfolio-image node, else its header image
+    // (architect 2026-12-05: a graph with a header needs no extra node to get a card picture),
+    // exactly as /getknowgraphsummaries picks portfolioImagePath. A map draws it on a course (2026-11-16).
+    image: typeof r.image_path === 'string' && r.image_path ? r.image_path : headerImageOf(r.header_md),
     // The graph's header image: the address in the first ![Header|…](address) of its nodes, as
     // the viewers show it on top of the graph. A map draws it inside the graph's circle when
     // the circle is large on screen (2026-11-19). Null: no node has a header image.

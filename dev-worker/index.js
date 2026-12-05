@@ -25,6 +25,7 @@ import {
   withEdgeIds,
   stampChangedNodes,
   rawTextPrefilter,
+  headerImageOf,
 } from './graph-service.js'
 import { platformStore, resolveGraphStore, GraphStoreError, setLocationStatus, worldStoresFor, graphIdOfTrashId, reserveLocation, activateLocation, dropPendingLocation, publicWorldStoresByTag, defaultWorldFor, mayUseWorld } from './graph-store.js'
 
@@ -6781,6 +6782,12 @@ const restHandler = {
                   AND json_extract(value, '$.path') IS NOT NULL
                 LIMIT 1
               ) AS portfolio_image_path,
+              (
+                SELECT substr(i, instr(i, '![Header'), 900)
+                FROM (SELECT json_extract(value, '$.info') AS i FROM json_each(${safeNodesSql}))
+                WHERE instr(i, '![Header') > 0
+                LIMIT 1
+              ) AS header_md,
               json_extract(${safeJsonDataSql}, '$.metadata.seoOgImage') AS metadata_seo_og_image,
               (
                 SELECT json_extract(value, '$.path')
@@ -7000,7 +7007,8 @@ const restHandler = {
                 nodeTypes,
                 nodeTypeCounts: parseNodeTypeCounts(row.node_type_counts_json),
                 nodeLabelsText,
-                portfolioImagePath: row.portfolio_image_path || null,
+                // Card image: the portfolio-image node, else the header image (architect 2026-12-05).
+                portfolioImagePath: row.portfolio_image_path || headerImageOf(row.header_md) || null,
                 thumbnail: pickSummaryThumbnail(row),
                 publishedDomains,
                 searchText: `${nodeTypes.join(' ')} ${nodeLabelsText} ${publishedDomains.join(' ')}`.trim(),
@@ -7328,7 +7336,10 @@ const restHandler = {
                       json_extract(${J}, '$.metadata.version') AS m_version,
                       COALESCE(json_array_length(json_extract(${J}, '$.nodes')), 0) AS node_count,
                       (SELECT json_extract(value, '$.path') FROM json_each(COALESCE(json_extract(${J}, '$.nodes'), '[]'))
-                        WHERE json_extract(value, '$.type') = 'portfolio-image' LIMIT 1) AS portfolio_image_path
+                        WHERE json_extract(value, '$.type') = 'portfolio-image' LIMIT 1) AS portfolio_image_path,
+                      (SELECT substr(i, instr(i, '![Header'), 900)
+                        FROM (SELECT json_extract(value, '$.info') AS i FROM json_each(COALESCE(json_extract(${J}, '$.nodes'), '[]')))
+                        WHERE instr(i, '![Header') > 0 LIMIT 1) AS header_md
                FROM knowledge_graphs ORDER BY COALESCE(updated_at, created_date) DESC`,
               [],
             )
@@ -7345,7 +7356,8 @@ const restHandler = {
                 createdAt: r.created_date || null,
                 updatedAt: r.updated_at || r.created_date || null,
                 nodeCount: Number(r.node_count || 0),
-                portfolioImagePath: r.portfolio_image_path || null,
+                // Card image: the portfolio-image node, else the header image (architect 2026-12-05).
+                portfolioImagePath: r.portfolio_image_path || headerImageOf(r.header_md) || null,
                 publicationState: r.publication_state || 'private',
                 metaArea: r.meta_area || '',
                 world: worldParam,
