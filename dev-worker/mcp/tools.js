@@ -5940,7 +5940,7 @@ ${result.warnings.join('\n')}` : ''),
           ? `The run failed: ${run.error || 'unknown error'}\n${flowStepLines(steps).join('\n')}`
           : run?.status === 'waiting'
             ? waitingText(run, steps)
-            : `Started ${started.dryRun ? 'dry' : 'live'} run ${started.runId} of "${started.flow}" (${started.steps} steps); it is still ${run?.status || started.status}. In VEGR.AI Chat the chat watches this run and reports when it ends, so do not ask the person to have you check again; elsewhere read it later with get_flow_run.`
+            : `Started ${started.dryRun ? 'dry' : 'live'} run ${started.runId} of "${started.flow}" (${started.steps} steps); it is still ${run?.status || started.status}. In VEGR.AI Chat the chat watches this run and reports when it ends, so do not ask the person to have you check again and do not say you cannot follow it; elsewhere read it later with get_flow_run. More graphs waiting for the same flow: do not start them one by one from the conversation — run ONE flow with a subflow step over them (forEach), which takes them one after the other as a single run.`
       const warn = started.warnings.length ? `\nWarnings:\n- ${started.warnings.join('\n- ')}` : ''
       return ok(payload, `${head}${warn}\nrunId ${started.runId}`)
     },
@@ -5989,7 +5989,12 @@ ${result.warnings.join('\n')}` : ''),
       const head = r.run.status === 'waiting'
         ? waitingText(r.run, r.steps)
         : `Run ${r.run.id} of "${r.run.flow}": ${r.run.status}${r.run.dryRun ? ' (dry run)' : ''}${r.run.error ? ` — ${r.run.error}` : ''}`
-      return ok({ success: true, run: r.run, steps: r.steps }, r.run.status === 'waiting' ? head : [head, ...lines].join('\n'))
+      // A run still going (2026-12-05): the chat agent told the person "say when you want me to
+      // check" although the chat watches the run itself. Said here too, where the agent reads it.
+      const going = !r.run.dryRun && (r.run.status === 'running' || r.run.status === 'queued')
+        ? ['In VEGR.AI Chat the chat watches this run and reports when it ends: do not ask the person to have you check again, and do not say you cannot follow it.']
+        : []
+      return ok({ success: true, run: r.run, steps: r.steps }, r.run.status === 'waiting' ? head : [head, ...lines, ...going].join('\n'))
     },
   )
 
