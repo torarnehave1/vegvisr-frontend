@@ -202,6 +202,33 @@ export function imagePriceText(model) {
   return p.perStep ? `${base}, plus ${usd(p.perStep)} per step` : base
 }
 
+/**
+ * What one generated image cost at MODEL_PRICES, in USD, or null when it cannot be worked out
+ * (no price row, or no size was sent so the model chose its own). Added 2026-12-05 so a flow
+ * counts a Workers AI image in its run cost the way it counts an OpenAI one — without it a flow
+ * that moved from OpenAI to Lucid looked cheaper while costing several times more.
+ * A per-step price is only added when the number of steps is known; left to the model's default
+ * it is not, and the figure is then slightly low.
+ */
+export function estimateImageCostUsd(model, { width, height, steps } = {}) {
+  const p = MODEL_PRICES[model]
+  const w = Number(width)
+  const h = Number(height)
+  if (!p || !(w > 0) || !(h > 0)) return null
+  const tiles = (w * h) / (512 * 512)
+  const n = Number(steps) > 0 ? Number(steps) : null
+  let cost
+  if (p.perTilePerStep) {
+    if (!n) return null
+    cost = p.perTilePerStep * tiles * n
+  } else if (p.firstMegapixel) {
+    cost = p.firstMegapixel + Math.max(0, (w * h) / 1_048_576 - 1) * p.nextMegapixel
+  } else {
+    cost = p.perTile * tiles + (p.perStep && n ? p.perStep * n : 0)
+  }
+  return Number(cost.toFixed(6))
+}
+
 /** Our own guard where the schema gives none. Not a model limit — see MODEL_CAPABILITIES. */
 const UNDOCUMENTED_GUIDANCE_GUARD = [0, 20]
 
@@ -1077,9 +1104,16 @@ export async function generateImageForNode(
   })
   if (!swapped.ok) return swapped
 
+  const costUsd = estimateImageCostUsd(generated.model, {
+    width: generated.width,
+    height: generated.height,
+    steps: generated.applied?.num_steps ?? generated.applied?.steps ?? null,
+  })
   return {
     ...swapped,
     model: generated.model,
+    // A flow adds a tool's costUsd to its run cost (flows-worker compile.js).
+    ...(costUsd != null ? { costUsd } : {}),
     // What was actually sent, the way the chat UI shows "FINAL PROMPT SENT TO LUCID" — so a
     // caller can see how a style choice changed the wording instead of guessing.
     finalPrompt: generated.finalPrompt,

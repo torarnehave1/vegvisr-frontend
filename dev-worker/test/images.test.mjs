@@ -1062,3 +1062,15 @@ describe('the album an upload lands in', () => {
     assert.equal(env.PHOTOS_WORKER.uploads.at(-1).album, 'mcp-bob')
   })
 })
+
+test('estimateImageCostUsd prices one image from MODEL_PRICES (2026-12-05)', () => {
+  const header = { width: 1152, height: 648 }
+  // 1152x648 is 2.8477 tiles of 512x512.
+  assert.ok(Math.abs(images.estimateImageCostUsd('@cf/black-forest-labs/flux-2-klein-4b', header) - 0.000817) < 1e-6)
+  assert.ok(Math.abs(images.estimateImageCostUsd('@cf/leonardo/lucid-origin', header) - 0.019922) < 1e-6)
+  assert.ok(Math.abs(images.estimateImageCostUsd('@cf/leonardo/lucid-origin', { ...header, steps: 25 }) - 0.023222) < 1e-6)
+  assert.equal(images.estimateImageCostUsd('@cf/black-forest-labs/flux-2-klein-9b', { width: 1024, height: 1024 }), 0.015)
+  assert.equal(images.estimateImageCostUsd('@cf/black-forest-labs/flux-2-dev', header), null)
+  assert.equal(images.estimateImageCostUsd('@cf/made/up', header), null)
+  assert.equal(images.estimateImageCostUsd('@cf/leonardo/lucid-origin', {}), null)
+})
