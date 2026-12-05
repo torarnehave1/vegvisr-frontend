@@ -70,7 +70,7 @@ export const RETIRED_MODELS = {
  *
  * Source: the JSON schema rendered on each model's page under
  * developers.cloudflare.com/workers-ai/models/<name>/, read 2026-09-30. Worth reading before
- * changing a number here, because the five disagree in ways a single passthrough cannot survive:
+ * changing a number here, because they disagree in ways a single passthrough cannot survive:
  *
  *   - phoenix-1.0's guidance MINIMUM is 2, not 0. guidance: 1 is valid for lucid-origin and
  *     rejected here.
@@ -462,7 +462,7 @@ export async function generateImageBytes(
   const finalPrompt = composeImagePrompt({ prompt, style, lighting, renderTraits, imageText, textTreatment })
 
   // Size, steps, guidance, seed and negative_prompt are all resolved against THIS model's own
-  // schema rather than sent blind — the five models disagree about which of them even exist.
+  // schema rather than sent blind — the models disagree about which of them even exist.
   const { payload, applied, notes } = resolveModelParams(chosen, {
     format,
     width,

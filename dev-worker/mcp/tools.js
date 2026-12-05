@@ -4314,7 +4314,7 @@ ${result.warnings.join('\n')}` : ''),
         model: z
           .enum(images.IMAGE_MODELS)
           .optional()
-          .describe('Limit the model table to one model. Omit to compare all four.'),
+          .describe('Limit the model table to one model. Omit to compare all of them.'),
       },
       outputSchema: {
         success: z.boolean(),
