@@ -89,6 +89,9 @@ export const FLOW_WRITE_OWN_TOOLS = {
   // class as add_node. Found when a #GRPSMT flow stopped at its header-image step.
   generate_node_image: 'graph:write',
   generate_image_openai: 'graph:write',
+  // 2026-12-05 (architect): the reading order of the owner's own graph — e.g. a header-image node
+  // moved to the top after it was added. Changes no content.
+  reorder_nodes: 'graph:write',
 }
 
 /** Tools a flow may run after an approval, with the one scope each needs. */

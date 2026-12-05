@@ -5819,7 +5819,8 @@ ${result.warnings.join('\n')}` : ''),
         'steps (list_my_graphs, get_graph, search_contacts …) run with the same tools and access as ' +
         'this chat; tool steps that only change your own graphs run too, without an approval: ' +
         'transcribe_contact_recording, create_graph, add_node, add_nodes, update_node, add_edge, ' +
-        'update_graph_metadata, create_calendar_event, and images — generate_node_image (free, ' +
+        'update_graph_metadata, create_calendar_event, reorder_nodes (expectedVersion from an ' +
+        'earlier step, e.g. "{{bilde.result.newVersion}}"), and images — generate_node_image (free, ' +
         'fills a ![Header|…] or other image placeholder already in a node; the default for a header ' +
         'image) and generate_image_openai (paid, about $0.006 at low quality; its cost counts toward ' +
         'limits.maxCostUsd and it is never retried); agent steps ask their model; an approval step PAUSES the run (status ' +
