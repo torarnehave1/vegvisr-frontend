@@ -5,7 +5,7 @@
 # which has a required reviewer, and CLOUDFLARE_API_TOKEN exists ONLY as a secret of that
 # environment. Never add it as a repository secret.
 #
-# openai-worker/wrangler.toml is tracked (public repo): names, ids and routes only.
+# openai-worker/wrangler.toml is tracked (public repo): names and ids only (the address is set in Cloudflare).
 # `--keep-vars` keeps OPENAI_API_KEY, which is set in Cloudflare and is NOT in the toml — without
 # it a deploy would delete it and break every route. (No ENCRYPTION_MASTER_KEY since 2026-12-05:
 # a user's own key is asked of user-keys-worker over a service binding.)

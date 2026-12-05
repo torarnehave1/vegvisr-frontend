@@ -1,6 +1,6 @@
 # openai-worker — OpenAI proxy (chat, images, audio transcription, branding) → openai.vegvisr.org
 #
-# Tracked in git (public repo): names, ids and routes ONLY — never a key.
+# Tracked in git (public repo): names and ids ONLY — never a key.
 # OPENAI_API_KEY lives in Cloudflare, not here. Deploy with `wrangler deploy --keep-vars` (CI does),
 # so values set in Cloudflare are never wiped by a deploy. Since 2026-12-05 this worker holds no
 # ENCRYPTION_MASTER_KEY: a user's own key is asked of user-keys-worker over the binding below.
@@ -10,9 +10,10 @@ main = "index.js"
 compatibility_date = "2025-01-15"
 workers_dev = true
 
-routes = [
-  { pattern = "openai.vegvisr.org/*", zone_id = "9178eccd3a7e3d71d8ae09defb09422a" }
-]
+# The address openai.vegvisr.org/* is set on the worker in Cloudflare and is deliberately NOT declared
+# here (2026-12-05): with a `routes` entry every deploy tries to write the route, the GitHub deploy
+# token may not, and the run ended red after the code was already in service (run 47559395927).
+# A deploy without `routes` leaves the existing address untouched.
 
 [[d1_databases]]
 binding = "DB"
