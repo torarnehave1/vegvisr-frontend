@@ -31,6 +31,10 @@ export const EXTERNAL_TOOLS = new Set([
 export const CONTACT_SEND_TOOLS = { send_email: 'toEmail', send_sms: 'toPhone' }
 export const FOR_EACH_DEFAULT_MAX = 50
 export const FOR_EACH_HARD_MAX = 200
+export const SUBFLOW_DEFAULT_MAX = 10
+export const SUBFLOW_HARD_MAX = 50
+export const SUBFLOW_DEFAULT_WAIT_MIN = 30
+export const SUBFLOW_HARD_WAIT_MIN = 180
 
 export const DEFAULT_LIMITS = { maxSteps: 80, maxCostUsd: 0.25, maxExternalSends: 5, dailyCostUsd: 1.0, concurrency: 1 }
 
@@ -86,6 +90,30 @@ const NUMBER_OPS = new Set(['gt', 'gte', 'lt', 'lte'])
 
 const routePath = (p) => String(p ?? '').trim().replace(/^\{\{\s*/, '').replace(/\s*\}\}$/, '')
 
+/**
+ * A `when` (route) or `where` (subflow filter) → [[condition]] (OR of AND), or null after pushing
+ * the reasons to errors. A flat list of conditions is one AND group; one object is one condition.
+ */
+export function normalizeWhen(when, at, errors) {
+  if (when && !Array.isArray(when) && typeof when === 'object') when = [[when]]
+  else if (Array.isArray(when) && when.length && when.every((c) => c && !Array.isArray(c) && typeof c === 'object')) when = [when]
+  if (!Array.isArray(when) || !when.length || !when.every((g) => Array.isArray(g) && g.length)) {
+    errors.push(`${at} must be a list of alternatives, each a non-empty list of conditions, e.g. [[{ "path": "step.result.field", "op": "contains", "value": "x" }]].`)
+    return null
+  }
+  return when.map((g, gi) => g.map((c, ci) => {
+    const here = `${at}[${gi}][${ci}]`
+    const path = routePath(c?.path)
+    const op = c?.op
+    if (!path || !/^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$/.test(path)) errors.push(`${here}: path must look like "<stepId>.result.<field>", "inputs.<name>" or, in a subflow's where, "item.<field>" (got "${c?.path ?? ''}").`)
+    if (!Object.hasOwn(ROUTE_OPS, op)) errors.push(`${here}: op "${op ?? ''}" is not one of ${Object.keys(ROUTE_OPS).join(', ')}.`)
+    else if (!NO_VALUE_OPS.has(op) && c.value === undefined) errors.push(`${here}: op "${op}" needs a value.`)
+    else if (op === 'in' && !Array.isArray(c.value)) errors.push(`${here}: op "in" needs value to be a list.`)
+    else if (NUMBER_OPS.has(op) && typeof c.value !== 'number') errors.push(`${here}: op "${op}" needs a number as value.`)
+    return { path, op, ...(NO_VALUE_OPS.has(op) ? {} : { value: c.value }), ...(c.ignoreCase === true ? { ignoreCase: true } : {}) }
+  }))
+}
+
 /** A route step's metadata → { routes:[{value, when:[[cond]]}], default } plus errors. */
 export function normalizeRoutes(m, label) {
   const errors = []
@@ -101,25 +129,8 @@ export function normalizeRoutes(m, label) {
       errors.push(`${where}: value (the label of the edge to take) is required.`)
       return
     }
-    let when = r.when
-    if (when && !Array.isArray(when) && typeof when === 'object') when = [[when]]
-    else if (Array.isArray(when) && when.length && when.every((c) => c && !Array.isArray(c) && typeof c === 'object')) when = [when]
-    if (!Array.isArray(when) || !when.length || !when.every((g) => Array.isArray(g) && g.length)) {
-      errors.push(`${where}: when must be a list of alternatives, each a non-empty list of conditions, e.g. [[{ "path": "step.result.field", "op": "contains", "value": "x" }]].`)
-      return
-    }
-    const groups = when.map((g, gi) => g.map((c, ci) => {
-      const at = `${where}.when[${gi}][${ci}]`
-      const path = routePath(c?.path)
-      const op = c?.op
-      if (!path || !/^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$/.test(path)) errors.push(`${at}: path must look like "<stepId>.result.<field>" or "inputs.<name>" (got "${c?.path ?? ''}").`)
-      if (!Object.hasOwn(ROUTE_OPS, op)) errors.push(`${at}: op "${op ?? ''}" is not one of ${Object.keys(ROUTE_OPS).join(', ')}.`)
-      else if (!NO_VALUE_OPS.has(op) && c.value === undefined) errors.push(`${at}: op "${op}" needs a value.`)
-      else if (op === 'in' && !Array.isArray(c.value)) errors.push(`${at}: op "in" needs value to be a list.`)
-      else if (NUMBER_OPS.has(op) && typeof c.value !== 'number') errors.push(`${at}: op "${op}" needs a number as value.`)
-      return { path, op, ...(NO_VALUE_OPS.has(op) ? {} : { value: c.value }), ...(c.ignoreCase === true ? { ignoreCase: true } : {}) }
-    }))
-    routes.push({ value: r.value.trim(), when: groups })
+    const groups = normalizeWhen(r.when, `${where}.when`, errors)
+    if (groups) routes.push({ value: r.value.trim(), when: groups })
   })
   const def = typeof m.default === 'string' && m.default.trim() ? m.default.trim() : null
   return { routes, default: def, errors }
@@ -281,7 +292,27 @@ export function compileFlow(graph, aliases = []) {
       step.routes = r.routes
       step.default = r.default
     }
-    if (kind === 'subflow') errors.push(`Step "${step.label}": subflows come in phase 4 and cannot run yet.`)
+    if (kind === 'subflow') {
+      // 2026-12-05: run another of the owner's flows — once, or once per item of a list, one
+      // after the other. See subflowPlan and FlowRunner.
+      if (typeof m.flowId !== 'string' || !m.flowId.trim()) errors.push(`Subflow step "${step.label}": metadata.flowId (the flow graph to run) is required.`)
+      else if (graph?.id && m.flowId.trim() === String(graph.id)) errors.push(`Subflow step "${step.label}": a flow cannot run itself.`)
+      step.flowId = typeof m.flowId === 'string' ? m.flowId.trim() : ''
+      step.inputs = m.inputs && typeof m.inputs === 'object' && !Array.isArray(m.inputs) ? m.inputs : {}
+      if (m.forEach !== undefined && (typeof m.forEach !== 'string' || !WHOLE_TEMPLATE.test(m.forEach))) {
+        errors.push(`Subflow step "${step.label}": metadata.forEach must be one reference to a list, e.g. "{{finn.result.graphs}}".`)
+      }
+      if (m.where !== undefined) {
+        if (m.forEach === undefined) errors.push(`Subflow step "${step.label}": metadata.where filters the items of forEach, and there is no forEach.`)
+        step.where = normalizeWhen(m.where, `Subflow step "${step.label}": where`, errors) || []
+      }
+      const max = m.maxItems === undefined ? SUBFLOW_DEFAULT_MAX : Number(m.maxItems)
+      if (!(Number.isInteger(max) && max >= 1 && max <= SUBFLOW_HARD_MAX)) errors.push(`Subflow step "${step.label}": metadata.maxItems must be 1–${SUBFLOW_HARD_MAX} (default ${SUBFLOW_DEFAULT_MAX}).`)
+      step.maxItems = max
+      const wait = m.waitMinutes === undefined ? SUBFLOW_DEFAULT_WAIT_MIN : Number(m.waitMinutes)
+      if (!(Number.isFinite(wait) && wait >= 1 && wait <= SUBFLOW_HARD_WAIT_MIN)) errors.push(`Subflow step "${step.label}": metadata.waitMinutes (how long to wait for each run) must be 1–${SUBFLOW_HARD_WAIT_MIN} (default ${SUBFLOW_DEFAULT_WAIT_MIN}).`)
+      step.waitMinutes = wait
+    }
     steps[step.id] = step
   }
 
@@ -352,6 +383,14 @@ export function compileFlow(graph, aliases = []) {
     if (s.kind === 'action' && s.forEach) {
       for (const [root] of templateRefs(s.params)) {
         if (root !== 'item' && !known(root)) errors.push(`Step "${s.label}" refers to {{${root}…}}, but there is no step with id "${root}" (inside forEach, {{item.…}} is the current item).`)
+      }
+    }
+    if (s.kind === 'subflow') {
+      for (const [root] of templateRefs(s.inputs)) {
+        if (root === 'item' ? !s.forEach : !known(root)) errors.push(`Step "${s.label}" refers to {{${root}…}} in its inputs, but ${root === 'item' ? 'it has no forEach, so there is no item' : `there is no step with id "${root}"`}.`)
+      }
+      for (const c of (s.where || []).flat()) {
+        if (c.path.split('.')[0] !== 'item') errors.push(`Subflow step "${s.label}": where paths start with "item." (the list item being tested), got "${c.path}".`)
       }
     }
     for (const [root] of templateRefs(s.preview?.params)) {
@@ -586,6 +625,13 @@ export function dryRunStep(spec, stepId, state) {
       edge = pick(ch.value)
       break
     }
+    case 'subflow':
+      detail = { flowId: s.flowId, inputs: s.inputs, forEach: s.forEach || null, where: s.where || null, maxItems: s.maxItems }
+      summary = s.forEach
+        ? `would run flow ${s.flowId} once for each item of ${s.forEach}${s.where ? ' that passes where' : ''} (at most ${s.maxItems}), one after the other`
+        : `would run flow ${s.flowId} once`
+      edge = pick('next')
+      break
     case 'wait':
       detail = { duration: s.duration }
       summary = `would wait ${s.duration} (not in a dry run)`
@@ -734,6 +780,53 @@ export function forEachPlan(spec, stepId, state, stepsSoFar = 0) {
 export function itemName(item, i) {
   const n = item && typeof item === 'object' ? item.name || item.label || item.title || item.id : typeof item === 'string' ? item : null
   return n ? String(n).slice(0, 80) : `item ${i + 1}`
+}
+
+/**
+ * A subflow step in a LIVE run, before anything starts: the runs to start, each with its rendered
+ * inputs, or the outcome when there is nothing to start. Items are filtered by `where`, then the
+ * first maxItems are taken; the rest are counted as left for a later run (a nightly flow works
+ * through a backlog that way). Inputs are rendered strictly: a reference with no value fails the
+ * step before any run starts.
+ */
+export function subflowPlan(spec, stepId, state) {
+  const s = spec.steps[stepId]
+  const edges = spec.edges[stepId] || []
+  const next = edges.find((x) => x.label === 'next') || edges[0] || null
+  const errEdge = edges.find((x) => x.label === 'error') || null
+  const fail = (why) => ({
+    outcome: {
+      record: { nodeId: s.id, label: s.label, kind: s.kind, status: 'error', summary: `failed: ${why}`, detail: { flowId: s.flowId, forEach: s.forEach || null }, edge: errEdge ? 'error' : null },
+      result: { error: why }, nextId: errEdge?.target || null, stop: errEdge ? null : `Step "${s.label}" failed: ${why}`,
+    },
+  })
+  let items = [null]
+  let filtered = 0
+  let left = 0
+  if (s.forEach) {
+    const missing = []
+    const list = render(s.forEach, state, missing)
+    if (missing.length) return fail(describeMissing(missing, state))
+    if (!Array.isArray(list)) return fail(`${s.forEach} is not a list (it is ${list === null ? 'null' : typeof list})`)
+    const kept = s.where?.length
+      ? list.filter((item) => s.where.some((group) => group.every((c) => checkCondition(c, { ...state, item }).ok)))
+      : list
+    filtered = list.length - kept.length
+    left = Math.max(0, kept.length - s.maxItems)
+    items = kept.slice(0, s.maxItems)
+    if (!items.length) {
+      const why = `nothing to run: ${list.length} item(s) in ${s.forEach}${filtered ? `, all ${filtered} left out by where` : ''}`
+      return { outcome: { record: { nodeId: s.id, label: s.label, kind: s.kind, status: 'ok', summary: why, detail: { flowId: s.flowId, count: 0, filtered }, edge: next?.label || null }, result: { count: 0, succeeded: 0, failed: 0, waiting: 0, filtered, left: 0, costUsd: 0, runs: [] }, nextId: next?.target || null, stop: null } }
+    }
+  }
+  const runs = []
+  for (let i = 0; i < items.length; i += 1) {
+    const missing = []
+    const inputs = render(s.inputs, items[i] === null ? state : { ...state, item: items[i] }, missing)
+    if (missing.length) return fail(`${items[i] === null ? '' : `item ${i + 1}: `}${describeMissing(missing, items[i] === null ? state : { ...state, item: items[i] })}`)
+    runs.push({ name: items[i] === null ? s.flowId : itemName(items[i], i), inputs })
+  }
+  return { runs, filtered, left, nextId: next?.target || null, nextLabel: next?.label || null }
 }
 
 /** Tools where "it is already there" means an earlier run of the same flow wrote it: not an error. */

@@ -5837,7 +5837,19 @@ ${result.warnings.join('\n')}` : ''),
         'default:"ny". An agent step can also pick the edge: give it outputSchema.route as a list of ' +
         'edge labels and its answer\'s route is followed. add_node / add_edge with a fixed id that ' +
         'already exists count as done and the run goes on (set existsOk:false on the step to fail ' +
-        'instead). Wait and loop steps are still simulated. Returns a runId; pass waitSeconds to also get the ' +
+        'instead). A subflow step runs another of your flows — once, or once per item of a list, ' +
+        'one after the other, each as its own run: metadata { kind:"subflow", flowId:"<flow graph ' +
+        'id>", inputs:{ graphId:"{{item.graphId}}" }, forEach:"{{<step>.result.<list>}}", where:' +
+        '[[{ path:"item.<field>", op, value }]] (keeps only items that match, same ops as route), ' +
+        'maxItems (1–50, default 10: the first ones are run, the rest are counted as left for next ' +
+        'time), waitMinutes (1–180, default 30, per run) }. Example, the gruppesamtale graphs ' +
+        'without a summary: an action step "finn" with graph_index { metaArea:"#GRPSMT", brief:true }, ' +
+        'then forEach:"{{finn.result.graphs}}", where:[[{ path:"item.metaArea", op:"notContains", ' +
+        'value:"#SAMMENDRAG" }]]. A run that fails is noted and the next one starts; the children\'s ' +
+        'model cost counts toward THIS flow\'s limits.maxCostUsd, and over it no further run starts ' +
+        '(transcription is not counted). The result: { count, succeeded, failed, waiting, filtered, ' +
+        'left, costUsd, runs:[{ name, runId, status, error }] }. One level only: the child may not ' +
+        'have a subflow step. Wait and loop steps are still simulated. Returns a runId; pass waitSeconds to also get the ' +
         'run as far as it got, or read it later with get_flow_run. In VEGR.AI Chat a live run that is ' +
         'still going when your answer ends is watched by the chat itself: it shows the person the ' +
         'progress and reports when the run ends (a failure or an approval comes back to you on its ' +

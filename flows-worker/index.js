@@ -28,7 +28,7 @@
  * owner's ContactHub contacts with one label («Stillerom») — each message its own claimed send.
  */
 import { WorkflowEntrypoint } from 'cloudflare:workers'
-import { compileFlow, dryRunStep, liveStep, decideApproval, forEachPlan, itemName } from './compile.js'
+import { compileFlow, dryRunStep, liveStep, decideApproval, forEachPlan, itemName, subflowPlan } from './compile.js'
 import { nextRun, describeTime, scheduleTriggers, DEFAULT_TIMEZONE } from './schedule.js'
 import { askModel, hasModelConnection } from './providers.js'
 
@@ -44,7 +44,7 @@ export default {
     const url = new URL(request.url)
     const path = url.pathname
 
-    if (path === '/health') return json({ status: 'ok', worker: 'flows-worker', phase: '2 schedules', strict: '2026-11-13', forEachContacts: '2026-11-16', routes: '2026-12-05' })
+    if (path === '/health') return json({ status: 'ok', worker: 'flows-worker', phase: '2 schedules', strict: '2026-11-13', forEachContacts: '2026-11-16', routes: '2026-12-05', subflows: '2026-12-05' })
     if (url.hostname !== BINDING_HOST) {
       return json({ error: 'flows-worker is reachable only over a service binding.' }, 403)
     }
@@ -459,6 +459,95 @@ export class FlowRunner extends WorkflowEntrypoint {
           }
           const failedCount = done.filter((d) => d.error).length
           state.results[stepId] = { result: { count: done.length, done: done.length - failedCount, failed: failedCount, items: done } }
+          id = plan.nextId
+          continue
+        }
+
+        // subflow (2026-12-05): run another of the owner's flows — once, or once per item — one
+        // after the other. Each child is its own run (its own log, its own limits), started from a
+        // durable step so a replay never starts it twice, then waited for with step.sleep (which
+        // costs no step). A child that fails is noted and the next one starts. The children's model
+        // cost counts toward this run's limits.maxCostUsd: over it, no further child starts.
+        if (!dryRun && s.kind === 'subflow') {
+          const plan = subflowPlan(spec, stepId, state)
+          const finishWith = async (o) => {
+            await step.do(`${stepId}#${mySeq}`, async () => { await writeStep(mySeq, o); return true })
+            state.results[stepId] = { result: o.result }
+            lines.push(`${mySeq}. ${o.record.label} — ${o.record.summary}`)
+            if (o.stop) throw new Error(o.stop)
+            id = o.nextId
+          }
+          if (plan.outcome) { await finishWith(plan.outcome); continue }
+          const failStep = (why) => {
+            const errEdge = (spec.edges[stepId] || []).find((x) => x.label === 'error') || null
+            return { record: { nodeId: s.id, label: s.label, kind: s.kind, status: 'error', summary: `failed: ${why}`, detail: { flowId: s.flowId }, edge: errEdge ? 'error' : null }, result: { error: why }, nextId: errEdge?.target || null, stop: errEdge ? null : `Step "${s.label}" failed: ${why}` }
+          }
+          if (String(triggerId).startsWith('subflow:')) { await finishWith(failStep('this run was itself started by a subflow step; subflows go one level deep only')); continue }
+
+          // The child flow, read and compiled once, as the owner: a flow that does not compile
+          // stops here, before any run starts.
+          const child = await step.do(`${stepId}#${mySeq} load`, async () => {
+            const res = await kg.fetch('https://knowledge-graph-worker/internal/flows/load', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: owner, graphId: s.flowId }),
+            })
+            const loaded = await res.json().catch(() => ({}))
+            if (!res.ok || !loaded.graph) return { error: `could not read flow ${s.flowId}: ${loaded.error || `HTTP ${res.status}`}` }
+            const c = compileFlow(loaded.graph, loaded.aliases || [])
+            if (!c.ok) return { error: `flow ${s.flowId} does not compile: ${c.errors.join('; ')}` }
+            if (Object.values(c.spec.steps).some((x) => x.kind === 'subflow')) return { error: `flow ${s.flowId} has a subflow step itself; subflows go one level deep only` }
+            return { graph: loaded.graph, aliases: loaded.aliases || [], name: c.spec.name }
+          })
+          if (child.error) { await finishWith(failStep(child.error)); continue }
+
+          const done = []
+          let stopped = null
+          for (let i = 0; i < plan.runs.length; i += 1) {
+            if (state.costUsd > spec.limits.maxCostUsd) { stopped = `stopped before "${plan.runs[i].name}": the run has cost ~$${state.costUsd.toFixed(4)}, over limits.maxCostUsd $${spec.limits.maxCostUsd}`; break }
+            if (i > 0) seq += 1
+            const itemSeq = seq
+            const one = plan.runs[i]
+            const started = await step.do(`${stepId}#${itemSeq} start`, async () => {
+              const r = await createRun(env, { graph: child.graph, aliases: child.aliases, email: owner, dryRun: false, inputs: one.inputs, triggerId: `subflow:${runId}` })
+              const out = r.status === 200 ? { childRunId: r.body.runId } : { error: r.body.error || (r.body.errors || []).join('; ') || `HTTP ${r.status}` }
+              await writeStep(itemSeq, { record: { nodeId: s.id, kind: s.kind, status: out.error ? 'error' : 'running', summary: out.error ? `${one.name}: could not start: ${out.error}` : `${one.name}: started run ${out.childRunId} of "${child.name}"`, detail: { flowId: s.flowId, inputs: one.inputs, childRunId: out.childRunId || null }, edge: null } })
+              return out
+            })
+            let status = started.error ? 'not started' : 'running'
+            let error = started.error || null
+            let costUsd = 0
+            if (started.childRunId) {
+              const polls = Math.ceil((s.waitMinutes * 60) / 30)
+              for (let k = 0; k < polls && (status === 'queued' || status === 'running'); k += 1) {
+                await step.sleep(`${stepId}#${itemSeq} wait ${k}`, '30 seconds')
+                const now = await step.do(`${stepId}#${itemSeq} read ${k}`, async () => {
+                  const row = await db.prepare('SELECT status, error FROM flow_runs WHERE id = ?1').bind(started.childRunId).first()
+                  return { status: row?.status || 'missing', error: row?.error || null }
+                })
+                status = now.status
+                error = now.error
+              }
+              if (status === 'queued' || status === 'running') error = `still ${status} after ${s.waitMinutes} min (waitMinutes); it goes on by itself, the next one starts`
+              costUsd = await step.do(`${stepId}#${itemSeq} cost`, async () => {
+                const row = await db.prepare("SELECT COALESCE(SUM(CAST(json_extract(detail_json, '$.costUsd') AS REAL)), 0) AS c FROM flow_run_steps WHERE run_id = ?1").bind(started.childRunId).first()
+                return Number(row?.c || 0)
+              })
+              state.costUsd += costUsd
+            }
+            const ok = status === 'succeeded'
+            const summary = `${one.name}: ${status}${started.childRunId ? ` (run ${started.childRunId})` : ''}${costUsd ? `, ~$${costUsd.toFixed(4)}` : ''}${!ok && error ? ` — ${String(error).slice(0, 200)}` : ''}`
+            await step.do(`${stepId}#${itemSeq} done`, async () => {
+              await writeStep(itemSeq, { record: { nodeId: s.id, label: `${s.label} → ${one.name}`, kind: s.kind, status: ok ? 'ok' : status === 'waiting' ? 'waiting' : 'error', summary, detail: { flowId: s.flowId, inputs: one.inputs, childRunId: started.childRunId || null, childStatus: status, costUsd }, edge: null } })
+              return true
+            })
+            done.push({ name: one.name, runId: started.childRunId || null, status, ...(ok ? {} : { error }), costUsd })
+            lines.push(`${itemSeq}. ${s.label} → ${summary}`)
+          }
+          const count = (st) => done.filter((d) => d.status === st).length
+          const notRun = plan.runs.length - done.length
+          state.results[stepId] = {
+            result: { count: done.length, succeeded: count('succeeded'), failed: done.length - count('succeeded') - count('waiting'), waiting: count('waiting'), filtered: plan.filtered, left: plan.left + notRun, costUsd: done.reduce((a, d) => a + d.costUsd, 0), runs: done },
+          }
+          if (stopped) lines.push(`   ${s.label}: ${stopped}`)
           id = plan.nextId
           continue
         }
