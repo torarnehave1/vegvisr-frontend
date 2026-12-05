@@ -4315,9 +4315,9 @@ ${result.warnings.join('\n')}` : ''),
       title: 'How to ask for an image on this system',
       description:
         'Return everything generate_node_image can be told: the Workers AI image models offered and which ' +
-        'parameters each one actually accepts, plus the style, lighting, format, render-trait, ' +
+        'parameters each one actually accepts, what each one costs per image, plus the style, lighting, format, render-trait, ' +
         'text-treatment and quality vocabularies with the exact wording each choice adds to the ' +
-        'prompt. CALL THIS when the user asks what their image options are, wants to control ' +
+        'prompt. CALL THIS when the user asks what their image options are or what an image costs, wants to control ' +
         'quality, size or style, is unhappy with a generated image and wants to know what to ' +
         'change, or asks for something a diffusion model handles badly — text in the picture, a ' +
         'reproducible variation, a specific aspect ratio. The models disagree about which ' +
