@@ -1,8 +1,9 @@
 # openai-worker — OpenAI proxy (chat, images, audio transcription, branding) → openai.vegvisr.org
 #
 # Tracked in git (public repo): names, ids and routes ONLY — never a key.
-# OPENAI_API_KEY and ENCRYPTION_MASTER_KEY live in Cloudflare, not here. CI deploys with
-# `wrangler deploy --keep-vars`, so values set in Cloudflare are never wiped by a deploy.
+# OPENAI_API_KEY lives in Cloudflare, not here. Deploy with `wrangler deploy --keep-vars` (CI does),
+# so values set in Cloudflare are never wiped by a deploy. Since 2026-12-05 this worker holds no
+# ENCRYPTION_MASTER_KEY: a user's own key is asked of user-keys-worker over the binding below.
 # Deployed by .github/workflows/deploy-openai-worker.yml (test → owner's approval → deploy).
 name = "openai-worker"
 main = "index.js"
@@ -18,8 +19,13 @@ binding = "DB"
 database_name = "vegvisr_org"
 database_id = "507d1efd-1dda-45ef-971f-52d2c8e8afe8"
 
+# A user's own OpenAI key (their own, or one an administrator gave them): GET /access/check.
+[[services]]
+binding = "USER_KEYS_WORKER"
+service = "user-keys-worker"
+
 # The whisper-1 switch (TRANSCRIBE_WHISPER1_AS = "gpt-transcribe") moves whisper-1 json/text requests
 # to gpt-transcribe; srt / vtt / verbose_json stay on whisper-1. Set it as a DASHBOARD variable.
-# Do NOT add a [vars] block here: OPENAI_API_KEY and ENCRYPTION_MASTER_KEY are plain dashboard
-# variables, and a deploy with [vars] deletes them (outage 2026-11-30 20:35-20:36 UTC, version
+# Do NOT add a [vars] block here: OPENAI_API_KEY is a plain dashboard
+# variable, and a deploy with [vars] deletes it (outage 2026-11-30 20:35-20:36 UTC, version
 # 2b45d114, rolled back to 2f09a3a1).

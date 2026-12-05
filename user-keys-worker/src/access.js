@@ -31,6 +31,8 @@ import { storeUserApiKey, deleteUserApiKey, getUserApiKey } from './utils/secret
 export const ACCESS_PROVIDERS = ['anthropic', 'openai', 'grok', 'google', 'perplexity', 'kimi']
 export const KEY_PROVIDERS = ACCESS_PROVIDERS.filter((p) => p !== 'kimi')
 const KEYLESS = new Set(['kimi'])
+// Providers whose decrypted key /access/check returns (binding only): the caller makes the API call itself.
+const KEY_OVER_BINDING = new Set(['anthropic', 'openai'])
 const ASSIGNED_PREFIX = 'assigned:'
 
 let schemaReady = false
@@ -106,8 +108,11 @@ async function keyRow(env, userId, provider) {
 /**
  * GET /access/check?userId=&provider= — SERVICE BINDING ONLY (agent-worker, before each call).
  * granted = a key for this provider exists under this user (user key or admin key). For Anthropic the
- * key is returned decrypted, because agent-worker calls Anthropic itself; the other providers' workers
- * decrypt the user's key themselves from the userId. Kimi has no key, so it is never granted.
+ * key is returned decrypted, because agent-worker calls Anthropic itself. For OpenAI too (2026-12-05):
+ * openai-worker asks here instead of decrypting with its own copy of the master key, which differed
+ * from this worker's — every user key failed to decrypt there and the platform key paid in silence.
+ * The remaining providers' workers still decrypt the user's key themselves from the userId. Kimi has
+ * no key, so it is never granted.
  * `enforced` is always true: kept so an agent-worker from before 2026-12-02 reads this answer right.
  */
 export async function checkAccess(env, userId, provider) {
@@ -125,7 +130,7 @@ export async function checkAccess(env, userId, provider) {
     apiKey: null,
     keyMissing: false,
   }
-  if (row && provider === 'anthropic') {
+  if (row && KEY_OVER_BINDING.has(provider)) {
     try {
       out.apiKey = await getUserApiKey(env, userId, row.provider)
     } catch {

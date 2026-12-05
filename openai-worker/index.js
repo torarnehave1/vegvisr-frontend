@@ -2,44 +2,6 @@
 // Supports: Chat, Image Generation, and all GPT models
 
 /**
- * ENCRYPTION/DECRYPTION UTILITIES
- * Get user API key from D1 database
- */
-async function decryptApiKey(encryptedBase64, masterKey) {
-  const encoder = new TextEncoder()
-  const combined = Uint8Array.from(atob(encryptedBase64), c => c.charCodeAt(0))
-
-  const iv = combined.slice(0, 12)
-  const encrypted = combined.slice(12)
-
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(masterKey),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveBits', 'deriveKey']
-  )
-
-  const key = await crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: encoder.encode('vegvisr-user-api-keys'),
-      iterations: 100000,
-      hash: 'SHA-256'
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  )
-
-  const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, encrypted)
-
-  const decoder = new TextDecoder()
-  return decoder.decode(decrypted)
-}
-
-/**
  * Whose own OpenAI key may this request spend? (2026-11-30)
  *
  * Until now every route took `userId` from the body or form and looked up that user's key, and
@@ -78,33 +40,36 @@ function requiresUserKey(request) {
 }
 const NO_USER_KEY = 'No OpenAI key for this user. Save one under My keys in vegr.ai (vegr.ai/?view=keys), or ask the administrator for one.'
 
+/**
+ * The user's own key for a provider (their own, or one an administrator gave them), or null.
+ *
+ * Asked of user-keys-worker over its service binding (GET /access/check), which is the one place
+ * that decrypts stored keys and stamps last_used. Until 2026-12-05 this worker decrypted the row
+ * itself with its own copy of ENCRYPTION_MASTER_KEY; that copy differed from the one the keys
+ * are saved with, every decrypt failed ("incorrect CryptoKey"), and the platform key paid in
+ * silence (found when a user's admin-given key showed "never used" after their image was made).
+ * There is no local decrypt left to fall back on: a key that cannot be had is null, and a caller
+ * that sent X-Require-User-Key is then refused.
+ */
 async function getUserApiKey(env, userId, provider) {
   if (!userId) return null
-  if (!env.DB) return null
-  if (!env.ENCRYPTION_MASTER_KEY) return null
-
+  if (!env.USER_KEYS_WORKER?.fetch) {
+    console.error('User key not read: the USER_KEYS_WORKER service binding is missing')
+    return null
+  }
   try {
-    const result = await env.DB.prepare(`
-      SELECT encrypted_key FROM user_api_keys
-      WHERE user_id = ?1 AND provider = ?2 AND enabled = 1
-    `).bind(userId, provider).first()
-
-    if (!result || !result.encrypted_key) {
+    const res = await env.USER_KEYS_WORKER.fetch(
+      `https://user-keys-worker/access/check?userId=${encodeURIComponent(userId)}&provider=${encodeURIComponent(provider)}`,
+    )
+    if (!res.ok) {
+      console.error(`User key not read: user-keys-worker answered HTTP ${res.status}`)
       return null
     }
-
-    const plaintextApiKey = await decryptApiKey(result.encrypted_key, env.ENCRYPTION_MASTER_KEY)
-
-    // Update last_used timestamp
-    await env.DB.prepare(`
-      UPDATE user_api_keys SET last_used = CURRENT_TIMESTAMP
-      WHERE user_id = ?1 AND provider = ?2
-    `).bind(userId, provider).run()
-
-    return plaintextApiKey
-
+    const access = await res.json()
+    if (access.keyMissing) console.error(`User key not read: user-keys-worker could not decrypt the ${provider} key of user ${userId}`)
+    return typeof access.apiKey === 'string' && access.apiKey ? access.apiKey : null
   } catch (error) {
-    console.error(`Failed to get user API key: ${error.message}`)
+    console.error(`User key not read: ${error.message}`)
     return null
   }
 }
@@ -2751,7 +2716,7 @@ function handleApiDocs(corsHeaders) {
           type: 'apiKey',
           in: 'body',
           name: 'userId',
-          description: 'User ID used to retrieve encrypted OpenAI API key from D1 database (vegvisr_org.user_api_keys). Key is decrypted using ENCRYPTION_MASTER_KEY and used for OpenAI API calls. Falls back to env.OPENAI_API_KEY if user has no key stored.'
+          description: 'User ID used to retrieve encrypted OpenAI API key from D1 database (vegvisr_org.user_api_keys). The key is read through user-keys-worker and used for OpenAI API calls. Falls back to env.OPENAI_API_KEY if the user has no key stored, unless the caller sent X-Require-User-Key: 1 (then the request is refused).'
         }
       }
     }
