@@ -20,14 +20,26 @@ on:
       - '.github/workflows/deploy-photos-worker.yml'
   workflow_dispatch:
 
-concurrency:
-  group: deploy-photos-worker
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
 jobs:
+  # Cancels older runs of this workflow that have not started deploying (still testing, or
+  # waiting for approval), so a stale run never blocks this one. See
+  # scripts/cancel-superseded-deploys.sh. Holds no secrets; actions:write is scoped to this job.
+  supersede:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - run: bash scripts/cancel-superseded-deploys.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -41,8 +53,13 @@ jobs:
           node photos-worker/test-read-access.mjs
 
   deploy:
-    needs: check
+    needs: [check, supersede]
     runs-on: ubuntu-latest
+    # One deploy job at a time. The supersede job has already cancelled any older run that
+    # was still waiting, so only a deploy that is actually running can hold this slot.
+    concurrency:
+      group: deploy-photos-worker
+      cancel-in-progress: false
     environment: mcp-production
     env:
       CLOUDFLARE_ACCOUNT_ID: 5d9b2060ef095c777711a8649c24914e

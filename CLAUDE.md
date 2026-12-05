@@ -292,6 +292,18 @@ All six deploy jobs run in the GitHub environment `mcp-production`, which has a 
 `CLOUDFLARE_API_TOKEN` is a secret of THAT ENVIRONMENT and must never be added as a repository
 secret — any workflow file on `main` can read a repository secret, which would bypass the approval.
 
+**After every push that starts a gated deploy, hand the owner the approval link — never "approve
+in Actions"** (architect decision 2026-12-05). Run `scripts/await-approval.sh` in the background
+(`run_in_background`); it waits for the tests and prints one line per run: `APPROVE <url>`,
+`FAILED <url>` + log tail, `DEPLOYED`, or `CANCELLED`. End the report with the APPROVE link(s).
+A FAILED line is fixed before reporting, not handed over.
+
+**Stale runs cancel themselves.** Every deploy-*.yml except deploy-mcp-workers.yml has a
+`supersede` job (`scripts/cancel-superseded-deploys.sh`) that cancels older runs of the same
+workflow that have not started deploying — still testing, or waiting for approval — so a run
+nobody approved never blocks the next one again. Concurrency sits on the `deploy` job only.
+deploy-mcp-workers.yml is excluded on purpose: it deploys only the workers changed in its own push.
+
 ### Pages Apps (Use git push)
 ```bash
 # Cloudflare Pages apps deploy automatically via GitHub integration:
