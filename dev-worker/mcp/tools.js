@@ -7512,8 +7512,8 @@ ${result.warnings.join('\n')}` : ''),
         '(named "Contact Log — <person>") and those in your audio portfolio. query filters by name, ' +
         'person or tag (e.g. "Thomas"). Each has a recordingId for transcribe_contact_recording, its ' +
         'date (UTC) and whether it is already transcribed. For a person\'s whole history use ' +
-        'get_contact_logs — this lists only the entries that carry audio. Requires the ' +
-        'contacts:read scope.',
+        'get_contact_logs — this lists only the entries that carry audio. Without the contacts:read ' +
+        'scope only the audio portfolio is listed, with no contact names. Requires the graph:read scope.',
       inputSchema: {
         query: z.string().optional().describe('Filter, e.g. a person\'s name.'),
         limit: z.number().int().optional().describe('Maximum recordings, 1–200. Default 20.'),
@@ -7527,11 +7527,14 @@ ${result.warnings.join('\n')}` : ''),
     },
     async ({ query, limit }) => {
       const { auth, env, props } = getContext()
-      const scopeErr = requireScope(auth, 'contacts:read')
+      // graph:read, not contacts:read (architect 2026-12-05): the audio portfolio is the user's
+      // own files. Without contacts:read agent-worker leaves ContactHub out entirely.
+      const scopeErr = requireScope(auth, 'graph:read')
       if (scopeErr) return scopeErr
+      const portfolioOnly = !hasScope(auth, 'contacts:read')
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const r = await users.listRecordings(env, { actor, query, limit })
+      const r = await users.listRecordings(env, { actor, query, limit, portfolioOnly })
       if (!r.ok) return fromService(r)
       const recordings = (Array.isArray(r.recordings) ? r.recordings : []).map((x) => ({
         recordingId: String(x.recordingId || ''),
@@ -7547,7 +7550,8 @@ ${result.warnings.join('\n')}` : ''),
         `${x.sizeMB ? ` · ${x.sizeMB} MB` : ''} · ${x.hasTranscription ? `transcribed (${x.transcriptionChars} chars)` : 'not transcribed'}` +
         ` · recordingId ${x.recordingId}`)
       const head = recordings.length ? `${recordings.length} recording${recordings.length === 1 ? '' : 's'}:` : 'No recordings matched.'
-      return ok({ success: true, count: recordings.length, recordings }, [head, ...lines].join('\n'))
+      const tail = portfolioOnly ? ['', 'Only the audio portfolio was searched: this connection has no contacts:read, so ContactHub recordings are not listed.'] : []
+      return ok({ success: true, count: recordings.length, recordings }, [head, ...lines, ...tail].join('\n'))
     },
   )
 
@@ -7566,7 +7570,9 @@ ${result.warnings.join('\n')}` : ''),
         'recording has no interaction and source says "audio-portfolio". Returns the whole ' +
         'transcript, so you can build a report or a graph from it. Takes 20 seconds to a few ' +
         'minutes. recordingId comes from list_recordings or get_contact_logs, copied exactly. The ' +
-        'audio is sent to OpenAI. Requires the contacts:read and graph:write scopes.',
+        'audio is sent to OpenAI. Without the contacts:read scope a portfolio recording is ' +
+        'transcribed with no contact and no interaction note, and a contactlog: id is refused. ' +
+        'Requires the graph:write scope.',
       inputSchema: {
         recordingId: z.string().min(1).describe('From get_contact_logs or list_recordings, exactly as returned.'),
         graphId: z.string().optional().describe('Add the transcript node to this graph instead of creating a new one.'),
@@ -7593,11 +7599,16 @@ ${result.warnings.join('\n')}` : ''),
     },
     async ({ recordingId, graphId, language }) => {
       const { auth, env, props } = getContext()
-      const scopeErr = requireScope(auth, 'contacts:read') || requireScope(auth, 'graph:write')
+      // graph:write, not contacts:read too (architect 2026-12-05): a portfolio recording — an
+      // upload, a group conversation — touches no contact. contacts:read is needed only to read
+      // or write a ContactHub interaction, and agent-worker skips that path when it is missing.
+      const scopeErr = requireScope(auth, 'graph:write')
       if (scopeErr) return scopeErr
+      const portfolioOnly = !hasScope(auth, 'contacts:read')
+      if (portfolioOnly && String(recordingId || '').trim().startsWith('contactlog:')) return requireScope(auth, 'contacts:read')
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, language })
+      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, language, portfolioOnly })
       if (!r.ok) return fromService(r)
       const out = {
         success: true,

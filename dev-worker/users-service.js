@@ -762,8 +762,9 @@ export function addContactNote(env, { actor, contactId, note }) {
   return contactHistoryCall(env, actor, '/contacts/notes/add', { contactId: String(contactId).trim(), note: String(note) })
 }
 
-export function listRecordings(env, { actor, query, limit }) {
-  return contactHistoryCall(env, actor, '/contacts/recordings', { query, limit })
+export function listRecordings(env, { actor, query, limit, portfolioOnly }) {
+  // portfolioOnly: the caller holds no contacts:read — agent-worker reads no ContactHub table.
+  return contactHistoryCall(env, actor, '/contacts/recordings', { query, limit, ...(portfolioOnly ? { portfolioOnly: true } : {}) })
 }
 
 /**
@@ -787,8 +788,9 @@ export async function importRecordingFromUrl(env, { actor, url, name, tags }) {
   return r
 }
 
-export function transcribeContactRecording(env, { actor, recordingId, graphId, language }) {
+export function transcribeContactRecording(env, { actor, recordingId, graphId, language, portfolioOnly }) {
   if (!String(recordingId || '').trim()) return Promise.resolve(fail(ERR.INVALID_INPUT, 'recordingId is required.'))
   // requireUserKey (2026-12-02): transcription is paid with the caller's own OpenAI key, never the platform's.
-  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language, requireUserKey: true })
+  // portfolioOnly (2026-12-05): no contacts:read — agent-worker reads no interaction, writes no note.
+  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language, requireUserKey: true, ...(portfolioOnly ? { portfolioOnly: true } : {}) })
 }

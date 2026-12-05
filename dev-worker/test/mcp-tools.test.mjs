@@ -4927,15 +4927,17 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     assert.equal(calls[0].token, 'sess-alice')
   })
 
-  test('list_recordings whitelists the fields and needs contacts:read', async () => {
-    const { env } = withAgent({ '/contacts/recordings': [200, { success: true, recordings: [
+  test('list_recordings whitelists the fields and needs graph:read', async () => {
+    const { env, calls } = withAgent({ '/contacts/recordings': [200, { success: true, recordings: [
       { recordingId: 'rec_1', displayName: 'Contact Log — Thomas', contactId: 'c1', contactName: 'Thomas', createdAt: '2026-10-27T13:44:00Z', fileSize: 38655617, hasTranscription: false, transcriptionChars: 0, transcriptionPreview: 'secret', audioUrl: 'https://audio.vegvisr.org/x.webm' },
     ] }] })
-    const denied = await connect(env, ALICE_RW)
+    const denied = await connect(env, { ...ALICE_RW, auth: { ...ALICE_RW.auth, scope: ['contacts:read'] } })
     const e = await callErr(denied.client, 'list_recordings', {})
-    assert.equal(e.requiredScope, 'contacts:read')
+    assert.equal(e.requiredScope, 'graph:read')
+    assert.equal(calls.length, 0, 'nothing was asked without the scope')
     const { client } = await connect(env, READ)
     const r = await callOk(client, 'list_recordings', { query: 'Thomas' })
+    assert.deepEqual(calls[0].body, { query: 'Thomas' }, 'with contacts:read, ContactHub is included')
     assert.equal(r.recordings[0].sizeMB, 36.9)
     assert.equal('audioUrl' in r.recordings[0], false)
     assert.equal('transcriptionPreview' in r.recordings[0], false)
@@ -4970,6 +4972,32 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     assert.deepEqual(calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true })
     const { tools } = await client.listTools()
     assert.match(tools.find((t) => t.name === 'transcribe_contact_recording').description, /audio portfolio/)
+  })
+
+  // 2026-12-05 (architect, "A, narrow scopes"): a VEGR.AI Chat login with no Claude/ChatGPT
+  // connection holds graph:read + graph:write only. A group recording in its audio portfolio
+  // touches no contact, so it must be listed and transcribed without contacts:read.
+  test('without contacts:read: both tools offered, portfolio only, contactlog: refused', async () => {
+    const { env, calls } = withAgent({
+      '/contacts/recordings': [200, { success: true, recordings: [{ recordingId: 'rec_1_x', displayName: '2026-11-12 Gruppe', createdAt: '2026-11-14T12:34:35Z' }] }],
+      '/contacts/transcribe': [200, { success: true, graphId: 'g2', nodeId: 'n2', viewerUrl: 'u', recordingId: 'rec_1_x', source: 'audio-portfolio', recordingName: '2026-11-12 Gruppe', chunks: 3, failedChunks: 0, chars: 9, notesUpdated: false, transcript: '[00:00] hei' }],
+    })
+    const { client } = await connect(env, ALICE_RW)
+    const { tools } = await client.listTools()
+    for (const name of ['list_recordings', 'transcribe_contact_recording']) assert.ok(tools.some((t) => t.name === name), `${name} is offered to graph:read + graph:write`)
+    const list = await client.callTool({ name: 'list_recordings', arguments: {} })
+    assert.equal(list.isError, undefined)
+    assert.deepEqual(calls[0].body, { portfolioOnly: true })
+    assert.match(list.content[0].text, /ContactHub recordings are not listed/)
+    const res = await client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
+    assert.equal(res.isError, undefined)
+    assert.equal(res.structuredContent.source, 'audio-portfolio')
+    assert.deepEqual(calls[1].body, { recordingId: 'rec_1_x', requireUserKey: true, portfolioOnly: true })
+    // A fresh client: the SDK client validates even an error result once listTools has run.
+    const fresh = await connect(env, ALICE_RW)
+    const e = await callErr(fresh.client, 'transcribe_contact_recording', { recordingId: 'contactlog:L2' })
+    assert.equal(e.requiredScope, 'contacts:read')
+    assert.equal(calls.length, 2, 'a ContactHub recording is not sent without contacts:read')
   })
 
   test('an agent-worker that sends no source is read as ContactHub', async () => {
