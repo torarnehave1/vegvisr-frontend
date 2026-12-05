@@ -1311,7 +1311,9 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
       description:
         'Append one node to an existing graph without sending the whole graph. Existing nodes are ' +
         'never overwritten. Pass expectedVersion (from get_graph) to have a concurrent change ' +
-        'refused with VERSION_CONFLICT instead of interleaving. Requires the graph:write scope.',
+        'refused with VERSION_CONFLICT instead of interleaving. A node of type "portfolio-image" (label, ' +
+        'path = image address) sets the graph\'s card image in portfolios and graph-portfolio pages: the ' +
+        'first such node wins. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to add the node to.'),
         node: NodeInput,
@@ -4889,7 +4891,11 @@ ${result.warnings.join('\n')}` : ''),
         'is there. Meta-area tags are written #LIKETHIS, uppercase, separated by spaces. ' +
         'Anything you omit is left untouched. createdDate moves the graph\'s created date (see the field). ' +
         'This cannot publish a graph (publish_graph does that, unpublish_graph takes one back to private) and ' +
-        'cannot change who created it. Requires the graph:write scope.',
+        'cannot change who created it. It also cannot set the graph\'s CARD IMAGE (the picture on its card in ' +
+        'portfolios, graph-portfolio pages and maps, portfolioImagePath): that is not a metadata field but the ' +
+        'path of the graph\'s FIRST node of type "portfolio-image". To set it, add_node a portfolio-image node ' +
+        '(label, path = the image address; get_node_types type "portfolio-image" shows the shape) to that graph; ' +
+        'to change it, update_node that node\'s path. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to update.'),
         fields: z
