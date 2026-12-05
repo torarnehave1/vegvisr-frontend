@@ -4550,6 +4550,16 @@ describe('get_image_guide', () => {
     assert.equal(klein.negativePrompt, false)
     assert.equal(klein.size, '256-1920 px')
     assert.equal(g.models.find((m) => m.model.endsWith('flux-2-dev')).maxSteps, 50)
+
+    // Prices (2026-12-05): the chat called these models "free or cheap" because nothing told it
+    // otherwise. Every offered model carries a price, and the guide says when it was read.
+    for (const m of g.models) assert.match(m.price || '', /\$0\.\d/, `${m.model} has no price`)
+    assert.match(klein.price, /about \$0\.0011 per 1024x1024 image/)
+    assert.match(g.models.find((m) => m.model.endsWith('lucid-origin')).price, /about \$0\.028 per 1024x1024 image, plus \$0\.00013 per step/)
+    assert.match(g.models.find((m) => m.model.endsWith('flux-2-klein-9b')).price, /\$0\.015 per image up to 1024x1024/)
+    assert.match(g.models.find((m) => m.model.endsWith('flux-2-dev')).price, /about \$0\.0016 per step .* \(about \$0\.041 at 25 steps\)/)
+    assert.match(g.pricing.readOn, /^\d{4}-\d{2}-\d{2}$/)
+    assert.match(g.pricing.note, /None of these models is free/)
     assert.ok(
       !g.models.some((m) => m.model.includes('stable-diffusion')),
       'both SDXL models were retired by Cloudflare on 2026-11-20 and must not be offered',

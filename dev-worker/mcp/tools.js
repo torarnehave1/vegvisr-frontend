@@ -4337,12 +4337,14 @@ ${result.warnings.join('\n')}` : ''),
             model: z.string(),
             maxSteps: z.number(),
             steps: z.string().optional().describe('Present only when the model has a fixed step count.'),
+            price: z.string().optional().describe("Cloudflare's list price for one image, in words."),
             guidance: z.string(),
             seed: z.boolean(),
             negativePrompt: z.boolean(),
             size: z.string(),
           }),
         ),
+        pricing: z.object({ readOn: z.string(), source: z.string(), note: z.string() }),
         quality: z.record(z.string()),
         formats: z.record(z.string()),
         styles: z.record(z.string()),
@@ -4376,6 +4378,7 @@ ${result.warnings.join('\n')}` : ''),
           seed: c.seed,
           negativePrompt: c.negativePrompt,
           size: c.sizeRange === false ? 'fixed, not settable' : `${c.sizeRange[0]}-${c.sizeRange[1]} px`,
+          ...(images.imagePriceText(name) ? { price: images.imagePriceText(name) } : {}),
         }
       })
 
@@ -4383,6 +4386,14 @@ ${result.warnings.join('\n')}` : ''),
         success: true,
         defaultModel: images.DEFAULT_IMAGE_MODEL,
         models: rows,
+        pricing: {
+          readOn: images.IMAGE_PRICES_READ_ON,
+          source: images.IMAGE_PRICE_SOURCE,
+          note:
+            "None of these models is free. The figures are Cloudflare's list prices on the date given, charged to the " +
+            'platform account; a larger image costs proportionally more. Quote the price row when the user asks what ' +
+            'an image costs, and say the date.',
+        },
         quality: {
           draft: 'fewest steps, fastest, visibly rough',
           standard: "the model's own default",
@@ -4415,7 +4426,8 @@ ${result.warnings.join('\n')}` : ''),
         .map(
           (r) =>
             `• ${r.model.split('/').pop()} — steps ≤${r.maxSteps}, guidance ${r.guidance}, ` +
-            `seed ${r.seed ? 'yes' : 'no'}, negative_prompt ${r.negativePrompt ? 'yes' : 'no'}, size ${r.size}`,
+            `seed ${r.seed ? 'yes' : 'no'}, negative_prompt ${r.negativePrompt ? 'yes' : 'no'}, size ${r.size}` +
+            (r.price ? `, price ${r.price}` : ''),
         )
         .join('\n')
 
@@ -4426,6 +4438,7 @@ ${result.warnings.join('\n')}` : ''),
         [
           `Default model: ${images.DEFAULT_IMAGE_MODEL}`,
           table,
+          `Prices: Cloudflare's list prices read ${images.IMAGE_PRICES_READ_ON}; none of these models is free.`,
           '',
           named('quality', payload.quality),
           named('format', payload.formats),

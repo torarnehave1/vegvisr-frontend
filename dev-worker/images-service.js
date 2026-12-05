@@ -162,6 +162,46 @@ export const MODEL_CAPABILITIES = {
   },
 }
 
+/**
+ * What Cloudflare charges for each model, so a caller asked "what does it cost" reads a figure
+ * instead of guessing one. Added 2026-12-05, when the chat described these models as "free or
+ * cheap" — none is free, and the dearest costs about forty times the cheapest.
+ *
+ * Transcribed from developers.cloudflare.com/workers-ai/platform/pricing/ on IMAGE_PRICES_READ_ON.
+ * A "tile" is 512x512 px, so a 1024x1024 image is four. These are the provider's list prices and
+ * they change: re-read the page before trusting a number here, and change the date with it.
+ */
+export const IMAGE_PRICES_READ_ON = '2026-12-05'
+export const IMAGE_PRICE_SOURCE = 'https://developers.cloudflare.com/workers-ai/platform/pricing/'
+export const MODEL_PRICES = {
+  '@cf/leonardo/lucid-origin': { perTile: 0.006996, perStep: 0.000132 },
+  '@cf/leonardo/phoenix-1.0': { perTile: 0.00583, perStep: 0.00011 },
+  '@cf/black-forest-labs/flux-2-klein-4b': { perTile: 0.000287 },
+  '@cf/black-forest-labs/flux-2-klein-9b': { firstMegapixel: 0.015, nextMegapixel: 0.002 },
+  '@cf/black-forest-labs/flux-2-dev': { perTilePerStep: 0.00041 },
+}
+
+const usd = (n) => `$${Number(n.toPrecision(2))}`
+
+/**
+ * One sentence on what a 1024x1024 image costs on `model`, computed from MODEL_PRICES so the
+ * sentence cannot drift from the numbers. Null for a model with no price row.
+ */
+export function imagePriceText(model) {
+  const p = MODEL_PRICES[model]
+  if (!p) return null
+  const TILES = 4 // 1024x1024 in 512x512 tiles
+  if (p.perTilePerStep) {
+    const perStep = p.perTilePerStep * TILES
+    return `about ${usd(perStep)} per step for a 1024x1024 image (about ${usd(perStep * 25)} at 25 steps)`
+  }
+  if (p.firstMegapixel) {
+    return `${usd(p.firstMegapixel)} per image up to 1024x1024, plus ${usd(p.nextMegapixel)} per further megapixel`
+  }
+  const base = `about ${usd(p.perTile * TILES)} per 1024x1024 image`
+  return p.perStep ? `${base}, plus ${usd(p.perStep)} per step` : base
+}
+
 /** Our own guard where the schema gives none. Not a model limit — see MODEL_CAPABILITIES. */
 const UNDOCUMENTED_GUIDANCE_GUARD = [0, 20]
 

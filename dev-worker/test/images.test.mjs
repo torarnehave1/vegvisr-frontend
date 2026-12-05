@@ -666,6 +666,12 @@ describe('model capabilities — what each model will actually accept', () => {
     assert.equal(lo.payload.num_steps, 50)
   })
 
+  test('every offered model has a price row, and no price row is for a model that is not offered', () => {
+    for (const m of images.IMAGE_MODELS) assert.ok(images.MODEL_PRICES[m], `${m} is offered without a price`)
+    for (const m of Object.keys(images.MODEL_PRICES)) assert.ok(images.IMAGE_MODELS.includes(m), `${m} has a price and is not offered`)
+    assert.equal(images.imagePriceText('@cf/made/up'), null)
+  })
+
   test('FLUX.2: the parameters each model takes, as Cloudflare documents them', () => {
     const c = images.MODEL_CAPABILITIES
     for (const m of ['@cf/black-forest-labs/flux-2-klein-4b', '@cf/black-forest-labs/flux-2-klein-9b', '@cf/black-forest-labs/flux-2-dev']) {
