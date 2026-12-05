@@ -222,8 +222,9 @@ test('grok and gpt models are counted at their own list prices, not as the deare
   assert.equal(estimateCostUsd('grok-4.5', usage), 8)
   assert.equal(estimateCostUsd('grok-4.3', usage), 3.75)
   assert.equal(estimateCostUsd('gpt-5.6-sol', usage), 35)
-  assert.equal(estimateCostUsd('gpt-5.6-terra', usage), 17.5)
-  assert.equal(estimateCostUsd('gpt-5.6-luna', usage), 7)
+  assert.equal(estimateCostUsd('gpt-5.6-terra', usage), 14)
+  assert.equal(estimateCostUsd('gpt-5.6-luna', usage), 1.4)
+  assert.ok(Math.abs(estimateCostUsd('gpt-6-luna', usage) - 0.6) < 1e-9)
   assert.equal(estimateCostUsd('kimi-k3.1-pro', usage), 12)
   assert.equal(estimateCostUsd('claude-sonnet-5-5', usage), 18)
   // A model with no row still counts as the dearest, so the cap never undercounts.

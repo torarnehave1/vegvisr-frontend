@@ -694,8 +694,11 @@ const PRICES = [
   // promotion through at least 21 Nov 2026, and the list price is kept so the cap never undercounts.
   [/grok-4\.3/i, 1.25, 2.5],
   [/grok/i, 2, 6],
-  [/gpt.*luna/i, 1, 6],
-  [/gpt.*terra/i, 2.5, 15],
+  // Luna and Terra from OpenAI's own pricing page, standard tier (read 2026-12-05). Luna stood at
+  // $1/$6 here, five times its list price, so a cheap flow looked dear.
+  [/gpt-6.*luna/i, 0.1, 0.5],
+  [/gpt.*luna/i, 0.2, 1.2],
+  [/gpt.*terra/i, 2, 12],
   [/^(gpt|o\d)/i, 5, 30],
 ]
 export function estimateCostUsd(model, usage) {
