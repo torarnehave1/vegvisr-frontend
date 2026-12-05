@@ -82,6 +82,13 @@ export const FLOW_WRITE_OWN_TOOLS = {
   // 2026-11-16 («Stillerom»): one plain event in the owner's OWN calendar. The tool takes no
   // guests, so it reaches nobody — the same class as writing in one's own graph.
   create_calendar_event: 'graph:write',
+  // 2026-12-05 (architect): images. generate_node_image fills an image placeholder in a node of
+  // the owner's own graph (Workers AI, no charge); generate_image_openai stores a picture in the
+  // owner's own album and returns its address (OpenAI, a charge per call — flows-worker counts it
+  // against limits.maxCostUsd and never retries it). Neither reaches another person: the same
+  // class as add_node. Found when a #GRPSMT flow stopped at its header-image step.
+  generate_node_image: 'graph:write',
+  generate_image_openai: 'graph:write',
 }
 
 /** Tools a flow may run after an approval, with the one scope each needs. */

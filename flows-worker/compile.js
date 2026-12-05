@@ -911,8 +911,11 @@ export async function liveStep(spec, stepId, state, hooks = {}) {
     const result = r.structured ?? { text: r.text }
     const next = byLabel('next') || edges[0] || null
     const size = JSON.stringify(result).length
+    // A tool that reports what it cost (generate_image_openai, 2026-12-05) counts toward the run's
+    // limits.maxCostUsd like a model step: the runner adds detail.costUsd to the run's total.
+    const toolCost = Number.isFinite(result?.costUsd) && result.costUsd > 0 ? result.costUsd : 0
     return {
-      record: { nodeId: s.id, label: s.label, kind: s.kind, status: s.external ? 'sent' : 'ok', summary: `ran ${s.toolName}${s.external ? ' (sent)' : ''} (${size} chars of result)`, detail: { toolName: s.toolName, args: logArgs(args), result: size > 8000 ? `${JSON.stringify(result).slice(0, 8000)}…` : result }, edge: next?.label || null },
+      record: { nodeId: s.id, label: s.label, kind: s.kind, status: s.external ? 'sent' : 'ok', summary: `ran ${s.toolName}${s.external ? ' (sent)' : ''} (${size} chars of result)${toolCost ? `, ~$${toolCost.toFixed(4)}` : ''}`, detail: { toolName: s.toolName, args: logArgs(args), result: size > 8000 ? `${JSON.stringify(result).slice(0, 8000)}…` : result, ...(toolCost ? { costUsd: toolCost } : {}) }, edge: next?.label || null },
       result, nextId: next?.target || null, stop: null,
     }
   }

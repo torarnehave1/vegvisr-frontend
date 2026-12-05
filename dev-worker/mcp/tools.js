@@ -5817,7 +5817,12 @@ ${result.warnings.join('\n')}` : ''),
         'step records what it WOULD do — which tool with which parameters, which model — and ' +
         'nothing is called or sent. With live: true the flow really runs, as you: read-only tool ' +
         'steps (list_my_graphs, get_graph, search_contacts …) run with the same tools and access as ' +
-        'this chat; agent steps ask their model; an approval step PAUSES the run (status ' +
+        'this chat; tool steps that only change your own graphs run too, without an approval: ' +
+        'transcribe_contact_recording, create_graph, add_node, add_nodes, update_node, add_edge, ' +
+        'update_graph_metadata, create_calendar_event, and images — generate_node_image (free, ' +
+        'fills a ![Header|…] or other image placeholder already in a node; the default for a header ' +
+        'image) and generate_image_openai (paid, about $0.006 at low quality; its cost counts toward ' +
+        'limits.maxCostUsd and it is never retried); agent steps ask their model; an approval step PAUSES the run (status ' +
         '"waiting") and shows what waits for your yes — show it to the user, and pass their answer ' +
         'to decide_flow_approval. Only after a yes does a send step run, each message exactly once: ' +
         'send_email to the owner, or — from an action step with forEach over the contacts of a ' +

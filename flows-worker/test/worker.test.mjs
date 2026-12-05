@@ -380,6 +380,9 @@ test('retryLimit: a transcription is never tried twice; metadata.retries 0–3, 
   const { retryLimit } = await import('../index.js')
   assert.equal(retryLimit({ kind: 'action', toolName: 'transcribe_contact_recording', retries: 3 }), 0)
   assert.equal(retryLimit({ kind: 'action', toolName: 'get_graph' }), 1)
+  // 2026-12-05: an OpenAI image is a charge per call; the free Workers AI one may be retried.
+  assert.equal(retryLimit({ kind: 'action', toolName: 'generate_image_openai', retries: 3 }), 0)
+  assert.equal(retryLimit({ kind: 'action', toolName: 'generate_node_image' }), 1)
   assert.equal(retryLimit({ kind: 'agent', retries: 0 }), 0)
   assert.equal(retryLimit({ kind: 'agent', retries: 9 }), 1)
 })
