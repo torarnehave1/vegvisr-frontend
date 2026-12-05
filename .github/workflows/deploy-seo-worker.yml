@@ -78,7 +78,8 @@ jobs:
         run: npx wrangler deploy
 
       - name: 3/3 live check (seo.vegvisr.org answers)
+        # Each check retries for about a minute: right after a deploy the edge can still serve the
+        # previous version (api-worker run 47352643982 failed a good deploy that way).
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://seo.vegvisr.org/)
-          echo "seo.vegvisr.org → HTTP $code"
-          case "$code" in 5*|000) echo "::error::seo-worker does not answer after deploy"; exit 1;; esac
+          set -e
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" '[1-4]??' https://seo.vegvisr.org/

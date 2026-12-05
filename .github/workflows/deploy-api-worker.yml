@@ -87,13 +87,10 @@ jobs:
         run: npx wrangler deploy --keep-vars
 
       - name: 4/4 live check (api.vegvisr.org answers; the photo bucket is no longer public)
+        # Each check retries for about a minute: right after a deploy the edge can still serve the
+        # previous version (api-worker run 47352643982 failed a good deploy that way).
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/health)
-          echo "api.vegvisr.org/health → HTTP $code"
-          case "$code" in 200) ;; *) echo "::error::api-worker /health did not answer 200 after deploy"; exit 1;; esac
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/style-templates)
-          echo "api.vegvisr.org/style-templates → HTTP $code"
-          case "$code" in 200) ;; *) echo "::error::/style-templates did not answer 200 after deploy"; exit 1;; esac
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.vegvisr.org/list-r2-images)
-          echo "GET /list-r2-images without a token → HTTP $code"
-          case "$code" in 401) ;; *) echo "::error::/list-r2-images answered $code without a token (expected 401)"; exit 1;; esac
+          set -e
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 200 https://api.vegvisr.org/health
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 200 https://api.vegvisr.org/style-templates
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 401 https://api.vegvisr.org/list-r2-images

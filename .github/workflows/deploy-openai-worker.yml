@@ -82,15 +82,12 @@ jobs:
         run: npx wrangler deploy --keep-vars
 
       - name: 3/3 live check (openai.vegvisr.org answers, audio route reachable)
+        # Each check retries for about a minute: right after a deploy the edge can still serve the
+        # previous version (api-worker run 47352643982 failed a good deploy that way).
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://openai.vegvisr.org/models)
-          echo "openai.vegvisr.org/models → HTTP $code"
-          case "$code" in 5*|000) echo "::error::openai-worker does not answer after deploy"; exit 1;; esac
+          set -e
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" '[1-4]??' https://openai.vegvisr.org/models
           # An empty POST must give our own 4xx (missing file), not a 404 or a crash.
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -F 'model=gpt-transcribe' https://openai.vegvisr.org/gpt-transcribe)
-          echo "POST /gpt-transcribe without file → HTTP $code"
-          case "$code" in 400) ;; *) echo "::error::/gpt-transcribe did not answer 400 for a missing file"; exit 1;; esac
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 400 https://openai.vegvisr.org/gpt-transcribe -X POST -F 'model=gpt-transcribe'
           # The live route answers 426 to a plain GET (it only speaks WebSocket).
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://openai.vegvisr.org/live-transcribe)
-          echo "GET /live-transcribe without upgrade → HTTP $code"
-          case "$code" in 426) ;; *) echo "::error::/live-transcribe did not answer 426"; exit 1;; esac
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 426 https://openai.vegvisr.org/live-transcribe

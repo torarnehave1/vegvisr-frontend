@@ -89,4 +89,10 @@ jobs:
       - name: 3/3 live smoke (public checks only — CI holds no session and no D1 access)
         env:
           SMOKE_PUBLIC_ONLY: '1'
-        run: node dev-worker/test/smoke-live.mjs
+        # Up to 3 runs, 20 s apart: right after a deploy the edge can still serve the previous version.
+        run: |
+          for i in 1 2 3; do
+            node dev-worker/test/smoke-live.mjs && exit 0
+            echo "smoke attempt $i failed"; [ $i -lt 3 ] && sleep 20
+          done
+          exit 1

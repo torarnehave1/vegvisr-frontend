@@ -115,7 +115,8 @@ jobs:
           npx --yes wrangler@4 deploy --config wrangler.ci.toml
 
       - name: 3/3 live check
+        # Each check retries for about a minute: right after a deploy the edge can still serve the
+        # previous version (api-worker run 47352643982 failed a good deploy that way).
         run: |
-          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 https://agent.vegvisr.org/)
-          echo "agent.vegvisr.org answered HTTP $code"
-          case "$code" in 5*|000) echo "::error::agent-worker does not answer after the deploy"; exit 1;; esac
+          set -e
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" '[1-4]??' https://agent.vegvisr.org/

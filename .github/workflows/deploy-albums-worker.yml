@@ -87,10 +87,9 @@ jobs:
         run: npx wrangler deploy --keep-vars
 
       - name: 4/4 live check (albums.vegvisr.org answers, list still needs a token)
+        # Each check retries for about a minute: right after a deploy the edge can still serve the
+        # previous version (api-worker run 47352643982 failed a good deploy that way).
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://albums.vegvisr.org/health)
-          echo "albums.vegvisr.org/health → HTTP $code"
-          case "$code" in 200) ;; *) echo "::error::albums-worker /health did not answer 200 after deploy"; exit 1;; esac
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://albums.vegvisr.org/photo-albums)
-          echo "GET /photo-albums without a token → HTTP $code"
-          case "$code" in 401) ;; *) echo "::error::/photo-albums did not answer 401 without a token"; exit 1;; esac
+          set -e
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 200 https://albums.vegvisr.org/health
+          bash "$GITHUB_WORKSPACE/scripts/expect-http.sh" 401 https://albums.vegvisr.org/photo-albums
