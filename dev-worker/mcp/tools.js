@@ -5824,7 +5824,20 @@ ${result.warnings.join('\n')}` : ''),
         'list_contacts step with a fixed label — send_email / send_sms to each of the owner\'s ' +
         'ContactHub contacts with that label (the flow node\'s limits.maxExternalSends, default 5, ' +
         'must cover every message). No, or 24 hours without an answer, takes the "rejected" edge. ' +
-        'Route, wait and loop steps are still simulated. Returns a runId; pass waitSeconds to also get the ' +
+        'A route step picks its outgoing edge from conditions on what earlier steps returned — no ' +
+        'model, no code: metadata { kind:"route", routes:[{ value:"<edge label>", when:[[{ path:' +
+        '"<stepId>.result.<field>" | "inputs.<name>", op, value }]] }], default:"<edge label>" }. ' +
+        'Routes are tried in order; when is OR over its lists, AND inside each list; nothing ' +
+        'matching takes default (else "next"). op: equals, notEquals, contains (text or list), ' +
+        'notContains, in (value is a list), exists, notExists, empty, notEmpty (these four take no ' +
+        'value), gt, gte, lt, lte (number value); ignoreCase:true on a condition compares text ' +
+        'without case. A missing value is false for every comparison. The compiler refuses an op, ' +
+        'path or edge label it cannot run. Example, skip a graph already done: routes:[{ value:' +
+        '"ferdig", when:[[{ path:"hent.result.metaArea", op:"contains", value:"#SAMMENDRAG" }]] }], ' +
+        'default:"ny". An agent step can also pick the edge: give it outputSchema.route as a list of ' +
+        'edge labels and its answer\'s route is followed. add_node / add_edge with a fixed id that ' +
+        'already exists count as done and the run goes on (set existsOk:false on the step to fail ' +
+        'instead). Wait and loop steps are still simulated. Returns a runId; pass waitSeconds to also get the ' +
         'run as far as it got, or read it later with get_flow_run. In VEGR.AI Chat a live run that is ' +
         'still going when your answer ends is watched by the chat itself: it shows the person the ' +
         'progress and reports when the run ends (a failure or an approval comes back to you on its ' +

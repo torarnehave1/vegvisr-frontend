@@ -12,6 +12,8 @@
  * Live (2026-11-06): read-only action steps really run — flows-worker calls the same MCP tool
  * back on this worker (POST /internal/flows/call-tool, binding only) as the flow's owner. Agent,
  * approval and wait steps are still simulated; anything that writes or sends is refused.
+ * (Superseded: see flows-worker/compile.js liveStep — agents, approvals, sends and, since
+ * 2026-12-05, route conditions run for real; wait and loop are still simulated.)
  */
 import * as gs from './graph-service.js'
 

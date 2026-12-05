@@ -50,6 +50,140 @@ export function templateRefs(value) {
   return refs
 }
 
+/**
+ * Route steps (2026-12-05): OR-of-AND conditions on the run's state, no free code, no model.
+ *
+ *   { "kind": "route",
+ *     "routes": [ { "value": "ferdig",
+ *                   "when": [ [ { "path": "hent-graf.result.metaArea", "op": "contains", "value": "#SAMMENDRAG" } ] ] } ],
+ *     "default": "ny" }
+ *
+ * routes are tried in order; the first whose `when` holds picks the outgoing edge labelled with its
+ * `value`. `when` is a list of alternatives (OR); each alternative is a list of conditions that
+ * must ALL hold (AND). A flat list of conditions is one alternative, a single condition object is
+ * one condition. Nothing matching → the edge labelled `default` (or "next"). `path` is
+ * <stepId>.result.<field>…, inputs.<name>, owner.<field> or trigger.<field> (a {{ }} around it is
+ * allowed). A path with no value is "missing": exists/notEmpty are false, empty/notExists true,
+ * every comparison false.
+ */
+export const ROUTE_OPS = {
+  equals: 'the value is exactly `value`',
+  notEquals: 'the value is not exactly `value`',
+  contains: 'text contains `value`, or a list has an item equal to `value`',
+  notContains: 'the opposite of contains (also true when the value is missing)',
+  in: '`value` is a list and the value is one of its items',
+  exists: 'the path has a value (no `value`)',
+  notExists: 'the path has no value (no `value`)',
+  empty: 'missing, null, "" , [] or {} (no `value`)',
+  notEmpty: 'the opposite of empty (no `value`)',
+  gt: 'number greater than `value`',
+  gte: 'number greater than or equal to `value`',
+  lt: 'number less than `value`',
+  lte: 'number less than or equal to `value`',
+}
+const NO_VALUE_OPS = new Set(['exists', 'notExists', 'empty', 'notEmpty'])
+const NUMBER_OPS = new Set(['gt', 'gte', 'lt', 'lte'])
+
+const routePath = (p) => String(p ?? '').trim().replace(/^\{\{\s*/, '').replace(/\s*\}\}$/, '')
+
+/** A route step's metadata → { routes:[{value, when:[[cond]]}], default } plus errors. */
+export function normalizeRoutes(m, label) {
+  const errors = []
+  const list = Array.isArray(m.routes) ? m.routes : null
+  if (!list || !list.length) {
+    errors.push(`Route step "${label}": metadata.routes is required — a list of { value: "<edge label>", when: [[{ path, op, value }]] }, tried in order${m.conditions ? ' (metadata.conditions is not read; use routes)' : ''}.`)
+    return { routes: [], default: null, errors }
+  }
+  const routes = []
+  list.forEach((r, i) => {
+    const where = `Route step "${label}", routes[${i}]`
+    if (!r || typeof r !== 'object' || typeof r.value !== 'string' || !r.value.trim()) {
+      errors.push(`${where}: value (the label of the edge to take) is required.`)
+      return
+    }
+    let when = r.when
+    if (when && !Array.isArray(when) && typeof when === 'object') when = [[when]]
+    else if (Array.isArray(when) && when.length && when.every((c) => c && !Array.isArray(c) && typeof c === 'object')) when = [when]
+    if (!Array.isArray(when) || !when.length || !when.every((g) => Array.isArray(g) && g.length)) {
+      errors.push(`${where}: when must be a list of alternatives, each a non-empty list of conditions, e.g. [[{ "path": "step.result.field", "op": "contains", "value": "x" }]].`)
+      return
+    }
+    const groups = when.map((g, gi) => g.map((c, ci) => {
+      const at = `${where}.when[${gi}][${ci}]`
+      const path = routePath(c?.path)
+      const op = c?.op
+      if (!path || !/^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$/.test(path)) errors.push(`${at}: path must look like "<stepId>.result.<field>" or "inputs.<name>" (got "${c?.path ?? ''}").`)
+      if (!Object.hasOwn(ROUTE_OPS, op)) errors.push(`${at}: op "${op ?? ''}" is not one of ${Object.keys(ROUTE_OPS).join(', ')}.`)
+      else if (!NO_VALUE_OPS.has(op) && c.value === undefined) errors.push(`${at}: op "${op}" needs a value.`)
+      else if (op === 'in' && !Array.isArray(c.value)) errors.push(`${at}: op "in" needs value to be a list.`)
+      else if (NUMBER_OPS.has(op) && typeof c.value !== 'number') errors.push(`${at}: op "${op}" needs a number as value.`)
+      return { path, op, ...(NO_VALUE_OPS.has(op) ? {} : { value: c.value }), ...(c.ignoreCase === true ? { ignoreCase: true } : {}) }
+    }))
+    routes.push({ value: r.value.trim(), when: groups })
+  })
+  const def = typeof m.default === 'string' && m.default.trim() ? m.default.trim() : null
+  return { routes, default: def, errors }
+}
+
+const isEmpty = (v) => v == null || v === '' || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)
+
+function same(a, b, ignoreCase) {
+  if (typeof a === 'string' && typeof b === 'string') return ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+  if (a !== null && b !== null && typeof a === 'object' && typeof b === 'object') return JSON.stringify(a) === JSON.stringify(b)
+  return a === b
+}
+
+/** One condition against the state → { ok, actual } (actual shortened, for the run log). */
+export function checkCondition(c, state) {
+  const [root, ...rest] = c.path.split('.')
+  const v = lookup(root, rest.length ? `.${rest.join('.')}` : '', state)
+  const ic = c.ignoreCase === true
+  let ok
+  switch (c.op) {
+    case 'exists': ok = v !== undefined && v !== null; break
+    case 'notExists': ok = v === undefined || v === null; break
+    case 'empty': ok = isEmpty(v); break
+    case 'notEmpty': ok = !isEmpty(v); break
+    case 'equals': ok = v !== undefined && same(v, c.value, ic); break
+    case 'notEquals': ok = !(v !== undefined && same(v, c.value, ic)); break
+    case 'contains':
+    case 'notContains': {
+      let has = false
+      if (typeof v === 'string') has = ic ? v.toLowerCase().includes(String(c.value).toLowerCase()) : v.includes(String(c.value))
+      else if (Array.isArray(v)) has = v.some((x) => same(x, c.value, ic))
+      ok = c.op === 'contains' ? has : !has
+      break
+    }
+    case 'in': ok = v !== undefined && Array.isArray(c.value) && c.value.some((x) => same(v, x, ic)); break
+    default: {
+      const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v)) ? Number(v) : NaN
+      ok = !Number.isNaN(n) && (c.op === 'gt' ? n > c.value : c.op === 'gte' ? n >= c.value : c.op === 'lt' ? n < c.value : n <= c.value)
+    }
+  }
+  let actual
+  if (v === undefined) actual = '(missing)'
+  else {
+    const t = typeof v === 'string' ? v : JSON.stringify(v)
+    actual = t.length > 200 ? `${t.slice(0, 200)}…` : t
+  }
+  return { ok, actual }
+}
+
+/** A route step's choice: the first route whose conditions hold, else the default. */
+export function chooseRoute(s, state) {
+  const checked = []
+  for (const r of s.routes || []) {
+    for (const group of r.when) {
+      const results = group.map((c) => ({ ...c, ...checkCondition(c, state) }))
+      checked.push({ route: r.value, conditions: results })
+      if (results.every((x) => x.ok)) return { value: r.value, matched: results, checked, viaDefault: false }
+    }
+  }
+  return { value: s.default || 'next', matched: null, checked, viaDefault: true }
+}
+
+const condText = (c) => `${c.path} ${c.op}${c.value === undefined ? '' : ` ${JSON.stringify(c.value)}`}`
+
 function resolveModel(name, aliasMap) {
   if (!name || typeof name !== 'string') return null
   const a = aliasMap.get(name)
@@ -141,6 +275,12 @@ export function compileFlow(graph, aliases = []) {
       step.preview = { toolName: m.preview.toolName, params: m.preview.params && typeof m.preview.params === 'object' ? m.preview.params : {} }
     }
     if (kind === 'wait' && !m.duration) errors.push(`Wait step "${step.label}": metadata.duration is required (e.g. "10 minutes").`)
+    if (kind === 'route') {
+      const r = normalizeRoutes(m, step.label)
+      errors.push(...r.errors)
+      step.routes = r.routes
+      step.default = r.default
+    }
     if (kind === 'subflow') errors.push(`Step "${step.label}": subflows come in phase 4 and cannot run yet.`)
     steps[step.id] = step
   }
@@ -182,7 +322,23 @@ export function compileFlow(graph, aliases = []) {
     if (s.kind === 'approval' && labels.length && !labels.includes('approved')) {
       errors.push(`Approval step "${s.label}" needs an edge labelled "approved".`)
     }
-    if (s.kind === 'route' && labels.length < 1) errors.push(`Route step "${s.label}" has no outgoing edges.`)
+    if (s.kind === 'route') {
+      if (labels.length < 1) errors.push(`Route step "${s.label}" has no outgoing edges.`)
+      else {
+        for (const v of [...new Set((s.routes || []).map((r) => r.value))]) {
+          if (!labels.includes(v)) errors.push(`Route step "${s.label}": route "${v}" has no outgoing edge labelled "${v}" (its edges: ${labels.join(', ')}).`)
+        }
+        const d = s.default || 'next'
+        if (!labels.includes(d)) errors.push(`Route step "${s.label}": when no route matches it takes the edge labelled "${d}", and there is none (its edges: ${labels.join(', ')}). Set metadata.default to one of them.`)
+      }
+      for (const r of s.routes || []) {
+        for (const c of r.when.flat()) {
+          const root = c.path.split('.')[0]
+          if (!(root === 'inputs' || root === 'trigger' || root === 'owner' || steps[root])) errors.push(`Route step "${s.label}": path "${c.path}" starts with "${root}", which is no step id (or inputs/owner/trigger).`)
+          else if (steps[root] && c.path.split('.')[1] !== 'result') errors.push(`Route step "${s.label}": path "${c.path}" must go through result, e.g. "${root}.result.<field>".`)
+        }
+      }
+    }
   }
 
   // ── template references point at real steps ──
@@ -420,11 +576,16 @@ export function dryRunStep(spec, stepId, state) {
       summary = `${s.preview ? `would show a preview (${s.preview.toolName}) and ` : 'would '}wait for ${detail.approver}'s approval (dry run continues as approved)`
       edge = pick('approved')
       break
-    case 'route':
-      detail = { conditions: s.conditions || null }
-      summary = 'would choose a route (dry run takes the default)'
-      edge = pick('next', 'default')
+    case 'route': {
+      // A dry run's step results are placeholders, so the choice is usually the default.
+      const ch = chooseRoute(s, state)
+      detail = { chose: ch.value, viaDefault: ch.viaDefault, checked: ch.checked }
+      summary = ch.viaDefault
+        ? `would take "${ch.value}" (no route matched — in a dry run earlier results are placeholders)`
+        : `would take "${ch.value}": ${ch.matched.map(condText).join(' and ')}`
+      edge = pick(ch.value)
       break
+    }
     case 'wait':
       detail = { duration: s.duration }
       summary = `would wait ${s.duration} (not in a dry run)`
@@ -592,7 +753,8 @@ export const EXISTS_IS_OK_TOOLS = new Set(['add_node', 'add_edge'])
  *     result.route picks the edge. Cost is estimated from usage and counted against maxCostUsd.
  *   - approval: returns `wait` — the runner records it, waits for the owner's decision
  *     (decideApproval below turns that decision into the step's result and edge).
- *   - route, wait, loop, note: simulated as in a dry run (later phases).
+ *   - route: its conditions are checked against the state and pick the edge (2026-12-05).
+ *   - wait, loop, note: simulated as in a dry run (later phases).
  * Pure with respect to `state`: it never changes it. The runner folds each finished step into the
  * state (approved, sends, costUsd) OUTSIDE the durable step, because Workflows replays run() after
  * every pause and a step that already finished returns its cached result without running again.
@@ -755,6 +917,17 @@ export async function liveStep(spec, stepId, state, hooks = {}) {
       record: { nodeId: s.id, label: s.label, kind: s.kind, status: 'waiting', summary: `waiting for ${s.approver || 'owner'}'s approval (times out after ${timeout})`, detail: { approver: s.approver || 'owner', allowEdit: s.allowEdit === true, timeout, payload }, edge: null },
       result: null, nextId: null, stop: null,
       wait: { timeout, payload },
+    }
+  }
+
+  if (s.kind === 'route') {
+    const ch = chooseRoute(s, state)
+    const edge = byLabel(ch.value)
+    if (!edge) return failed(`no outgoing edge labelled "${ch.value}"`, { chose: ch.value, checked: ch.checked })
+    const why = ch.viaDefault ? 'no route matched' : ch.matched.map((c) => `${condText(c)} (was ${c.actual})`).join(' and ')
+    return {
+      record: { nodeId: s.id, label: s.label, kind: s.kind, status: 'ok', summary: `took "${ch.value}": ${why}`, detail: { chose: ch.value, viaDefault: ch.viaDefault, checked: ch.checked }, edge: edge.label },
+      result: { route: ch.value, viaDefault: ch.viaDefault }, nextId: edge.target, stop: null,
     }
   }
 

@@ -21,7 +21,8 @@
  * knowledge-graph-worker (KG_WORKER binding, /internal/flows/call-tool) as the flow's owner;
  * agent steps ask a model through anthropic-worker (ANTHROPIC binding); approval steps pause the
  * run (step.waitForEvent) until the owner decides through MCP decide_flow_approval; a tool that
- * reaches other people runs only after a yes, once. Route/wait/loop are still simulated.
+ * reaches other people runs only after a yes, once. Route steps check their conditions (2026-12-05);
+ * wait/loop are still simulated.
  * forEach (2026-11-16): an action step with metadata.forEach runs its tool once per item of a
  * list an earlier step returned. That is how a flow sends an approved e-mail or SMS to the
  * owner's ContactHub contacts with one label («Stillerom») — each message its own claimed send.
@@ -43,7 +44,7 @@ export default {
     const url = new URL(request.url)
     const path = url.pathname
 
-    if (path === '/health') return json({ status: 'ok', worker: 'flows-worker', phase: '2 schedules', strict: '2026-11-13', forEachContacts: '2026-11-16' })
+    if (path === '/health') return json({ status: 'ok', worker: 'flows-worker', phase: '2 schedules', strict: '2026-11-13', forEachContacts: '2026-11-16', routes: '2026-12-05' })
     if (url.hostname !== BINDING_HOST) {
       return json({ error: 'flows-worker is reachable only over a service binding.' }, 403)
     }
