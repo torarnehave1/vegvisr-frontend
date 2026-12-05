@@ -5825,7 +5825,10 @@ ${result.warnings.join('\n')}` : ''),
         'ContactHub contacts with that label (the flow node\'s limits.maxExternalSends, default 5, ' +
         'must cover every message). No, or 24 hours without an answer, takes the "rejected" edge. ' +
         'Route, wait and loop steps are still simulated. Returns a runId; pass waitSeconds to also get the ' +
-        'run as far as it got, or read it later with get_flow_run. Only the graph\'s owner can run ' +
+        'run as far as it got, or read it later with get_flow_run. In VEGR.AI Chat a live run that is ' +
+        'still going when your answer ends is watched by the chat itself: it shows the person the ' +
+        'progress and reports when the run ends (a failure or an approval comes back to you on its ' +
+        'own), so never ask the person to tell you to check again. Only the graph\'s owner can run ' +
         'it. Requires the graph:read scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The flow graph.'),
@@ -5874,7 +5877,7 @@ ${result.warnings.join('\n')}` : ''),
           ? `The run failed: ${run.error || 'unknown error'}\n${flowStepLines(steps).join('\n')}`
           : run?.status === 'waiting'
             ? waitingText(run, steps)
-            : `Started ${started.dryRun ? 'dry' : 'live'} run ${started.runId} of "${started.flow}" (${started.steps} steps); it is still ${run?.status || started.status}. Read it with get_flow_run.`
+            : `Started ${started.dryRun ? 'dry' : 'live'} run ${started.runId} of "${started.flow}" (${started.steps} steps); it is still ${run?.status || started.status}. In VEGR.AI Chat the chat watches this run and reports when it ends, so do not ask the person to have you check again; elsewhere read it later with get_flow_run.`
       const warn = started.warnings.length ? `\nWarnings:\n- ${started.warnings.join('\n- ')}` : ''
       return ok(payload, `${head}${warn}\nrunId ${started.runId}`)
     },
