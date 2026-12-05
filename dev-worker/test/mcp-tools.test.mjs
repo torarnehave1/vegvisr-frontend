@@ -4543,8 +4543,12 @@ describe('get_image_guide', () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RO)
     const g = await callOk(client, 'get_image_guide', {})
-    assert.equal(g.models.length, 4)
+    assert.equal(g.models.length, 2)
     assert.equal(g.defaultModel, '@cf/leonardo/lucid-origin')
+    assert.ok(
+      !g.models.some((m) => m.model.includes('stable-diffusion')),
+      'both SDXL models were retired by Cloudflare on 2026-11-20 and must not be offered',
+    )
     assert.ok(
       !g.models.some((m) => m.model.includes('flux')),
       'flux-1-schnell was retired: it takes no width or height, and this tool fills a sized placeholder',
@@ -4559,10 +4563,7 @@ describe('get_image_guide', () => {
     const phoenix = g.models.find((m) => m.model.endsWith('phoenix-1.0'))
     assert.equal(phoenix.guidance, '2-10', 'its guidance floor is 2, not 0')
     assert.equal(phoenix.negativePrompt, true)
-
-    const lightning = g.models.find((m) => m.model.endsWith('xl-lightning'))
-    assert.equal(lightning.maxSteps, 20)
-    assert.equal(lightning.guidance, 'no documented range')
+    assert.equal(phoenix.maxSteps, 50)
   })
 
   test('it hands back the same vocabulary the tool enums enforce — one source, not two', async () => {

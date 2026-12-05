@@ -34,14 +34,16 @@ function fail(code, message, extra = {}) {
  * The default WAS stable-diffusion-xl-lightning, inherited from Agent-Builder's generate_image
  * without anyone asking whether it suited the job. "Lightning" is a distilled SDXL that trades
  * quality for a 4-8 step run — right for a preview, wrong for a header image in a published
- * article, which is what this tool actually produces. Lucid Origin is the default now; lightning
- * is still here for when speed matters more than the result.
+ * article, which is what this tool actually produces. Lucid Origin is the default now.
+ *
+ * Both SDXL models (lightning and base-1.0) were offered here until 2026-12-05. Cloudflare retired
+ * them on 2026-11-20 (their model pages say "Deprecated 11/20/2026"; a call answers "5028: … was
+ * deprecated"), and for two weeks this list handed callers two choices that could only fail.
+ * They are in RETIRED_MODELS now. Before adding a model, read its page for that word.
  */
 export const IMAGE_MODELS = [
   '@cf/leonardo/lucid-origin',
   '@cf/leonardo/phoenix-1.0',
-  '@cf/stabilityai/stable-diffusion-xl-base-1.0',
-  '@cf/bytedance/stable-diffusion-xl-lightning',
 ]
 
 export const DEFAULT_IMAGE_MODEL = '@cf/leonardo/lucid-origin'
@@ -59,6 +61,8 @@ export const DEFAULT_IMAGE_MODEL = '@cf/leonardo/lucid-origin'
 export const RETIRED_MODELS = {
   '@cf/black-forest-labs/flux-1-schnell':
     'it accepts no width or height, and this tool fills a placeholder whose element already set a size',
+  '@cf/stabilityai/stable-diffusion-xl-base-1.0': 'Cloudflare retired it on 2026-11-20',
+  '@cf/bytedance/stable-diffusion-xl-lightning': 'Cloudflare retired it on 2026-11-20',
 }
 
 /**
@@ -107,24 +111,6 @@ export const MODEL_CAPABILITIES = {
     negativePrompt: true,
     sizeRange: [256, 2048],
     qualitySteps: { draft: 10, high: 35, max: 50 },
-  },
-  '@cf/stabilityai/stable-diffusion-xl-base-1.0': {
-    stepsParam: 'num_steps',
-    stepsRange: [1, 20],
-    guidanceRange: null, // schema documents no bounds; the clamp below is ours
-    seed: true,
-    negativePrompt: true,
-    sizeRange: [256, 2048],
-    qualitySteps: { draft: 8, high: 16, max: 20 },
-  },
-  '@cf/bytedance/stable-diffusion-xl-lightning': {
-    stepsParam: 'num_steps',
-    stepsRange: [1, 20],
-    guidanceRange: null, // schema documents no bounds; the clamp below is ours
-    seed: true,
-    negativePrompt: true,
-    sizeRange: [256, 2048],
-    qualitySteps: { draft: 4, high: 12, max: 20 },
   },
 }
 

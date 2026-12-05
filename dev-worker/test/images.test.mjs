@@ -348,10 +348,21 @@ describe('choosing an image model', () => {
     const { env, graphId } = await withGraph(HEADER_EL)
     const r = await images.generateImageForNode(env, {
       graphId, nodeId: 'n1', prompt: 'x', actor: ALICE,
+      model: '@cf/leonardo/phoenix-1.0',
+    })
+    assert.equal(env.AI.calls[0].model, '@cf/leonardo/phoenix-1.0')
+    assert.equal(r.model, '@cf/leonardo/phoenix-1.0')
+  })
+
+  test('a retired SDXL model runs on the default and the caller is told', async () => {
+    const { env, graphId } = await withGraph(HEADER_EL)
+    const r = await images.generateImageForNode(env, {
+      graphId, nodeId: 'n1', prompt: 'x', actor: ALICE,
       model: '@cf/bytedance/stable-diffusion-xl-lightning',
     })
-    assert.equal(env.AI.calls[0].model, '@cf/bytedance/stable-diffusion-xl-lightning')
-    assert.equal(r.model, '@cf/bytedance/stable-diffusion-xl-lightning')
+    assert.ok(r.ok, JSON.stringify(r))
+    assert.equal(env.AI.calls[0].model, images.DEFAULT_IMAGE_MODEL)
+    assert.match(r.notes.join(' '), /stable-diffusion-xl-lightning is not offered here — Cloudflare retired it on 2026-11-20/)
   })
 
   test('an unknown model falls back rather than failing at generation time', async () => {
@@ -545,11 +556,18 @@ describe('model capabilities — what each model will actually accept', () => {
     assert.deepEqual(c['@cf/leonardo/phoenix-1.0'].stepsRange, [1, 50])
     assert.deepEqual(c['@cf/leonardo/phoenix-1.0'].guidanceRange, [2, 10], 'phoenix floors guidance at 2, not 0')
 
+    assert.equal(c['@cf/leonardo/phoenix-1.0'].negativePrompt, true)
+
+    // Cloudflare retired both SDXL models on 2026-11-20. They stayed in this list until
+    // 2026-12-05, two choices that could only fail. Offered, capable and retired must agree.
     for (const m of ['@cf/stabilityai/stable-diffusion-xl-base-1.0', '@cf/bytedance/stable-diffusion-xl-lightning']) {
-      assert.deepEqual(c[m].stepsRange, [1, 20])
-      assert.equal(c[m].guidanceRange, null, 'the SDXL schemas document no guidance range')
-      assert.equal(c[m].negativePrompt, true)
+      assert.ok(!images.IMAGE_MODELS.includes(m), `${m} is retired and must not be offered`)
+      assert.equal(c[m], undefined, `${m} is retired and must have no capabilities row`)
+      assert.match(images.RETIRED_MODELS[m], /retired it on 2026-11-20/)
     }
+    for (const m of images.IMAGE_MODELS) assert.ok(c[m], `${m} is offered and needs a capabilities row`)
+    for (const m of Object.keys(images.RETIRED_MODELS)) assert.ok(!images.IMAGE_MODELS.includes(m), `${m} is both retired and offered`)
+    assert.ok(images.IMAGE_MODELS.includes(images.DEFAULT_IMAGE_MODEL), 'the default must be an offered model')
   })
 
   test('an unrequested parameter sends nothing — Number(null) is 0, not NaN', () => {
@@ -644,8 +662,8 @@ describe('model capabilities — what each model will actually accept', () => {
     assert.equal(hi.payload.num_steps, 40)
     assert.match(hi.notes.join(' '), /steps 99 became 40/)
 
-    const lo = images.resolveModelParams('@cf/bytedance/stable-diffusion-xl-lightning', { steps: 99 })
-    assert.equal(lo.payload.num_steps, 20)
+    const lo = images.resolveModelParams('@cf/leonardo/phoenix-1.0', { steps: 99 })
+    assert.equal(lo.payload.num_steps, 50)
   })
 
   test('quality is named because the ceiling differs — max means each model\'s own ceiling', () => {
@@ -676,7 +694,7 @@ describe('model capabilities — what each model will actually accept', () => {
       assert.equal(payload.width % 8, 0, `${m} ceiling ${payload.width}`)
       assert.equal(payload.height % 8, 0, `${m} ceiling ${payload.height}`)
     }
-    const sdxl = images.resolveModelParams('@cf/stabilityai/stable-diffusion-xl-base-1.0', { width: 2400 })
+    const sdxl = images.resolveModelParams('@cf/leonardo/phoenix-1.0', { width: 2400 })
     assert.equal(sdxl.payload.width, 2048)
     assert.match(sdxl.notes.join(' '), /width 2400 became 2048/)
   })
@@ -714,7 +732,7 @@ describe('model capabilities — what each model will actually accept', () => {
   test('a named format reaches SDXL in a shape it accepts', () => {
     // The exact call that failed live, as a regression: SDXL Lightning plus a named format.
     for (const name of Object.keys(images.IMAGE_FORMATS)) {
-      const { payload } = images.resolveModelParams('@cf/bytedance/stable-diffusion-xl-lightning', { format: name })
+      const { payload } = images.resolveModelParams('@cf/leonardo/phoenix-1.0', { format: name })
       assert.equal(payload.width % 8, 0, name)
       assert.equal(payload.height % 8, 0, name)
     }
@@ -727,15 +745,15 @@ describe('model capabilities — what each model will actually accept', () => {
       nodeId: 'n1',
       prompt: 'en fjord',
       actor: ALICE,
-      model: '@cf/bytedance/stable-diffusion-xl-lightning',
+      model: '@cf/leonardo/phoenix-1.0',
       quality: 'high',
       steps: 99,
       seed: 7,
     })
     assert.ok(r.ok, JSON.stringify(r))
-    assert.equal(r.appliedParams.num_steps, 20, 'clamped to this model\'s ceiling')
+    assert.equal(r.appliedParams.num_steps, 50, 'clamped to this model\'s ceiling')
     assert.equal(r.appliedParams.seed, 7)
-    assert.match(r.notes.join(' '), /steps 99 became 20/)
+    assert.match(r.notes.join(' '), /steps 99 became 50/)
   })
 })
 

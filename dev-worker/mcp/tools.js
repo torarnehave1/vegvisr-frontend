@@ -4301,7 +4301,7 @@ ${result.warnings.join('\n')}` : ''),
     {
       title: 'How to ask for an image on this system',
       description:
-        'Return everything generate_node_image can be told: the four Workers AI image models and which ' +
+        'Return everything generate_node_image can be told: the Workers AI image models offered and which ' +
         'parameters each one actually accepts, plus the style, lighting, format, render-trait, ' +
         'text-treatment and quality vocabularies with the exact wording each choice adds to the ' +
         'prompt. CALL THIS when the user asks what their image options are, wants to control ' +
@@ -4389,7 +4389,7 @@ ${result.warnings.join('\n')}` : ''),
         howToAsk: [
           'Put the SUBJECT in prompt and everything else in a named argument — the named values map to wording these models respond to, which prompt adjectives do not reliably do.',
           'For "make it sharper" or "higher quality", pass quality: high or max rather than a steps number; the ceiling differs per model.',
-          'For a variation on an image the user liked, keep its seed from the previous reply and change one thing in the prompt. Only lucid-origin, phoenix-1.0 and the two SDXLs have a seed.',
+          'For a variation on an image the user liked, keep its seed from the previous reply and change one thing in the prompt. Both models offered, lucid-origin and phoenix-1.0, have a seed.',
           'For text inside the picture, use imageText and textTreatment, and warn the user the spelling may come out wrong — diffusion models letter unreliably.',
           'negativePrompt does not exist on lucid-origin, the default. Say what you DO want instead.',
           'The reply carries finalPrompt, appliedParams and notes: read notes to the user rather than reporting a setting as applied when the chosen model has no such parameter.',
@@ -4453,7 +4453,7 @@ ${result.warnings.join('\n')}` : ''),
         'look, rather than writing those words into the prompt yourself: they map to wording this ' +
         'image model responds to, and the reply shows the exact text that was sent. Call ' +
         'get_image_guide when the user asks about quality, size, style or reproducibility — the ' +
-        'four models accept different parameters and an unsupported one is dropped. Requires the ' +
+        'models accept different parameters and an unsupported one is dropped. Requires the ' +
         'graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph containing the node.'),
@@ -4519,9 +4519,8 @@ ${result.warnings.join('\n')}` : ''),
           .optional()
           .describe(
             'Which image model to use. Omit for the default, Lucid Origin, which is the most ' +
-              'prompt-responsive of the ones available. Pick ' +
-              '"@cf/bytedance/stable-diffusion-xl-lightning" only when speed matters more than ' +
-              'the result — it is a distilled model that runs in a few steps and looks it.',
+              'prompt-responsive of the ones available. "@cf/leonardo/phoenix-1.0" is the ' +
+              'alternative, and the one that takes a negative prompt.',
           ),
         quality: z
           .enum(images.IMAGE_QUALITY_LEVELS)
@@ -4539,8 +4538,8 @@ ${result.warnings.join('\n')}` : ''),
           .optional()
           .describe(
             'Diffusion steps as an exact number, for a caller who knows the model. Overrides ' +
-              'quality. Ceilings differ per model — 40 for lucid-origin, 50 for phoenix-1.0, ' +
-              '20 for the two SDXL models — and a number above the ceiling is ' +
+              'quality. Ceilings differ per model — 40 for lucid-origin, 50 for phoenix-1.0 ' +
+              '— and a number above the ceiling is ' +
               'lowered to it and reported in notes rather than refused. See get_image_guide.',
           ),
         guidance: z
@@ -4549,7 +4548,7 @@ ${result.warnings.join('\n')}` : ''),
           .describe(
             'How literally the model follows the prompt. Higher sticks closer to the words and ' +
               'lower leaves the model more freedom. 0–10 for lucid-origin, 2–10 for ' +
-              'phoenix-1.0; the SDXL models document no range. Omit unless the user complains ' +
+              'phoenix-1.0. Omit unless the user complains ' +
               'the picture ignored part of their description.',
           ),
         seed: z
@@ -4567,7 +4566,7 @@ ${result.warnings.join('\n')}` : ''),
           .optional()
           .describe(
             'What to keep OUT of the picture, e.g. "text, watermark, extra fingers". Supported ' +
-              'by phoenix-1.0 and the two SDXL models only — lucid-origin, the default, has ' +
+              'by phoenix-1.0 only — lucid-origin, the default, has ' +
               'no such parameter and will say so in notes.',
           ),
         width: z
