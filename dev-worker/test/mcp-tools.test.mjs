@@ -4543,14 +4543,19 @@ describe('get_image_guide', () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RO)
     const g = await callOk(client, 'get_image_guide', {})
-    assert.equal(g.models.length, 2)
+    assert.equal(g.models.length, 5)
     assert.equal(g.defaultModel, '@cf/leonardo/lucid-origin')
+    const klein = g.models.find((m) => m.model.endsWith('flux-2-klein-4b'))
+    assert.equal(klein.steps, 'fixed at 4, not settable', 'a distilled model: the caller must see steps cannot be set')
+    assert.equal(klein.negativePrompt, false)
+    assert.equal(klein.size, '256-1920 px')
+    assert.equal(g.models.find((m) => m.model.endsWith('flux-2-dev')).maxSteps, 50)
     assert.ok(
       !g.models.some((m) => m.model.includes('stable-diffusion')),
       'both SDXL models were retired by Cloudflare on 2026-11-20 and must not be offered',
     )
     assert.ok(
-      !g.models.some((m) => m.model.includes('flux')),
+      !g.models.some((m) => m.model.includes('flux-1')),
       'flux-1-schnell was retired: it takes no width or height, and this tool fills a sized placeholder',
     )
 

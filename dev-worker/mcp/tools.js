@@ -3256,7 +3256,20 @@ ${result.warnings.join('\n')}` : ''),
       prompt: z.string().min(1),
       width: z.number().int().optional().describe('Pixels, e.g. 768 (multiples of 8).'),
       height: z.number().int().optional().describe('Pixels, e.g. 1344 for a tall reel image.'),
-      negative_prompt: z.string().optional(),
+      negative_prompt: z
+        .string()
+        .optional()
+        .describe('Elements to avoid. Only phoenix-1.0 takes it; the reply says when it was not used.'),
+      model: z
+        .enum(images.IMAGE_MODELS)
+        .optional()
+        .describe(
+          'Which Workers AI model. Omit for the default, Lucid Origin. flux-2-klein-4b is the ' +
+            'cheapest and fastest (about $0.001 an image), flux-2-klein-9b the same with better ' +
+            'quality, flux-2-dev the most detailed and slowest. Choose one only when the user ' +
+            'names it, asks for FLUX, or asks for a cheap draft. The reply names the model used.',
+        ),
+      seed: z.number().int().optional().describe('Same prompt and seed give the same picture again.'),
     },
     outputSchema: anyResult,
     annotations: MEDIA_WRITE,
@@ -4323,6 +4336,7 @@ ${result.warnings.join('\n')}` : ''),
           z.object({
             model: z.string(),
             maxSteps: z.number(),
+            steps: z.string().optional().describe('Present only when the model has a fixed step count.'),
             guidance: z.string(),
             seed: z.boolean(),
             negativePrompt: z.boolean(),
@@ -4352,6 +4366,7 @@ ${result.warnings.join('\n')}` : ''),
         return {
           model: name,
           maxSteps: c.stepsRange[1],
+          ...(c.fixedSteps ? { steps: `fixed at ${c.fixedSteps}, not settable` } : {}),
           guidance:
             c.guidanceRange === false
               ? 'not supported'
@@ -4389,7 +4404,7 @@ ${result.warnings.join('\n')}` : ''),
         howToAsk: [
           'Put the SUBJECT in prompt and everything else in a named argument — the named values map to wording these models respond to, which prompt adjectives do not reliably do.',
           'For "make it sharper" or "higher quality", pass quality: high or max rather than a steps number; the ceiling differs per model.',
-          'For a variation on an image the user liked, keep its seed from the previous reply and change one thing in the prompt. Both models offered, lucid-origin and phoenix-1.0, have a seed.',
+          'For a variation on an image the user liked, keep its seed from the previous reply and change one thing in the prompt. Every model offered has a seed.',
           'For text inside the picture, use imageText and textTreatment, and warn the user the spelling may come out wrong — diffusion models letter unreliably.',
           'negativePrompt does not exist on lucid-origin, the default. Say what you DO want instead.',
           'The reply carries finalPrompt, appliedParams and notes: read notes to the user rather than reporting a setting as applied when the chosen model has no such parameter.',
@@ -4520,7 +4535,11 @@ ${result.warnings.join('\n')}` : ''),
           .describe(
             'Which image model to use. Omit for the default, Lucid Origin, which is the most ' +
               'prompt-responsive of the ones available. "@cf/leonardo/phoenix-1.0" is the ' +
-              'alternative, and the one that takes a negative prompt.',
+              'one that takes a negative prompt. The three FLUX.2 models: ' +
+              '"flux-2-klein-4b" is by far the cheapest and fastest (fixed 4 steps), ' +
+              '"flux-2-klein-9b" the same with better quality, "flux-2-dev" the most detailed ' +
+              'and the slowest, priced per step. Pick one when the user asks for FLUX, for a ' +
+              'cheap draft, or names it.',
           ),
         quality: z
           .enum(images.IMAGE_QUALITY_LEVELS)
@@ -4538,7 +4557,7 @@ ${result.warnings.join('\n')}` : ''),
           .optional()
           .describe(
             'Diffusion steps as an exact number, for a caller who knows the model. Overrides ' +
-              'quality. Ceilings differ per model — 40 for lucid-origin, 50 for phoenix-1.0 ' +
+              'quality. Ceilings differ per model — 40 for lucid-origin, 50 for phoenix-1.0 and flux-2-dev; the two flux-2-klein models always run 4 ' +
               '— and a number above the ceiling is ' +
               'lowered to it and reported in notes rather than refused. See get_image_guide.',
           ),
@@ -4548,7 +4567,7 @@ ${result.warnings.join('\n')}` : ''),
           .describe(
             'How literally the model follows the prompt. Higher sticks closer to the words and ' +
               'lower leaves the model more freedom. 0–10 for lucid-origin, 2–10 for ' +
-              'phoenix-1.0. Omit unless the user complains ' +
+              'phoenix-1.0; the FLUX.2 models document no range. Omit unless the user complains ' +
               'the picture ignored part of their description.',
           ),
         seed: z
@@ -4566,7 +4585,7 @@ ${result.warnings.join('\n')}` : ''),
           .optional()
           .describe(
             'What to keep OUT of the picture, e.g. "text, watermark, extra fingers". Supported ' +
-              'by phoenix-1.0 only — lucid-origin, the default, has ' +
+              'by phoenix-1.0 only — the FLUX.2 models and lucid-origin, the default, have ' +
               'no such parameter and will say so in notes.',
           ),
         width: z

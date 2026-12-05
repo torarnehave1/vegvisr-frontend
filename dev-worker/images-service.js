@@ -44,6 +44,9 @@ function fail(code, message, extra = {}) {
 export const IMAGE_MODELS = [
   '@cf/leonardo/lucid-origin',
   '@cf/leonardo/phoenix-1.0',
+  '@cf/black-forest-labs/flux-2-klein-4b',
+  '@cf/black-forest-labs/flux-2-klein-9b',
+  '@cf/black-forest-labs/flux-2-dev',
 ]
 
 export const DEFAULT_IMAGE_MODEL = '@cf/leonardo/lucid-origin'
@@ -111,6 +114,51 @@ export const MODEL_CAPABILITIES = {
     negativePrompt: true,
     sizeRange: [256, 2048],
     qualitySteps: { draft: 10, high: 35, max: 50 },
+  },
+  // FLUX.2 (added 2026-12-05). Read from Cloudflare's own launch posts, the only place the
+  // parameters are written down — the model pages' schema says only `multipart`:
+  //   developers.cloudflare.com/changelog/post/2026-01-15-flux-2-klein-4b-workers-ai/
+  //   developers.cloudflare.com/changelog/post/2026-01-28-flux-2-klein-9b-workers-ai/
+  //   developers.cloudflare.com/changelog/post/2025-11-25-flux-2-dev-workers-ai/
+  // All three: input is MULTIPART form data even for a bare prompt (`multipart: true` below —
+  // see runModel); width and height 256-1920; guidance with no documented range; seed; no
+  // negative prompt; the answer is { image: "<base64>" }.
+  // The two klein models are distilled: steps is FIXED at 4 and cannot be sent (`fixedSteps`).
+  // flux-2-dev takes `steps` (not `num_steps`) and documents no range for it: [1, 50] is OUR
+  // guard, like UNDOCUMENTED_GUIDANCE_GUARD, not the model's limit.
+  // Price per 1024x1024 image, from the pricing page the same day: klein-4b about $0.001,
+  // klein-9b $0.015, dev $0.0016 PER STEP (about $0.04 at 25 steps); lucid-origin about $0.03.
+  '@cf/black-forest-labs/flux-2-klein-4b': {
+    multipart: true,
+    stepsParam: null,
+    fixedSteps: 4,
+    stepsRange: [4, 4],
+    guidanceRange: null,
+    seed: true,
+    negativePrompt: false,
+    sizeRange: [256, 1920],
+    qualitySteps: {},
+  },
+  '@cf/black-forest-labs/flux-2-klein-9b': {
+    multipart: true,
+    stepsParam: null,
+    fixedSteps: 4,
+    stepsRange: [4, 4],
+    guidanceRange: null,
+    seed: true,
+    negativePrompt: false,
+    sizeRange: [256, 1920],
+    qualitySteps: {},
+  },
+  '@cf/black-forest-labs/flux-2-dev': {
+    multipart: true,
+    stepsParam: 'steps',
+    stepsRange: [1, 50], // ours — the model documents none
+    guidanceRange: null,
+    seed: true,
+    negativePrompt: false,
+    sizeRange: [256, 1920],
+    qualitySteps: { draft: 12, high: 35, max: 50 },
   },
 }
 
@@ -365,7 +413,15 @@ export function resolveModelParams(model, requested = {}) {
   const [minSteps, maxSteps] = caps.stepsRange
   const askedSteps = suppliedNumber(requested.steps)
   let wantSteps = null
-  if (askedSteps !== null) {
+  if (caps.fixedSteps) {
+    // A distilled model: the step count is part of the model, not a setting. Nothing is sent,
+    // and a caller who asked for more is told why the picture will not change.
+    if (askedSteps !== null) {
+      notes.push(`${short} always runs ${caps.fixedSteps} steps, so steps ${Math.round(askedSteps)} was not sent.`)
+    } else if (requested.quality && requested.quality !== 'standard') {
+      notes.push(`${short} always runs ${caps.fixedSteps} steps, so quality "${requested.quality}" changes nothing on this model. Use flux-2-dev or lucid-origin for a quality setting.`)
+    }
+  } else if (askedSteps !== null) {
     wantSteps = Math.round(askedSteps)
   } else if (requested.quality && requested.quality !== 'standard') {
     wantSteps = caps.qualitySteps[requested.quality] ?? null
@@ -426,6 +482,24 @@ export function resolveModelParams(model, requested = {}) {
   return { payload, applied, notes }
 }
 
+/**
+ * The object env.AI.run takes for `model`, from the plain fields.
+ *
+ * Most models take the fields as they are. The FLUX.2 models take them as multipart form data,
+ * "even if you just have a prompt" (Cloudflare's launch post): each field a form value, the form
+ * serialised through a Response so the boundary lands in the content type, and that stream
+ * handed over as { multipart: { body, contentType } }.
+ */
+export function modelInput(model, fields) {
+  if (!MODEL_CAPABILITIES[model]?.multipart) return fields
+  const form = new FormData()
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== null && value !== undefined) form.append(key, String(value))
+  }
+  const carrier = new Response(form)
+  return { multipart: { body: carrier.body, contentType: carrier.headers.get('content-type') } }
+}
+
 /** Generate the bytes. Returns {ok, bytes, type} or a structured failure. */
 export async function generateImageBytes(
   env,
@@ -476,7 +550,7 @@ export async function generateImageBytes(
 
   let response
   try {
-    response = await env.AI.run(chosen, { prompt: finalPrompt, ...payload })
+    response = await env.AI.run(chosen, modelInput(chosen, { prompt: finalPrompt, ...payload }))
   } catch (e) {
     console.error('[images] generation failed on', chosen, '-', e.message)
     return fail(ERR.INTERNAL_ERROR, `Image generation failed (${chosen}): ${e.message}`)

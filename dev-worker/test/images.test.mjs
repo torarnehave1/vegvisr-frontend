@@ -666,10 +666,76 @@ describe('model capabilities — what each model will actually accept', () => {
     assert.equal(lo.payload.num_steps, 50)
   })
 
+  test('FLUX.2: the parameters each model takes, as Cloudflare documents them', () => {
+    const c = images.MODEL_CAPABILITIES
+    for (const m of ['@cf/black-forest-labs/flux-2-klein-4b', '@cf/black-forest-labs/flux-2-klein-9b', '@cf/black-forest-labs/flux-2-dev']) {
+      assert.ok(images.IMAGE_MODELS.includes(m), `${m} is offered`)
+      assert.equal(c[m].multipart, true, 'FLUX.2 takes multipart form data even for a bare prompt')
+      assert.deepEqual(c[m].sizeRange, [256, 1920])
+      assert.equal(c[m].negativePrompt, false)
+      assert.equal(c[m].seed, true)
+    }
+    // klein: steps fixed at 4, never sent, and the caller is told.
+    const k = images.resolveModelParams('@cf/black-forest-labs/flux-2-klein-4b', { steps: 30, width: 4000, height: 1001, seed: 0, negativePrompt: 'text' })
+    assert.ok(!('steps' in k.payload) && !('num_steps' in k.payload))
+    assert.match(k.notes.join(' '), /always runs 4 steps, so steps 30 was not sent/)
+    assert.equal(k.payload.width, 1920)
+    assert.equal(k.payload.height, 1000, 'a side is rounded to a multiple of 8')
+    assert.equal(k.payload.seed, 0)
+    assert.ok(!('negative_prompt' in k.payload))
+    assert.match(k.notes.join(' '), /no negative_prompt parameter/)
+    assert.deepEqual(images.resolveModelParams('@cf/black-forest-labs/flux-2-klein-9b', {}).notes, [], 'nothing asked, nothing to report')
+    // dev: the parameter is `steps`, not `num_steps`.
+    const d = images.resolveModelParams('@cf/black-forest-labs/flux-2-dev', { steps: 99 })
+    assert.equal(d.payload.steps, 50)
+    assert.ok(!('num_steps' in d.payload))
+    assert.equal(images.resolveModelParams('@cf/black-forest-labs/flux-2-dev', { quality: 'high' }).payload.steps, 35)
+  })
+
+  test('FLUX.2 is sent as multipart form data; the other models as plain fields', async () => {
+    const plain = images.modelInput('@cf/leonardo/lucid-origin', { prompt: 'x', width: 1024 })
+    assert.deepEqual(plain, { prompt: 'x', width: 1024 })
+
+    const input = images.modelInput('@cf/black-forest-labs/flux-2-klein-4b', { prompt: 'en fjord', width: 1152, height: 648, seed: 0, guidance: null })
+    assert.deepEqual(Object.keys(input), ['multipart'])
+    assert.match(input.multipart.contentType, /^multipart\/form-data; boundary=/)
+    const form = await new Response(input.multipart.body, { headers: { 'content-type': input.multipart.contentType } }).formData()
+    assert.equal(form.get('prompt'), 'en fjord')
+    assert.equal(form.get('width'), '1152')
+    assert.equal(form.get('height'), '648')
+    assert.equal(form.get('seed'), '0', 'seed 0 is a seed and must be sent')
+    assert.equal(form.has('guidance'), false, 'an unset field is not sent as the text "null"')
+  })
+
+  test('a FLUX.2 model fills a node: the binding gets a form, the reply names the model', async () => {
+    const { env, graphId } = await withGraph(HEADER_EL)
+    env.AI.envelope = 'base64'
+    const r = await images.generateImageForNode(env, {
+      graphId, nodeId: 'n1', prompt: 'en fjord', actor: ALICE,
+      model: '@cf/black-forest-labs/flux-2-klein-4b', format: 'landscape-16:9', quality: 'high',
+    })
+    assert.ok(r.ok, JSON.stringify(r))
+    assert.equal(r.model, '@cf/black-forest-labs/flux-2-klein-4b')
+    const sent = env.AI.calls[0]
+    assert.equal(sent.model, '@cf/black-forest-labs/flux-2-klein-4b')
+    const form = await new Response(sent.input.multipart.body, { headers: { 'content-type': sent.input.multipart.contentType } }).formData()
+    assert.match(form.get('prompt'), /en fjord/)
+    assert.equal(form.get('width'), '1152')
+    assert.equal(form.get('height'), '648')
+    assert.equal(form.has('steps'), false)
+    assert.match(r.notes.join(' '), /always runs 4 steps/)
+  })
+
   test('quality is named because the ceiling differs — max means each model\'s own ceiling', () => {
     for (const m of images.IMAGE_MODELS) {
       const caps = images.MODEL_CAPABILITIES[m]
-      const { payload } = images.resolveModelParams(m, { quality: 'max' })
+      const { payload, notes } = images.resolveModelParams(m, { quality: 'max' })
+      if (caps.fixedSteps) {
+        // A distilled model has no step count to raise: nothing is sent and the caller is told.
+        assert.ok(!('steps' in payload) && !('num_steps' in payload), m)
+        assert.match(notes.join(' '), /always runs 4 steps/, m)
+        continue
+      }
       assert.equal(payload[caps.stepsParam], caps.stepsRange[1], m)
     }
   })
