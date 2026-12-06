@@ -29,6 +29,7 @@ import * as templates from '../templates-service.js'
 import * as images from '../images-service.js'
 import * as sites from '../published-domains.js'
 import * as publish from '../publish-service.js'
+import * as componentOption from '../component-option-service.js'
 import { NODE_TYPES, DEFAULT_NODE_TYPE, suggestNodeType } from '../node-types.js'
 import {
   REGISTRY_GRAPH_ID, REGISTRY_NODE_TYPE, TYPE_NAME, WORLD_TYPES_TAG, invalidateNodeTypeCache,
@@ -5410,6 +5411,86 @@ ${result.warnings.join('\n')}` : ''),
     },
   )
 
+  // ── set_component_option (architect 2026-12-06) ─────────────────────────────
+  //
+  // A served component (graph-portfolio …) is one piece of code for every site; what a page
+  // decides is the component's settings. This sets ONE of them on a live page and republishes
+  // that page, so a World's founder can do it from a chat without holding the page's HTML or
+  // the publish box.
+  //
+  // graph:publish (architect 2026-12-06): it changes what people who are not signed in see, so
+  // it sits in that risk class like every other outward tool — a box a person ticks, never a
+  // scope a client can request. On top of the scope, agent-worker's executeSetComponentOption
+  // decides who may (a Superadmin, or the founder of the World the host belongs to) and which
+  // options exist (its component-options.js — the list IS the permission). There is no second
+  // implementation.
+  server.registerTool(
+    'set_component_option',
+    {
+      title: 'Change one setting of a component on a live page',
+      description:
+        'Change ONE setting of a served component on a live website and republish that page — ' +
+        'e.g. turn on the search field of the graph portfolio on gruppesamtaler.enkelendring.no. ' +
+        'Nothing else on the page is touched. Give the host, the component, the option and the ' +
+        'value. graph-portfolio options: search (on|off) — a search field above the cards, on ' +
+        'title and description; filters (auto|on|off) — the meta-area chips; sort ' +
+        '(updated|title|nodes); columns (auto|1-6); gap (0-64, pixels); limit (0-500, 0 = all); ' +
+        'lang (no|en); title (a heading above the grid, plain text). Allowed for the FOUNDER of ' +
+        'the World the host belongs to, and for a Superadmin; anyone else is refused. THE CHANGE ' +
+        'IS ON THE PUBLIC SITE AT ONCE: say what will change and get a yes first, or call it with ' +
+        'dryRun:true, which changes nothing. Refused, with nothing changed, when the option or ' +
+        'value is not one of those listed, when the page has several of the component and no ' +
+        'instance is given, or when the page has changes that were saved but not published. If ' +
+        'the republish cannot be verified, the page is put back as it was. Check `verified` in ' +
+        'the result. A setting the component does not have (new behaviour) cannot be made here: ' +
+        'say so, and that it is a change to the component itself. Requires the graph:publish scope, ' +
+        'which an ordinary connection does not carry.',
+      inputSchema: {
+        host: z.string().min(3).describe('The live site the component is on, e.g. "gruppesamtaler.enkelendring.no". A full URL works too. Use list_published_sites when unsure.'),
+        component: z.string().min(1).describe('The served component, e.g. "graph-portfolio".'),
+        option: z.string().min(1).describe('The setting, e.g. "search".'),
+        value: z.string().describe('The new value, e.g. "on".'),
+        instance: z.number().int().min(1).optional().describe('Only when the page has several of the component: which one (1 = first). The refusal lists them.'),
+        dryRun: z.boolean().optional().describe('true: report what would change, change nothing.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        host: z.string(),
+        siteUrl: z.string(),
+        graphId: z.string().nullable(),
+        nodeId: z.string().nullable(),
+        component: z.string(),
+        option: z.string(),
+        value: z.string(),
+        previous: z.string().nullable(),
+        changed: z.boolean(),
+        published: z.boolean(),
+        verified: z.boolean(),
+        dryRun: z.boolean(),
+        message: z.string().nullable(),
+      },
+      // Not destructive: one listed setting, and the previous value is in the result. Idempotent:
+      // the same value again changes nothing. openWorldHint: the effect is on a public website.
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ host, component, option, value, instance, dryRun }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:publish')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const r = await componentOption.setComponentOption(env, {
+        host, component, option, value,
+        instance: Number.isInteger(instance) ? instance : null,
+        dryRun: dryRun === true,
+        actor,
+      })
+      if (!r.ok) return fromService(r)
+      const { ok: _o, ...payload } = r
+      return ok({ success: true, ...payload }, r.message || `${r.option} is "${r.value}" on ${r.siteUrl}.`)
+    },
+  )
+
   // ── register_user ─────────────────────────────────────────────────────────
   //
   // Creates a login for a REAL PERSON, so it is gated like the other outward-facing tools:
@@ -9148,6 +9229,7 @@ export const TOOL_NAMES = [
   'set_world_member_roles',
   'create_worker',
   'publish_component',
+  'set_component_option',
   'list_published_sites',
   'search_graphs',
   'list_my_graphs',

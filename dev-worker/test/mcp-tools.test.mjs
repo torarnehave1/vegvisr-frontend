@@ -24,6 +24,7 @@ import { CONNECT_SCOPES, OPT_IN_SCOPES } from '../oauth/scopes.js'
 import * as server from '../mcp/server.js'
 import { NODE_TYPES, suggestNodeType } from '../node-types.js'
 import { registerTools, TOOL_NAMES } from '../mcp/tools.js'
+import { toolIsOffered } from '../mcp/tool-sets.js'
 import * as gs from '../graph-service.js'
 
 /**
@@ -1448,6 +1449,10 @@ describe('annotations tell the client the truth about each tool', () => {
       'create_worker',
       // Added 2026-11-13. Replaces JavaScript that public pages load, with no approval step.
       'publish_component',
+      // Added 2026-12-06. Changes one listed setting of a component on a public page and
+      // republishes it. graph:publish, and on top of it agent-worker allows only the founder of
+      // the host's World or a Superadmin.
+      'set_component_option',
       'decide_flow_approval',
       // Added 2026-10-21. Writes a report into a customer's kontaktlogg in the outside Enkel
       // endring CMS, not recallable. preview_meeting_report is deliberately NOT here — it
@@ -2162,6 +2167,7 @@ describe('publish_html_node is the one tool that reaches the public internet', (
       'send_meeting_report',
       'send_sms',
       'send_sms_to_user',
+      'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
     ])
@@ -2172,6 +2178,84 @@ describe('publish_html_node is the one tool that reaches the public internet', (
   })
 })
 
+
+describe('set_component_option changes one listed setting of a component on a live page', () => {
+  const PUB = { ...ALICE_RW, auth: { ...ALICE_RW.auth, scope: ['graph:read', 'graph:write', 'graph:publish'] } }
+  async function setUp(authCtx = PUB, worker = new FakeAgentWorker()) {
+    const { env, raw } = freshDb()
+    seedUsers(raw)
+    env.AGENT_WORKER = worker
+    const { client } = await connect(env, authCtx)
+    return { env, client }
+  }
+  const ARGS = { host: 'gruppesamtaler.enkelendring.no', component: 'graph-portfolio', option: 'search', value: 'on' }
+
+  test('it is an outward tool on the publish box, and takes no graph, node, html or user', async () => {
+    const { client } = await setUp()
+    const { tools } = await client.listTools()
+    const t = tools.find((x) => x.name === 'set_component_option')
+    assert.ok(t)
+    assert.match(t.description, /Requires the graph:publish scope/)
+    assert.equal(t.annotations.openWorldHint, true)
+    assert.equal(t.annotations.destructiveHint, false)
+    // No graphId, no nodeId, no html, no user: the host names the page and the credential the person.
+    assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['component', 'dryRun', 'host', 'instance', 'option', 'value'])
+  })
+
+  test('it asks agent-worker as the caller, on a server-read token, and adds nothing', async () => {
+    const { env, client } = await setUp()
+    const r = await callOk(client, 'set_component_option', ARGS)
+    assert.equal(r.success, true)
+    assert.equal(r.verified, true)
+    const [call] = env.AGENT_WORKER.calls
+    assert.equal(call.url, 'https://agent-worker/component/option')
+    assert.equal(call.token, 'sess-alice')
+    assert.deepEqual(call.body, { host: 'gruppesamtaler.enkelendring.no', component: 'graph-portfolio', option: 'search', value: 'on' })
+  })
+
+  test('dryRun and instance are forwarded only when given', async () => {
+    const { env, client } = await setUp()
+    await callOk(client, 'set_component_option', { ...ARGS, dryRun: true, instance: 2 })
+    assert.deepEqual(env.AGENT_WORKER.calls[0].body, { ...ARGS, instance: 2, dryRun: true })
+  })
+
+  test("agent-worker's refusal of someone who is not the founder comes back as forbidden", async () => {
+    const worker = new FakeAgentWorker({ ok: false, status: 400, error: 'Only the founder of enkelendring.no (or a Superadmin) can change a component on gruppesamtaler.enkelendring.no. You are signed in as alice@example.com.' })
+    const { client } = await setUp(PUB, worker)
+    const e = await callErr(client, 'set_component_option', ARGS)
+    assert.equal(e.code, gs.ERR.FORBIDDEN_GRAPH)
+    assert.match(e.message, /Only the founder of enkelendring\.no/)
+  })
+
+  test('an option that is not on the list comes back as invalid input, with the reason', async () => {
+    const worker = new FakeAgentWorker({ ok: false, status: 400, error: '"include" is not an option of graph-portfolio that can be set this way.' })
+    const { client } = await setUp(PUB, worker)
+    const e = await callErr(client, 'set_component_option', { ...ARGS, option: 'include', value: 'all' })
+    assert.equal(e.code, gs.ERR.INVALID_INPUT)
+    assert.match(e.message, /not an option/)
+  })
+
+  test('without the publish box it is refused before anything leaves this worker', async () => {
+    const { env, client } = await setUp(ALICE_RW)
+    const e = await callErr(client, 'set_component_option', ARGS)
+    assert.match(JSON.stringify(e), /graph:publish/)
+    assert.equal(env.AGENT_WORKER.calls.length, 0)
+  })
+
+  test('a connection without the publish box is not offered it at all', () => {
+    const d = 'x. Requires the graph:publish scope, which an ordinary connection does not carry.'
+    assert.equal(toolIsOffered('set_component_option', d, { scopes: ['graph:read', 'graph:write'] }), false)
+    assert.equal(toolIsOffered('set_component_option', d, { scopes: ['graph:read', 'graph:write', 'graph:publish'] }), true)
+    assert.equal(toolIsOffered('set_component_option', d, { scopes: ['graph:read', 'graph:write', 'graph:publish'], toolSet: 'starter' }), false, 'not in the Starter set')
+  })
+
+  test('a caller with no credential on file reaches nothing', async () => {
+    const { env, client } = await setUp(authFor('nobody@example.com', ['graph:read', 'graph:write', 'graph:publish']))
+    const e = await callErr(client, 'set_component_option', ARGS)
+    assert.equal(e.code, gs.ERR.FORBIDDEN_GRAPH)
+    assert.equal(env.AGENT_WORKER.calls.length, 0)
+  })
+})
 
 describe('node types: a graph generated over MCP cannot carry a type that will not render', () => {
   test('the schema advertises the real types, so a model never has to guess', async () => {
@@ -4355,6 +4439,7 @@ describe('post_chat_message is gated harder than everything else', () => {
       'send_meeting_report',
       'send_sms',
       'send_sms_to_user',
+      'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
     ])
@@ -4476,6 +4561,7 @@ describe('read_chat_messages is gated apart from posting', () => {
       'send_meeting_report',
       'send_sms',
       'send_sms_to_user',
+      'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
     ])
