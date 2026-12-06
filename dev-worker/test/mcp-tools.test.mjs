@@ -5125,7 +5125,7 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     const res = await client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'contactlog:L2' } })
     assert.match(res.content[0].text, /TRANSCRIPT:\n\[00:00\] hei/)
     assert.equal(res.structuredContent.parts, 5)
-    assert.deepEqual(calls[0].body, { recordingId: 'contactlog:L2', requireUserKey: true }, 'paid with the caller\'s own key (2026-12-02)')
+    assert.deepEqual(calls[0].body, { recordingId: 'contactlog:L2', requireUserKey: true, engine: 'gpt-transcribe' }, 'paid with the caller\'s own key (2026-12-02)')
     const { tools } = await client.listTools()
     assert.equal(tools.find((t) => t.name === 'transcribe_contact_recording').annotations.openWorldHint, true)
   })
@@ -5141,7 +5141,7 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     assert.equal(res.structuredContent.contactId, null)
     assert.equal(res.structuredContent.notesUpdated, false)
     assert.equal(res.structuredContent.parts, 7)
-    assert.deepEqual(calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true })
+    assert.deepEqual(calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true, engine: 'gpt-transcribe' })
     const { tools } = await client.listTools()
     assert.match(tools.find((t) => t.name === 'transcribe_contact_recording').description, /audio portfolio/)
   })
@@ -5155,11 +5155,15 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     assert.deepEqual(cf.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true, engine: 'cloudflare' })
     assert.deepEqual([res.structuredContent.engine, res.structuredContent.model, res.structuredContent.seconds, res.structuredContent.audioSeconds], ['cloudflare', '@cf/openai/whisper-large-v3-turbo', 41, 3600])
 
-    // No engine named, and an agent-worker that names none in its answer: OpenAI, as before.
+    // No engine named: gpt-transcribe is asked for (architect 2026-12-06). An agent-worker that
+    // names none in its answer is still reported as whisper-1.
     const old = withAgent({ '/contacts/transcribe': [200, answer] })
     const b = await connect(old.env, BOTH)
     const plain = await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
-    assert.deepEqual(old.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true })
+    assert.deepEqual(old.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true, engine: 'gpt-transcribe' })
+    // whisper-1 is still there for the one who asks for it: no engine is sent, agent-worker's own default.
+    await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'openai' } })
+    assert.deepEqual(old.calls[1].body, { recordingId: 'rec_1_x', requireUserKey: true })
     assert.deepEqual([plain.structuredContent.engine, plain.structuredContent.model, plain.structuredContent.seconds], ['openai', 'whisper-1', 0])
 
     // The third model: OpenAI's successor, passed on by name.
@@ -5206,7 +5210,7 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     const res = await client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
     assert.equal(res.isError, undefined)
     assert.equal(res.structuredContent.source, 'audio-portfolio')
-    assert.deepEqual(calls[1].body, { recordingId: 'rec_1_x', requireUserKey: true, portfolioOnly: true })
+    assert.deepEqual(calls[1].body, { recordingId: 'rec_1_x', requireUserKey: true, portfolioOnly: true, engine: 'gpt-transcribe' })
     // A fresh client: the SDK client validates even an error result once listTools has run.
     const fresh = await connect(env, ALICE_RW)
     const e = await callErr(fresh.client, 'transcribe_contact_recording', { recordingId: 'contactlog:L2' })

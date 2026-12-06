@@ -7838,7 +7838,7 @@ ${result.warnings.join('\n')}` : ''),
         recordingId: z.string().min(1).describe('From get_contact_logs or list_recordings, exactly as returned.'),
         graphId: z.string().optional().describe('Add the transcript node to this graph instead of creating a new one.'),
         language: z.string().optional().describe('ISO language code. Default "no" (Norwegian).'),
-        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']).optional().describe('Which speech model. Default "openai" (whisper-1, your own key). "gpt-transcribe" = OpenAI gpt-transcribe (your own key). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
+        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']).optional().describe('Which speech model. Default "gpt-transcribe" (OpenAI gpt-transcribe, your own key). "openai" = whisper-1 (your own key; OpenAI ends it 26 Feb 2027). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
       },
       outputSchema: {
         success: z.boolean(),
@@ -7867,7 +7867,8 @@ ${result.warnings.join('\n')}` : ''),
       const { auth, env, props, picks } = getContext()
       // The person's own pick in the app (Transkripsjon) arrives on the connection, not in the
       // arguments, and wins over what the assistant sent (architect 2026-12-06).
-      const engine = picks?.transcribeEngine || askedEngine
+      // No pick and no argument (a scheduled flow, another MCP client): gpt-transcribe (architect 2026-12-06).
+      const engine = picks?.transcribeEngine || askedEngine || 'gpt-transcribe'
       // graph:write, not contacts:read too (architect 2026-12-05): a portfolio recording — an
       // upload, a group conversation — touches no contact. contacts:read is needed only to read
       // or write a ContactHub interaction, and agent-worker skips that path when it is missing.
