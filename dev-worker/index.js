@@ -7333,6 +7333,7 @@ const restHandler = {
                       json_extract(${J}, '$.metadata.description') AS m_description,
                       json_extract(${J}, '$.metadata.publicationState') AS publication_state,
                       json_extract(${J}, '$.metadata.metaArea') AS meta_area,
+                      json_extract(${J}, '$.metadata.category') AS m_category,
                       json_extract(${J}, '$.metadata.version') AS m_version,
                       COALESCE(json_array_length(json_extract(${J}, '$.nodes')), 0) AS node_count,
                       (SELECT json_extract(value, '$.path') FROM json_each(COALESCE(json_extract(${J}, '$.nodes'), '[]'))
@@ -7365,6 +7366,9 @@ const restHandler = {
                   title: r.m_title || r.title,
                   description: r.m_description || '',
                   metaArea: r.meta_area || '',
+                  // The graph's own categories ("#Fred #Speilbilder"): graph-portfolio's
+                  // data-categories reads them, as it does from /getknowgraphsummaries.
+                  category: r.m_category || '',
                   publicationState: r.publication_state || 'private',
                   version: Number(r.m_version || 1),
                   updatedAt: r.updated_at || r.created_date || null,
