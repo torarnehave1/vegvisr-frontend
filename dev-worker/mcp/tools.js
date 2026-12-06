@@ -7809,13 +7809,19 @@ ${result.warnings.join('\n')}` : ''),
         'recording has no interaction and source says "audio-portfolio". Returns the whole ' +
         'transcript, so you can build a report or a graph from it. Takes 20 seconds to a few ' +
         'minutes. recordingId comes from list_recordings or get_contact_logs, copied exactly. The ' +
-        'audio is sent to OpenAI. Without the contacts:read scope a portfolio recording is ' +
+        'audio is sent to OpenAI and paid with your own OpenAI key. engine "cloudflare" uses ' +
+        'Whisper large-v3-turbo on Cloudflare instead (the audio goes to Cloudflare, the platform ' +
+        'pays, and the text gets a timestamp about every minute rather than one per part) — use it ' +
+        'only when the person asks for Cloudflare or to compare the two. The answer says which ' +
+        'model ran and how many seconds it took. If every part fails, nothing is saved and the ' +
+        'call fails with the reason. Without the contacts:read scope a portfolio recording is ' +
         'transcribed with no contact and no interaction note, and a contactlog: id is refused. ' +
         'Requires the graph:write scope.',
       inputSchema: {
         recordingId: z.string().min(1).describe('From get_contact_logs or list_recordings, exactly as returned.'),
         graphId: z.string().optional().describe('Add the transcript node to this graph instead of creating a new one.'),
         language: z.string().optional().describe('ISO language code. Default "no" (Norwegian).'),
+        engine: z.enum(['openai', 'cloudflare']).optional().describe('Which speech model. Default "openai" (whisper-1, your own key). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
       },
       outputSchema: {
         success: z.boolean(),
@@ -7823,6 +7829,10 @@ ${result.warnings.join('\n')}` : ''),
         nodeId: z.string(),
         viewerUrl: z.string(),
         recordingId: z.string(),
+        engine: z.enum(['openai', 'cloudflare']),
+        model: z.string(),
+        seconds: z.number().describe('How long the transcription took.'),
+        audioSeconds: z.number().describe('Length of the audio, when the engine reports it; 0 otherwise.'),
         source: z.enum(['contacthub', 'audio-portfolio']),
         recordingName: z.string().nullable(),
         contactId: z.string().nullable(),
@@ -7836,7 +7846,7 @@ ${result.warnings.join('\n')}` : ''),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ recordingId, graphId, language }) => {
+    async ({ recordingId, graphId, language, engine }) => {
       const { auth, env, props } = getContext()
       // graph:write, not contacts:read too (architect 2026-12-05): a portfolio recording — an
       // upload, a group conversation — touches no contact. contacts:read is needed only to read
@@ -7847,7 +7857,7 @@ ${result.warnings.join('\n')}` : ''),
       if (portfolioOnly && String(recordingId || '').trim().startsWith('contactlog:')) return requireScope(auth, 'contacts:read')
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, language, portfolioOnly })
+      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, language, portfolioOnly, engine })
       if (!r.ok) return fromService(r)
       const out = {
         success: true,
@@ -7855,6 +7865,11 @@ ${result.warnings.join('\n')}` : ''),
         nodeId: String(r.nodeId || ''),
         viewerUrl: String(r.viewerUrl || ''),
         recordingId: String(r.recordingId || recordingId),
+        // An agent-worker from before 2026-12-06 names no engine: it only had OpenAI.
+        engine: r.engine === 'cloudflare' ? 'cloudflare' : 'openai',
+        model: String(r.model || 'whisper-1'),
+        seconds: Number(r.seconds) || 0,
+        audioSeconds: Number(r.audioSeconds) || 0,
         // An agent-worker from before 2026-11-15 sends no source: it only did ContactHub.
         source: r.source === 'audio-portfolio' ? 'audio-portfolio' : 'contacthub',
         recordingName: r.recordingName ? String(r.recordingName) : null,

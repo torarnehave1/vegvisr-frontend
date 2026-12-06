@@ -5146,6 +5146,27 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     assert.match(tools.find((t) => t.name === 'transcribe_contact_recording').description, /audio portfolio/)
   })
 
+  test('engine "cloudflare" is passed on, and the answer says which model ran and how long it took (2026-12-06)', async () => {
+    const answer = { success: true, graphId: 'g2', nodeId: 'n2', viewerUrl: 'https://www.vegvisr.org/gnew-viewer?graphId=g2', recordingId: 'rec_1_x', source: 'audio-portfolio', chunks: 7, failedChunks: 0, chars: 9, notesUpdated: false, transcript: '[00:00] hei', message: 'Transcribed.' }
+    const cf = withAgent({ '/contacts/transcribe': [200, { ...answer, engine: 'cloudflare', model: '@cf/openai/whisper-large-v3-turbo', seconds: 41, audioSeconds: 3600 }] })
+    const a = await connect(cf.env, BOTH)
+    const res = await a.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'cloudflare' } })
+    assert.equal(res.isError, undefined)
+    assert.deepEqual(cf.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true, engine: 'cloudflare' })
+    assert.deepEqual([res.structuredContent.engine, res.structuredContent.model, res.structuredContent.seconds, res.structuredContent.audioSeconds], ['cloudflare', '@cf/openai/whisper-large-v3-turbo', 41, 3600])
+
+    // No engine named, and an agent-worker that names none in its answer: OpenAI, as before.
+    const old = withAgent({ '/contacts/transcribe': [200, answer] })
+    const b = await connect(old.env, BOTH)
+    const plain = await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
+    assert.deepEqual(old.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true })
+    assert.deepEqual([plain.structuredContent.engine, plain.structuredContent.model, plain.structuredContent.seconds], ['openai', 'whisper-1', 0])
+
+    // Another engine name is refused by the schema, not guessed at.
+    const bad = await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'deepgram' } })
+    assert.equal(bad.isError, true)
+  })
+
   // 2026-12-05 (architect, "A, narrow scopes"): a VEGR.AI Chat login with no Claude/ChatGPT
   // connection holds graph:read + graph:write only. A group recording in its audio portfolio
   // touches no contact, so it must be listed and transcribed without contacts:read.
