@@ -6087,12 +6087,12 @@ ${result.warnings.join('\n')}` : ''),
       annotations: ADDITIVE_WRITE,
     },
     async ({ graphId, inputs, live, waitSeconds }) => {
-      const { auth, env, props } = getContext()
+      const { auth, env, props, picks } = getContext()
       const scopeErr = requireScope(auth, 'graph:read')
       if (scopeErr) return scopeErr
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const started = await flows.runFlow(env, { actor, graphId, inputs, live: live === true })
+      const started = await flows.runFlow(env, { actor, graphId, inputs, live: live === true, picks })
       if (!started.ok) return fromService(started)
       const read = await flows.getFlowRun(env, { actor, runId: started.runId, waitSeconds: waitSeconds ?? 10 })
       const run = read.ok ? read.run : null

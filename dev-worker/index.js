@@ -2190,7 +2190,7 @@ const restHandler = {
           })
         }
         const body = await request.json().catch(() => ({}))
-        const r = await flowTools.callToolForFlow(env, { email: body.email, toolName: body.toolName, args: body.args, approval: body.approval || null, notify: body.notify || null })
+        const r = await flowTools.callToolForFlow(env, { email: body.email, toolName: body.toolName, args: body.args, approval: body.approval || null, notify: body.notify || null, picks: body.picks || null })
         return new Response(JSON.stringify(r), {
           status: r.ok ? 200 : r.status || 400, headers: { 'Content-Type': 'application/json' },
         })

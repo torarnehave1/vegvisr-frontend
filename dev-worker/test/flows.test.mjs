@@ -14,9 +14,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { freshDb, seedUsers } from './d1-adapter.mjs'
 import { registerTools } from '../mcp/tools.js'
 
-async function connect(env, { auth, props }) {
+async function connect(env, { auth, props }, picks = undefined) {
   const server = new McpServer({ name: 'test', version: '0.0.0' })
-  registerTools(server, () => ({ auth, env, props }))
+  registerTools(server, () => ({ auth, env, props, picks }))
   const client = new Client({ name: 'test-client', version: '0.0.0' })
   const [a, b] = InMemoryTransport.createLinkedPair()
   await Promise.all([server.connect(b), client.connect(a)])
@@ -85,6 +85,22 @@ function fakeFlows({ compileErrors = null } = {}) {
 }
 
 describe('run_flow / get_flow_run', () => {
+  // 2026-12-06 (architect: "valget følger flowet"): the transcription model the person picked in
+  // the app goes with the run; nothing picked sends nothing.
+  test('the transcription pick on the connection is handed to the flow engine with the run', async () => {
+    const { env, raw } = freshDb()
+    seedUsers(raw)
+    seed(raw)
+    env.FLOWS_WORKER = fakeFlows()
+    const picked = await connect(env, ALICE, { transcribeEngine: 'cloudflare' })
+    await picked.callTool({ name: 'run_flow', arguments: { graphId: FLOW_ID } })
+    const plain = await connect(env, ALICE)
+    await plain.callTool({ name: 'run_flow', arguments: { graphId: FLOW_ID } })
+    const runs = env.FLOWS_WORKER.calls.filter((c) => c.path === '/flows/run')
+    assert.deepEqual(runs[0].body.picks, { transcribeEngine: 'cloudflare' })
+    assert.equal('picks' in runs[1].body, false)
+  })
+
   test('the owner runs a flow: graph + aliases + verified e-mail cross the binding, the finished run comes back', async () => {
     const { env, raw } = freshDb()
     seedUsers(raw)

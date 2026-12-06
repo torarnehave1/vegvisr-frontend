@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS flow_runs (
   status        TEXT NOT NULL,             -- queued | running | waiting (for an approval) | succeeded | failed
   spec_json     TEXT NOT NULL,             -- the pinned, compiled spec this run executes
   inputs_json   TEXT,
+  picks_json    TEXT,                      -- the transcription model picked in the app when the run was started, as JSON
   digest        TEXT,                      -- readable summary, written at the end
   error         TEXT,
   created_at    TEXT NOT NULL,
@@ -32,3 +33,6 @@ CREATE TABLE IF NOT EXISTS flow_run_steps (
   at          TEXT NOT NULL,
   PRIMARY KEY (run_id, seq)
 );
+
+-- 2026-12-06: what the person had picked in the app when the run was started (the transcription
+-- model). The live database got it with ALTER TABLE flow_runs ADD COLUMN picks_json TEXT

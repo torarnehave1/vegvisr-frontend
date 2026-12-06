@@ -37,7 +37,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { registerTools, actorFromAuth } from './mcp/tools.js'
+import { registerTools, actorFromAuth, TRANSCRIBE_ENGINES } from './mcp/tools.js'
 import { requestNodeTypes } from './mcp/server.js'
 import * as gs from './graph-service.js'
 import { loadModelAliases } from './flows-service.js'
@@ -68,7 +68,8 @@ export const FLOW_READ_TOOL_SCOPES = {
  * Deliberately NOT here: publish_html_node (public), set_graph_password, move_graph_to_world,
  * anything about users, groups, contacts or node types, and every tool that sends.
  * transcribe_contact_recording writes a transcript node (and the note on the owner's own
- * ContactHub entry); it sends the audio to OpenAI, as it does when the owner asks in chat.
+ * ContactHub entry); it sends the audio to OpenAI — or to Cloudflare, when the person who started
+ * the run had picked that transcription model in the app — as it does when the owner asks in chat.
  */
 export const FLOW_WRITE_OWN_TOOLS = {
   transcribe_contact_recording: 'graph:write',
@@ -248,7 +249,7 @@ export async function loadFlowForOwner(env, { email, graphId }) {
   }
 }
 
-export async function callToolForFlow(env, { email, toolName, args = {}, approval = null, notify = null }) {
+export async function callToolForFlow(env, { email, toolName, args = {}, approval = null, notify = null, picks = null }) {
   if (!toolName || typeof toolName !== 'string') return { ok: false, status: 400, error: 'toolName is required.' }
   const owner = await loadOwner(env, email)
   if (!owner) return { ok: false, status: 403, error: 'The flow owner is not a registered user.' }
@@ -265,7 +266,10 @@ export async function callToolForFlow(env, { email, toolName, args = {}, approva
   // The same node types as a chat session: the built-in ones plus those registered in
   // graph_system_registry and the owner's Worlds. Without this a flow could not write a registered
   // type such as samtale-rapport, though the owner can in chat (found 2026-11-10, before it ran).
-  registerTools(server, () => ({ auth, env, props }), { nodeTypes: await requestNodeTypes(env, actorFromAuth(auth, props)) })
+  // The picks the run was started with (the transcription model the person had chosen in the app):
+  // the same thing a chat connection carries on its address. Only names on the list count.
+  const runPicks = TRANSCRIBE_ENGINES.includes(picks?.transcribeEngine) ? { transcribeEngine: picks.transcribeEngine } : {}
+  registerTools(server, () => ({ auth, env, props, picks: runPicks }), { nodeTypes: await requestNodeTypes(env, actorFromAuth(auth, props)) })
   // The client's default output validator is Ajv, which compiles schemas with `new Function` —
   // refused by the Workers runtime ("Code generation from strings disallowed", seen live
   // 2026-11-06). Here the client only checks what our own server, in this same process, just

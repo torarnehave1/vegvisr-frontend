@@ -47,7 +47,7 @@ export async function loadModelAliases(env) {
     .map((n) => ({ alias: n.metadata.alias, model: n.metadata.model, fallbackAlias: n.metadata.fallbackAlias || null }))
 }
 
-export async function runFlow(env, { actor, graphId, inputs = {}, live = false }) {
+export async function runFlow(env, { actor, graphId, inputs = {}, live = false, picks = null }) {
   if (!actor?.email) return fail(gs.ERR.UNAUTHENTICATED, 'Authentication required.')
   if (!graphId) return fail(gs.ERR.INVALID_INPUT, 'graphId is required.')
 
@@ -67,6 +67,9 @@ export async function runFlow(env, { actor, graphId, inputs = {}, live = false }
       actor: { email: actor.email },
       dryRun: !live,
       inputs: inputs && typeof inputs === 'object' ? inputs : {},
+      // What the person picked in the app (the transcription model); the run keeps it and every
+      // transcription step in it uses it (architect 2026-12-06).
+      ...(picks?.transcribeEngine ? { picks: { transcribeEngine: picks.transcribeEngine } } : {}),
     }),
   })
   if (error) return error

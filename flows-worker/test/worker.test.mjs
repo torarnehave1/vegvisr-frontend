@@ -23,7 +23,7 @@ function fakeD1() {
       const st = {
         bind: (...x) => { a = x; return st },
         async run() {
-          if (sql.startsWith('INSERT INTO flow_runs')) runs.set(a[0], { id: a[0], flow_graph_id: a[1], flow_version: a[2], owner_email: a[3], dry_run: a[7], status: 'queued', spec_json: a[4], inputs_json: a[5], created_at: a[6] })
+          if (sql.startsWith('INSERT INTO flow_runs')) runs.set(a[0], { id: a[0], flow_graph_id: a[1], flow_version: a[2], owner_email: a[3], dry_run: a[7], status: 'queued', spec_json: a[4], inputs_json: a[5], created_at: a[6], trigger_id: a[8], picks_json: a[9] })
           else if (sql.includes("UPDATE flow_runs SET status = 'running'")) runs.get(a[0]).status = 'running'
           else if (sql.includes("UPDATE flow_runs SET status = 'waiting'")) runs.get(a[0]).status = 'waiting'
           else if (sql.startsWith("UPDATE flow_run_steps SET status = 'deciding'")) {
@@ -235,6 +235,20 @@ test('a missing actor is refused', async () => {
   const env = makeEnv()
   assert.equal((await post(env, { graph: GRAPH, aliases: ALIASES })).status, 400)
   assert.equal(env.DB.runs.size, 0)
+})
+
+// 2026-12-06 (architect: "valget følger flowet"): the pick the run was started with is kept on the
+// run and sent with every tool call; an unknown name is dropped; no pick sends none.
+test('the transcription pick a run was started with goes with each tool call', async () => {
+  const env = makeEnv()
+  const a = await post(env, { graph: GRAPH, aliases: ALIASES, actor: { email: 'tor@example.no' }, dryRun: false, picks: { transcribeEngine: 'cloudflare', other: 'x' } })
+  assert.equal(a.status, 200, JSON.stringify(a.body))
+  assert.equal(env.DB.runs.get(a.body.runId).picks_json, '{"transcribeEngine":"cloudflare"}')
+  assert.deepEqual(env.KG_WORKER.calls[0].picks, { transcribeEngine: 'cloudflare' })
+  const b = await post(env, { graph: GRAPH, aliases: ALIASES, actor: { email: 'tor@example.no' }, dryRun: false, picks: { transcribeEngine: 'deepgram' } })
+  const c = await post(env, { graph: GRAPH, aliases: ALIASES, actor: { email: 'tor@example.no' }, dryRun: false })
+  assert.deepEqual([env.DB.runs.get(b.body.runId).picks_json, env.DB.runs.get(c.body.runId).picks_json], ['{}', '{}'])
+  assert.deepEqual(env.KG_WORKER.calls.slice(1).map((k) => 'picks' in k), [false, false])
 })
 
 test('a live run calls the read-only tool as the owner and feeds its result to the next step', async () => {

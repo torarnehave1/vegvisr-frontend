@@ -83,12 +83,21 @@ async function startRun(request, env) {
   const email = String(body?.actor?.email || '').trim().toLowerCase()
   if (!email) return json({ error: 'actor.email is required (set by the binding caller).' }, 400)
   if (!graph?.id || !Array.isArray(graph.nodes)) return json({ error: 'graph with id and nodes is required.' }, 400)
-  const r = await createRun(env, { graph, aliases: body.aliases || [], email, dryRun: body.dryRun !== false, inputs: body.inputs })
+  const r = await createRun(env, { graph, aliases: body.aliases || [], email, dryRun: body.dryRun !== false, inputs: body.inputs, picks: body.picks })
   return json(r.body, r.status)
 }
 
+// What the person had picked in the app when they started the run (2026-12-06, architect: "valget
+// følger flowet"). Today one pick: the transcription model. It is kept on the run and sent with
+// every tool call, where transcribe_contact_recording uses it instead of its own default. A run
+// that starts by itself (schedule, trigger) has no picks. Only known names are kept.
+const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'cloudflare']
+export function cleanPicks(p) {
+  return p && typeof p === 'object' && TRANSCRIBE_ENGINES.includes(p.transcribeEngine) ? { transcribeEngine: p.transcribeEngine } : {}
+}
+
 /** Compile, pin the spec in D1 and start a FlowRunner instance. Used by manual and scheduled runs. */
-async function createRun(env, { graph, aliases, email, dryRun, inputs, triggerId = 'manual' }) {
+async function createRun(env, { graph, aliases, email, dryRun, inputs, triggerId = 'manual', picks = null }) {
   if (!dryRun && !env.KG_WORKER?.fetch) return { status: 500, body: { error: 'Live runs need the KG_WORKER binding.' } }
   const compiled = compileFlow(graph, aliases || [])
   if (!compiled.ok) return { status: 422, body: { ok: false, errors: compiled.errors, warnings: compiled.warnings } }
@@ -98,9 +107,9 @@ async function createRun(env, { graph, aliases, email, dryRun, inputs, triggerId
   const runId = crypto.randomUUID()
   const ins = inputs && typeof inputs === 'object' ? inputs : {}
   await env.DB.prepare(
-    `INSERT INTO flow_runs (id, flow_graph_id, flow_version, owner_email, trigger_id, dry_run, status, spec_json, inputs_json, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?9, ?8, 'queued', ?5, ?6, ?7)`,
-  ).bind(runId, String(graph.id), spec.version, email, JSON.stringify(spec), JSON.stringify(ins), now(), dryRun ? 1 : 0, triggerId).run()
+    `INSERT INTO flow_runs (id, flow_graph_id, flow_version, owner_email, trigger_id, dry_run, status, spec_json, inputs_json, created_at, picks_json)
+     VALUES (?1, ?2, ?3, ?4, ?9, ?8, 'queued', ?5, ?6, ?7, ?10)`,
+  ).bind(runId, String(graph.id), spec.version, email, JSON.stringify(spec), JSON.stringify(ins), now(), dryRun ? 1 : 0, triggerId, JSON.stringify(cleanPicks(picks))).run()
 
   await env.FLOW_RUNNER.create({ id: runId, params: { runId } })
   return {
@@ -366,11 +375,11 @@ export class FlowRunner extends WorkflowEntrypoint {
     const { runId } = event.payload
     const db = this.env.DB
 
-    const { spec, inputs, dryRun, owner, triggerId } = await step.do('load-spec', async () => {
-      const row = await db.prepare('SELECT spec_json, inputs_json, dry_run, owner_email, trigger_id FROM flow_runs WHERE id = ?1').bind(runId).first()
+    const { spec, inputs, dryRun, owner, triggerId, picks } = await step.do('load-spec', async () => {
+      const row = await db.prepare('SELECT spec_json, inputs_json, dry_run, owner_email, trigger_id, picks_json FROM flow_runs WHERE id = ?1').bind(runId).first()
       if (!row) throw new Error(`run ${runId} not found`)
       await db.prepare("UPDATE flow_runs SET status = 'running' WHERE id = ?1").bind(runId).run()
-      return { spec: JSON.parse(row.spec_json), inputs: JSON.parse(row.inputs_json || '{}'), dryRun: row.dry_run !== 0, owner: row.owner_email, triggerId: row.trigger_id || 'manual' }
+      return { spec: JSON.parse(row.spec_json), inputs: JSON.parse(row.inputs_json || '{}'), dryRun: row.dry_run !== 0, owner: row.owner_email, triggerId: row.trigger_id || 'manual', picks: cleanPicks((() => { try { return JSON.parse(row.picks_json || '{}') } catch { return {} } })()) }
     })
 
     // A live action step calls the MCP tool back on knowledge-graph-worker, as the owner.
@@ -380,7 +389,7 @@ export class FlowRunner extends WorkflowEntrypoint {
         const res = await kg.fetch('https://knowledge-graph-worker/internal/flows/call-tool', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: owner, toolName, args, ...(approval ? { approval } : {}), ...(notify ? { notify } : {}) }),
+          body: JSON.stringify({ email: owner, toolName, args, ...(approval ? { approval } : {}), ...(notify ? { notify } : {}), ...(picks?.transcribeEngine ? { picks } : {}) }),
         })
         return await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
       } catch (e) {
@@ -508,7 +517,7 @@ export class FlowRunner extends WorkflowEntrypoint {
             const itemSeq = seq
             const one = plan.runs[i]
             const started = await step.do(`${stepId}#${itemSeq} start`, async () => {
-              const r = await createRun(env, { graph: child.graph, aliases: child.aliases, email: owner, dryRun: false, inputs: one.inputs, triggerId: `subflow:${runId}` })
+              const r = await createRun(env, { graph: child.graph, aliases: child.aliases, email: owner, dryRun: false, inputs: one.inputs, triggerId: `subflow:${runId}`, picks })
               const out = r.status === 200 ? { childRunId: r.body.runId } : { error: r.body.error || (r.body.errors || []).join('; ') || `HTTP ${r.status}` }
               await writeStep(itemSeq, { record: { nodeId: s.id, kind: s.kind, status: out.error ? 'error' : 'running', summary: out.error ? `${one.name}: could not start: ${out.error}` : `${one.name}: started run ${out.childRunId} of "${child.name}"`, detail: { flowId: s.flowId, inputs: one.inputs, childRunId: out.childRunId || null }, edge: null } })
               return out
