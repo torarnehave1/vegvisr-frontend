@@ -71,6 +71,7 @@ import { listTemplates as gsListTemplates } from './templates-service.js'
 import { readPublishedDomainRegistry, mergePublishedDomains, recordPublishedSite } from './published-domains.js'
 import { cardSummaryQuery } from './summary-card.js'
 import { NODE_TYPES } from './node-types.js'
+import { worldListQuery, worldListRow } from './world-list.js'
 import { allowedNodeTypes, registeredNodeTypes, nodeTypeRenderers, approvedRenderer, worldNodeTypes, worldTypeInfo, normalizeWorld } from './node-type-registry.js'
 import * as nodeTypeService from './node-type-service.js'
 import * as emailService from './email-service.js'
@@ -7326,54 +7327,14 @@ const restHandler = {
             if (!store) {
               return new Response(JSON.stringify({ results: [], world: worldParam, store: false }), { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
             }
-            const J = `CASE WHEN json_valid(data) THEN data ELSE '{}' END`
-            const rows = await store.all(
-              `SELECT id, title, created_date, updated_at,
-                      json_extract(${J}, '$.metadata.title') AS m_title,
-                      json_extract(${J}, '$.metadata.description') AS m_description,
-                      json_extract(${J}, '$.metadata.publicationState') AS publication_state,
-                      json_extract(${J}, '$.metadata.metaArea') AS meta_area,
-                      json_extract(${J}, '$.metadata.category') AS m_category,
-                      json_extract(${J}, '$.metadata.version') AS m_version,
-                      COALESCE(json_array_length(json_extract(${J}, '$.nodes')), 0) AS node_count,
-                      (SELECT json_extract(value, '$.path') FROM json_each(COALESCE(json_extract(${J}, '$.nodes'), '[]'))
-                        WHERE json_extract(value, '$.type') = 'portfolio-image' LIMIT 1) AS portfolio_image_path,
-                      (SELECT substr(i, instr(i, '![Header'), 900)
-                        FROM (SELECT json_extract(value, '$.info') AS i FROM json_each(COALESCE(json_extract(${J}, '$.nodes'), '[]')))
-                        WHERE instr(i, '![Header') > 0 LIMIT 1) AS header_md
-               FROM knowledge_graphs ORDER BY COALESCE(updated_at, created_date) DESC`,
-              [],
-            )
-            // The same row shape as /getknowgraphsummaries (id, title, nodeCount, portfolioImagePath,
-            // metadata{…}), so a component written for summaries — graph-portfolio — reads it as is.
+            // Query and row shape live in world-list.js, where they have a test.
+            const rows = await store.all(worldListQuery(), [])
             return new Response(JSON.stringify({
               world: worldParam,
               store: true,
               total: rows.length,
               hasMore: false,
-              results: rows.map((r) => ({
-                id: r.id,
-                title: r.m_title || r.title,
-                createdAt: r.created_date || null,
-                updatedAt: r.updated_at || r.created_date || null,
-                nodeCount: Number(r.node_count || 0),
-                // Card image: the portfolio-image node, else the header image (architect 2026-12-05).
-                portfolioImagePath: r.portfolio_image_path || headerImageOf(r.header_md) || null,
-                publicationState: r.publication_state || 'private',
-                metaArea: r.meta_area || '',
-                world: worldParam,
-                metadata: {
-                  title: r.m_title || r.title,
-                  description: r.m_description || '',
-                  metaArea: r.meta_area || '',
-                  // The graph's own categories ("#Fred #Speilbilder"): graph-portfolio's
-                  // data-categories reads them, as it does from /getknowgraphsummaries.
-                  category: r.m_category || '',
-                  publicationState: r.publication_state || 'private',
-                  version: Number(r.m_version || 1),
-                  updatedAt: r.updated_at || r.created_date || null,
-                },
-              })),
+              results: rows.map((r) => worldListRow(r, worldParam)),
             }), { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
           }
 
