@@ -84,6 +84,9 @@ export async function setComponentOption(env, { host, component, option, value, 
     published: data.published === true,
     verified: data.verified === true,
     dryRun: data.dryRun === true,
+    // Set when the republish also carried other changes that were saved to the page but not yet
+    // published (a Superadmin is allowed that; a founder is refused before it can happen).
+    alsoPublished: typeof data.alsoPublished === 'string' && data.alsoPublished ? data.alsoPublished : null,
     message: data.message || null,
   }
 }

@@ -5442,7 +5442,8 @@ ${result.warnings.join('\n')}` : ''),
         'value is not one of those listed, when the page has several of the component and no ' +
         'instance is given, or when the page has changes that were saved but not published. If ' +
         'the republish cannot be verified, the page is put back as it was. Check `verified` in ' +
-        'the result. A setting the component does not have (new behaviour) cannot be made here: ' +
+        'the result, and when `alsoPublished` is set, tell the user: other changes that had been ' +
+        'saved to the page but not published went live with this one. A setting the component does not have (new behaviour) cannot be made here: ' +
         'say so, and that it is a change to the component itself. Requires the graph:publish scope, ' +
         'which an ordinary connection does not carry.',
       inputSchema: {
@@ -5467,6 +5468,7 @@ ${result.warnings.join('\n')}` : ''),
         published: z.boolean(),
         verified: z.boolean(),
         dryRun: z.boolean(),
+        alsoPublished: z.string().nullable(),
         message: z.string().nullable(),
       },
       // Not destructive: one listed setting, and the previous value is in the result. Idempotent:
@@ -5487,7 +5489,8 @@ ${result.warnings.join('\n')}` : ''),
       })
       if (!r.ok) return fromService(r)
       const { ok: _o, ...payload } = r
-      return ok({ success: true, ...payload }, r.message || `${r.option} is "${r.value}" on ${r.siteUrl}.`)
+      const said = r.message || `${r.option} is "${r.value}" on ${r.siteUrl}.`
+      return ok({ success: true, ...payload }, r.alsoPublished ? `${said} NOTE: ${r.alsoPublished}` : said)
     },
   )
 

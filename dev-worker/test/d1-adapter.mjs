@@ -340,8 +340,9 @@ export class PagesKVLike {
 
 /** agent-worker, faked. Records what the publish request carried. */
 export class FakeAgentWorker {
-  constructor({ ok = true, verified = true, error = null, status = 200 } = {}) {
+  constructor({ ok = true, verified = true, error = null, status = 200, extra = {} } = {}) {
     this.calls = []
+    this.extra = extra
     this.ok = ok
     this.verified = verified
     this.error = error
@@ -353,7 +354,7 @@ export class FakeAgentWorker {
     if (!this.ok) {
       return new Response(JSON.stringify({ success: false, error: this.error || 'refused' }), { status: this.status })
     }
-    return new Response(JSON.stringify({ success: true, verified: this.verified, message: 'published' }), { status: 200 })
+    return new Response(JSON.stringify({ success: true, verified: this.verified, message: 'published', ...this.extra }), { status: 200 })
   }
 }
 

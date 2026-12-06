@@ -2213,6 +2213,21 @@ describe('set_component_option changes one listed setting of a component on a li
     assert.deepEqual(call.body, { host: 'gruppesamtaler.enkelendring.no', component: 'graph-portfolio', option: 'search', value: 'on' })
   })
 
+  test('the note that other unpublished changes went live too reaches the caller', async () => {
+    const note = 'Changes saved to the page after its last publish went live with this one.'
+    const { client } = await setUp(PUB, new FakeAgentWorker({ extra: { changed: true, published: true, alsoPublished: note } }))
+    const raw = await client.callTool({ name: 'set_component_option', arguments: ARGS })
+    assert.equal(raw.structuredContent.alsoPublished, note)
+    assert.match(raw.content[0].text, /NOTE: Changes saved to the page after its last publish/)
+  })
+
+  test('without such changes the note is null and the text says nothing of it', async () => {
+    const { client } = await setUp()
+    const raw = await client.callTool({ name: 'set_component_option', arguments: ARGS })
+    assert.equal(raw.structuredContent.alsoPublished, null)
+    assert.doesNotMatch(raw.content[0].text, /NOTE:/)
+  })
+
   test('dryRun and instance are forwarded only when given', async () => {
     const { env, client } = await setUp()
     await callOk(client, 'set_component_option', { ...ARGS, dryRun: true, instance: 2 })
