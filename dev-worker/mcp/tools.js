@@ -5509,6 +5509,7 @@ ${result.warnings.join('\n')}` : ''),
         'title and description; filters (auto|on|off) — the meta-area chips; sort ' +
         '(updated|title|nodes); columns (auto|1-6); gap (0-64, pixels); limit (0-500, 0 = all); ' +
         'badges (all|0-20) — how many meta-area badges a card shows, the rest counted as +N; ' +
+        'categories (all|0-20) — how many of the graph\'s own category badges a card shows, 0 = none; ' +
         'lang (no|en); title (a heading above the grid, plain text). Allowed for the FOUNDER of ' +
         'the World the host belongs to, and for a Superadmin; anyone else is refused. THE CHANGE ' +
         'IS ON THE PUBLIC SITE AT ONCE: say what will change and get a yes first, or call it with ' +
