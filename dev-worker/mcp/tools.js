@@ -387,6 +387,20 @@ async function registerWorldNodeType(env, actor, { name, description, consumer, 
       : `Registered node type "${r.type}" for ${r.world} as ${registryNodeId} in its own registry (${r.registryGraphId}). Graphs in ${r.world} accept it from the next request; it is not valid anywhere else.`)
 }
 
+/** The speech models transcribe_contact_recording runs. */
+export const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'cloudflare']
+
+/**
+ * What the person picked in the app, sent on the connection as a query on the MCP address
+ * (…/mcp?transcribeEngine=cloudflare): agent-worker adds it for the VEGR.AI chat. Only names on
+ * the list count; anything else is as if nothing was picked.
+ */
+export function picksFromUrl(url) {
+  let v = ''
+  try { v = new URL(url).searchParams.get('transcribeEngine') || '' } catch { /* no picks */ }
+  return TRANSCRIBE_ENGINES.includes(v) ? { transcribeEngine: v } : {}
+}
+
 export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {}) {
   const NodeInput = makeNodeInput(nodeTypes)
   // ── create_graph ──────────────────────────────────────────────────────────
@@ -7812,7 +7826,10 @@ ${result.warnings.join('\n')}` : ''),
         'audio is sent to OpenAI and paid with your own OpenAI key. engine "cloudflare" uses ' +
         'Whisper large-v3-turbo on Cloudflare instead (the audio goes to Cloudflare, the platform ' +
         'pays, and the text gets a timestamp about every minute rather than one per part) — use it ' +
-        'only when the person asks for Cloudflare or to compare the two. The answer says which ' +
+        'only when the person asks for Cloudflare or to compare. engine "gpt-transcribe" is ' +
+        'OpenAI\'s successor to whisper-1 (your own key, one timestamp per part). In the VEGR.AI ' +
+        'chat and Agent-Builder the person picks the model in the app (Transkripsjon), and that ' +
+        'pick replaces whatever engine is sent here. The answer says which ' +
         'model ran and how many seconds it took. If every part fails, nothing is saved and the ' +
         'call fails with the reason. Without the contacts:read scope a portfolio recording is ' +
         'transcribed with no contact and no interaction note, and a contactlog: id is refused. ' +
@@ -7821,7 +7838,7 @@ ${result.warnings.join('\n')}` : ''),
         recordingId: z.string().min(1).describe('From get_contact_logs or list_recordings, exactly as returned.'),
         graphId: z.string().optional().describe('Add the transcript node to this graph instead of creating a new one.'),
         language: z.string().optional().describe('ISO language code. Default "no" (Norwegian).'),
-        engine: z.enum(['openai', 'cloudflare']).optional().describe('Which speech model. Default "openai" (whisper-1, your own key). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
+        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']).optional().describe('Which speech model. Default "openai" (whisper-1, your own key). "gpt-transcribe" = OpenAI gpt-transcribe (your own key). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
       },
       outputSchema: {
         success: z.boolean(),
@@ -7829,7 +7846,7 @@ ${result.warnings.join('\n')}` : ''),
         nodeId: z.string(),
         viewerUrl: z.string(),
         recordingId: z.string(),
-        engine: z.enum(['openai', 'cloudflare']),
+        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']),
         model: z.string(),
         seconds: z.number().describe('How long the transcription took.'),
         audioSeconds: z.number().describe('Length of the audio, when the engine reports it; 0 otherwise.'),
@@ -7846,8 +7863,11 @@ ${result.warnings.join('\n')}` : ''),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ recordingId, graphId, language, engine }) => {
-      const { auth, env, props } = getContext()
+    async ({ recordingId, graphId, language, engine: askedEngine }) => {
+      const { auth, env, props, picks } = getContext()
+      // The person's own pick in the app (Transkripsjon) arrives on the connection, not in the
+      // arguments, and wins over what the assistant sent (architect 2026-12-06).
+      const engine = picks?.transcribeEngine || askedEngine
       // graph:write, not contacts:read too (architect 2026-12-05): a portfolio recording — an
       // upload, a group conversation — touches no contact. contacts:read is needed only to read
       // or write a ContactHub interaction, and agent-worker skips that path when it is missing.
@@ -7866,7 +7886,7 @@ ${result.warnings.join('\n')}` : ''),
         viewerUrl: String(r.viewerUrl || ''),
         recordingId: String(r.recordingId || recordingId),
         // An agent-worker from before 2026-12-06 names no engine: it only had OpenAI.
-        engine: r.engine === 'cloudflare' ? 'cloudflare' : 'openai',
+        engine: ['openai', 'gpt-transcribe', 'cloudflare'].includes(r.engine) ? r.engine : 'openai',
         model: String(r.model || 'whisper-1'),
         seconds: Number(r.seconds) || 0,
         audioSeconds: Number(r.audioSeconds) || 0,

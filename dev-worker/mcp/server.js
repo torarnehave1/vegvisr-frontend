@@ -26,7 +26,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js'
 import { allowedNodeTypes, worldNodeTypes } from '../node-type-registry.js'
 import { worldStoresFor } from '../graph-store.js'
-import { registerTools, registerWorkerTools, actorFromAuth, TOOL_NAMES } from './tools.js'
+import { registerTools, registerWorkerTools, actorFromAuth, TOOL_NAMES, picksFromUrl } from './tools.js'
 import { offeredToolsOnly, toolSetOf } from './tool-sets.js'
 import { HISTORY_CAP } from '../graph-store.js'
 import { discoverWorkerTools } from '../worker-tools.js'
@@ -309,7 +309,8 @@ export const mcpHandler = {
     // The rest do not exist for this request: not in tools/list, and not callable by name.
     const toolSet = toolSetOf(props)
     const offered = offeredToolsOnly(server, { scopes: Array.isArray(auth.scope) ? auth.scope : [], toolSet })
-    registerTools(offered, () => ({ auth, env, props, ctx }), { nodeTypes: await requestNodeTypes(env, actorFromAuth(auth, props)) })
+    const picks = picksFromUrl(request.url)
+    registerTools(offered, () => ({ auth, env, props, ctx, picks }), { nodeTypes: await requestNodeTypes(env, actorFromAuth(auth, props)) })
 
     // The create_worker workers' own tools, for the Superadmin only, and only on the two methods
     // that can use them — discovery costs a GitHub call and one fetch per worker (cached a minute),

@@ -793,5 +793,5 @@ export function transcribeContactRecording(env, { actor, recordingId, graphId, l
   // requireUserKey (2026-12-02): transcription is paid with the caller's own OpenAI key, never the platform's.
   // portfolioOnly (2026-12-05): no contacts:read — agent-worker reads no interaction, writes no note.
   // engine (2026-12-06): 'cloudflare' = Whisper on Workers AI, paid by the platform; the key rule above applies to OpenAI only.
-  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language, requireUserKey: true, ...(portfolioOnly ? { portfolioOnly: true } : {}), ...(engine === 'cloudflare' ? { engine: 'cloudflare' } : {}) })
+  return contactHistoryCall(env, actor, '/contacts/transcribe', { recordingId: String(recordingId).trim(), graphId, language, requireUserKey: true, ...(portfolioOnly ? { portfolioOnly: true } : {}), ...(engine === 'cloudflare' || engine === 'gpt-transcribe' ? { engine } : {}) })
 }

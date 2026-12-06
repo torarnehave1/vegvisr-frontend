@@ -23,7 +23,7 @@ import * as workerSource from '../worker-source-service.js'
 import { CONNECT_SCOPES, OPT_IN_SCOPES } from '../oauth/scopes.js'
 import * as server from '../mcp/server.js'
 import { NODE_TYPES, suggestNodeType } from '../node-types.js'
-import { registerTools, TOOL_NAMES } from '../mcp/tools.js'
+import { registerTools, TOOL_NAMES, picksFromUrl } from '../mcp/tools.js'
 import { toolIsOffered } from '../mcp/tool-sets.js'
 import * as gs from '../graph-service.js'
 
@@ -5161,6 +5161,27 @@ describe('contact history + server transcription via agent-worker (2026-10-27)',
     const plain = await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
     assert.deepEqual(old.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true })
     assert.deepEqual([plain.structuredContent.engine, plain.structuredContent.model, plain.structuredContent.seconds], ['openai', 'whisper-1', 0])
+
+    // The third model: OpenAI's successor, passed on by name.
+    const gt = withAgent({ '/contacts/transcribe': [200, { ...answer, engine: 'gpt-transcribe', model: 'gpt-transcribe', seconds: 12 }] })
+    const c = await connect(gt.env, BOTH)
+    const g = await c.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'gpt-transcribe' } })
+    assert.deepEqual(gt.calls[0].body, { recordingId: 'rec_1_x', requireUserKey: true, engine: 'gpt-transcribe' })
+    assert.deepEqual([g.structuredContent.engine, g.structuredContent.model], ['gpt-transcribe', 'gpt-transcribe'])
+
+    // The person's pick on the connection wins over the assistant's argument, and applies when
+    // the assistant names none.
+    const pk = withAgent({ '/contacts/transcribe': [200, { ...answer, engine: 'cloudflare', model: '@cf/openai/whisper-large-v3-turbo' }] })
+    const srv = new McpServer({ name: 't', version: '0' })
+    registerTools(srv, () => ({ ...BOTH, env: pk.env, picks: picksFromUrl('https://knowledge.vegvisr.org/mcp?transcribeEngine=cloudflare') }))
+    const [ct, st] = InMemoryTransport.createLinkedPair()
+    const cl = new Client({ name: 'c', version: '0' })
+    await Promise.all([srv.connect(st), cl.connect(ct)])
+    await cl.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'openai' } })
+    await cl.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x' } })
+    assert.deepEqual(pk.calls.map((x) => x.body.engine), ['cloudflare', 'cloudflare'])
+    assert.deepEqual(picksFromUrl('https://knowledge.vegvisr.org/mcp?transcribeEngine=deepgram'), {})
+    assert.deepEqual(picksFromUrl('https://knowledge.vegvisr.org/mcp'), {})
 
     // Another engine name is refused by the schema, not guessed at.
     const bad = await b.client.callTool({ name: 'transcribe_contact_recording', arguments: { recordingId: 'rec_1_x', engine: 'deepgram' } })
