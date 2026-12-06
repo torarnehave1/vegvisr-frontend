@@ -15,9 +15,15 @@
  * grant the user has made to this server, so a test through Agent-Builder can do exactly what the
  * user's own Claude can — no more. No grant at all: CONNECT_SCOPES, what a new connection gets.
  *
+ * PLUS WHAT THE PERSON GAVE THE CHAT ITSELF (2026-12-06, chat-permissions.js): a person who uses
+ * only the chat has no connection whose consent page they could tick a box on. What they turned
+ * on under Tilkoblinger in the chat is added to the scopes above — their own choice, as a box on
+ * the consent page is.
+ *
  * No Workers-only imports, so it runs under plain Node tests; the grant listing is injected.
  */
 import { CONNECT_SCOPES, KNOWN_SCOPES } from './scopes.js'
+import { readChatScopes } from './chat-permissions.js'
 
 /** Who a login token belongs to, or null. The same lookup /authorize uses for its session cookie. */
 export async function userForLoginToken(env, token) {
@@ -88,13 +94,17 @@ async function resolveLoginTokenUncached({ token, env }, { resource, listUserGra
     return null
   }
   if (!user) return null
-  let scopes
-  try {
-    scopes = await scopesFromGrants(listUserGrants, user.userId, resource)
-  } catch (e) {
-    console.error('[MCP] grant listing failed, using connect scopes:', e.message)
-    scopes = [...CONNECT_SCOPES]
-  }
+  // Both reads at once: this runs before any tool does. Neither throws — a failing grant listing
+  // gives the connect scopes, a failing chat-permission read gives none, so a hiccup can only
+  // take a permission away.
+  let [scopes, fromChat] = await Promise.all([
+    scopesFromGrants(listUserGrants, user.userId, resource).catch((e) => {
+      console.error('[MCP] grant listing failed, using connect scopes:', e.message)
+      return [...CONNECT_SCOPES]
+    }),
+    readChatScopes(env, user.userId),
+  ])
+  if (fromChat.length) scopes = KNOWN_SCOPES.filter((s) => scopes.includes(s) || fromChat.includes(s))
   return {
     props: { userId: user.userId, email: user.email, role: user.role, authMethod: 'login-token', scopes },
     audience: resource,

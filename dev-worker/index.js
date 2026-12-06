@@ -79,7 +79,8 @@ import * as smsService from './sms-service.js'
 import * as realtimeService from './realtime-service.js'
 import { imapProbe, imapFindSentFolder, fileSentCopy } from './imap-service.js'
 import { OAuthProvider, getOAuthApi } from '@cloudflare/workers-oauth-provider'
-import { resolveLoginToken } from './oauth/external-token.js'
+import { resolveLoginToken, userForLoginToken, scopesFromGrants, clearLoginTokenCache } from './oauth/external-token.js'
+import { handleChatPermissions } from './oauth/chat-permissions.js'
 import { handleMediaUpload, UPLOAD_PATH as MEDIA_UPLOAD_PATH } from './media-upload-service.js'
 import { handleNodeUpload, UPLOAD_PATH as NODE_UPLOAD_PATH } from './node-upload-service.js'
 import { handleAuthorize, ISSUER, MCP_RESOURCE, SUPPORTED_SCOPES } from './oauth/authorize.js'
@@ -6538,6 +6539,28 @@ const restHandler = {
           status: r ? 200 : 404,
           headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': r ? 'max-age=60' : 'no-store' },
         })
+      }
+
+      // What the person has let the VEGR.AI chat do beyond reading and writing their own content
+      // (oauth/chat-permissions.js). Only the account's own login token is accepted.
+      if (pathname === '/chat-permissions') {
+        const mcpResource = `${(env.MCP_PUBLIC_ORIGIN || ISSUER).replace(/\/+$/, '')}/mcp`
+        const r = await handleChatPermissions(
+          {
+            method: request.method,
+            token: request.headers.get('X-API-Token'),
+            body: request.method === 'POST' ? await request.json().catch(() => null) : null,
+          },
+          env,
+          {
+            userForLoginToken,
+            // Only real connections count here: scopesFromGrants answers the connect scopes when
+            // there are none, and those never include an opt-in scope.
+            scopesFromConnections: (userId) => scopesFromGrants((id, o) => env.OAUTH_PROVIDER.listUserGrants(id, o), userId, mcpResource),
+            onChange: clearLoginTokenCache,
+          },
+        )
+        return new Response(JSON.stringify(r.body), { status: r.status, headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
       }
 
       if (pathname === '/getmetaareas' && request.method === 'GET') {

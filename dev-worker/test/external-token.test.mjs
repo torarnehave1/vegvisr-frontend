@@ -67,14 +67,15 @@ describe('resolveLoginToken is remembered a minute (2026-11-15)', () => {
     const a = await resolveLoginToken({ token: 'tok-stine', env: e }, { resource: RESOURCE, listUserGrants: g }, 1000)
     const b = await resolveLoginToken({ token: 'tok-stine', env: e }, { resource: RESOURCE, listUserGrants: g }, 1000 + 59_000)
     assert.deepEqual(b, a)
-    assert.deepEqual(n, { db: 1, grants: 1 })
+    // Two reads per lookup since 2026-12-06: who the token belongs to, and what they gave the chat.
+    assert.deepEqual(n, { db: 2, grants: 1 })
   })
 
   test('after the minute it is looked up again', async () => {
     const { n, e, g } = counting()
     await resolveLoginToken({ token: 'tok-stine', env: e }, { resource: RESOURCE, listUserGrants: g }, 1000)
     await resolveLoginToken({ token: 'tok-stine', env: e }, { resource: RESOURCE, listUserGrants: g }, 1000 + 60_001)
-    assert.deepEqual(n, { db: 2, grants: 2 })
+    assert.deepEqual(n, { db: 4, grants: 2 })
   })
 
   test('an unknown token is never remembered', async () => {

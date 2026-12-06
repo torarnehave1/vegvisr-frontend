@@ -5479,7 +5479,8 @@ ${result.warnings.join('\n')}` : ''),
         : !r.canChange
           ? (r.canChangeWhy || 'This person may not change these settings.')
           : 'This person may change these settings, but this connection lacks the permission "Make content visible to people who are not signed in" (graph:publish). ' +
-            'It is a box to tick when connecting VEGR.AI: connect again and tick it, then ask again.'
+            'In the VEGR.AI chat: open Tilkoblinger (Connections) in the menu, turn on "La chatten publisere" (Let the chat publish), wait a minute and ask again. ' +
+            'In another assistant (Claude, ChatGPT): it is a box to tick when connecting VEGR.AI — connect again and tick it.'
       return ok({ success: true, ...payload, canChangeHere, howToChange }, `${r.message || ''} ${howToChange}`.trim())
     },
   )

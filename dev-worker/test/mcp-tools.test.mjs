@@ -2238,6 +2238,7 @@ describe('set_component_option changes one listed setting of a component on a li
     assert.equal(r.canChange, true)
     assert.equal(r.canChangeHere, false)
     assert.match(r.howToChange, /Make content visible to people who are not signed in/)
+    assert.match(r.howToChange, /Tilkoblinger/, 'a person who only uses the chat is told where the switch is')
     assert.match(raw.content[0].text, /search=on/)
     const [call] = env.AGENT_WORKER.calls
     assert.equal(call.url, 'https://agent-worker/component/options')
