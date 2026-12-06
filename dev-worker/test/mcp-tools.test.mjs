@@ -2213,6 +2213,60 @@ describe('set_component_option changes one listed setting of a component on a li
     assert.deepEqual(call.body, { host: 'gruppesamtaler.enkelendring.no', component: 'graph-portfolio', option: 'search', value: 'on' })
   })
 
+  const READ = {
+    host: 'gruppesamtaler.enkelendring.no', siteUrl: 'https://gruppesamtaler.enkelendring.no/', world: 'enkelendring.no',
+    publishedAt: '2026-12-06T11:04:55.559Z', canChange: true, canChangeWhy: 'You are the founder of enkelendring.no.',
+    components: [{ component: 'graph-portfolio', instance: 1, instances: 1, options: [
+      { option: 'search', value: 'on', set: true, default: 'off', allowed: 'on | off', about: 'A search field above the grid (title and description).' },
+      { option: 'sort', value: 'updated', set: false, default: 'updated', allowed: 'updated | title | nodes', about: 'The order of the cards.' },
+    ] }],
+    message: 'gruppesamtaler.enkelendring.no has 1 component with settings: graph-portfolio (search=on, sort=updated).',
+  }
+
+  test('get_component_options: a connection WITHOUT the publish box can read, and is told what it lacks', async () => {
+    const { env, client } = await setUp(ALICE_RW, new FakeAgentWorker({ extra: READ }))
+    const { tools } = await client.listTools()
+    const t = tools.find((x) => x.name === 'get_component_options')
+    assert.equal(t.annotations.readOnlyHint, true)
+    assert.equal(t.annotations.openWorldHint, false)
+    assert.deepEqual(Object.keys(t.inputSchema.properties), ['host'])
+    assert.equal(toolIsOffered('get_component_options', t.description, { scopes: ['graph:read'] }), true, 'offered on graph:read alone')
+
+    const raw = await client.callTool({ name: 'get_component_options', arguments: { host: 'gruppesamtaler.enkelendring.no' } })
+    const r = raw.structuredContent
+    assert.equal(r.components[0].options[0].value, 'on')
+    assert.equal(r.canChange, true)
+    assert.equal(r.canChangeHere, false)
+    assert.match(r.howToChange, /Make content visible to people who are not signed in/)
+    assert.match(raw.content[0].text, /search=on/)
+    const [call] = env.AGENT_WORKER.calls
+    assert.equal(call.url, 'https://agent-worker/component/options')
+    assert.equal(call.token, 'sess-alice')
+    assert.deepEqual(call.body, { host: 'gruppesamtaler.enkelendring.no' })
+  })
+
+  test('get_component_options: with the publish box the founder is pointed at set_component_option', async () => {
+    const { client } = await setUp(PUB, new FakeAgentWorker({ extra: READ }))
+    const r = await callOk(client, 'get_component_options', { host: 'gruppesamtaler.enkelendring.no' })
+    assert.equal(r.canChangeHere, true)
+    assert.match(r.howToChange, /set_component_option/)
+  })
+
+  test('get_component_options: someone who is not the founder is told who can, whatever the connection holds', async () => {
+    const why = 'Only the founder of enkelendring.no (or a Superadmin) can change these.'
+    const { client } = await setUp(PUB, new FakeAgentWorker({ extra: { ...READ, canChange: false, canChangeWhy: why } }))
+    const r = await callOk(client, 'get_component_options', { host: 'gruppesamtaler.enkelendring.no' })
+    assert.equal(r.canChangeHere, false)
+    assert.equal(r.howToChange, why)
+  })
+
+  test('get_component_options: a page the caller cannot read comes back as forbidden', async () => {
+    const worker = new FakeAgentWorker({ ok: false, status: 400, error: 'You are signed in as alice@example.com, and the page on x.sodesign.no is not one you can read.' })
+    const { client } = await setUp(ALICE_RW, worker)
+    const e = await callErr(client, 'get_component_options', { host: 'x.sodesign.no' })
+    assert.equal(e.code, gs.ERR.FORBIDDEN_GRAPH)
+  })
+
   test('the note that other unpublished changes went live too reaches the caller', async () => {
     const note = 'Changes saved to the page after its last publish went live with this one.'
     const { client } = await setUp(PUB, new FakeAgentWorker({ extra: { changed: true, published: true, alsoPublished: note } }))

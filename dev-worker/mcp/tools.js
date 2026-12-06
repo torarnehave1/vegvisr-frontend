@@ -5411,6 +5411,79 @@ ${result.warnings.join('\n')}` : ''),
     },
   )
 
+  // ── get_component_options (architect 2026-12-06) ─────────────────────────────
+  //
+  // The read half of set_component_option, and how a World's founder finds out what can be
+  // changed at all: it is on graph:read, so every connection has it — also one without the
+  // publish box, which is then told what it lacks instead of not knowing the feature exists.
+  server.registerTool(
+    'get_component_options',
+    {
+      title: 'What can be changed on a live page',
+      description:
+        'Which components with changeable settings are on a live website page, and what each ' +
+        'setting is NOW — e.g. gruppesamtaler.enkelendring.no: graph-portfolio with search=off, ' +
+        'filters=on, sort=updated. For each option it gives the value in force, whether the page ' +
+        'sets it or the component\'s default applies, the allowed values and what the option ' +
+        'does. USE THIS when someone asks what they can change on their page or website, whether ' +
+        'something (search, filters, sorting, columns) is on, or what a portfolio page can do — ' +
+        'and before set_component_option, so a change is proposed from what is there. The answer ' +
+        'says whether this person may change the settings (`canChange`: the founder of the World ' +
+        'the site belongs to, or a Superadmin) and whether this connection can (`canChangeHere`: ' +
+        'it also needs the publish box); when it cannot, `howToChange` says what is missing — ' +
+        'pass that on. Reads only; changes nothing. A page the person cannot read is refused. ' +
+        'Use list_published_sites to find the hosts. Requires the graph:read scope.',
+      inputSchema: {
+        host: z.string().min(3).describe('The live site, e.g. "gruppesamtaler.enkelendring.no". A full URL works too.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        host: z.string(),
+        siteUrl: z.string(),
+        world: z.string().nullable(),
+        publishedAt: z.string().nullable(),
+        components: z.array(z.object({
+          component: z.string(),
+          instance: z.number(),
+          instances: z.number(),
+          options: z.array(z.object({
+            option: z.string(),
+            value: z.string(),
+            set: z.boolean(),
+            default: z.string(),
+            allowed: z.string(),
+            about: z.string(),
+          })),
+        })),
+        canChange: z.boolean(),
+        canChangeWhy: z.string().nullable(),
+        canChangeHere: z.boolean(),
+        howToChange: z.string(),
+        message: z.string().nullable(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ host }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const r = await componentOption.getComponentOptions(env, { host, actor })
+      if (!r.ok) return fromService(r)
+      const { ok: _o, ...payload } = r
+      const hasBox = Array.isArray(auth?.scope) && auth.scope.includes('graph:publish')
+      const canChangeHere = r.canChange && hasBox
+      const howToChange = canChangeHere
+        ? 'Call set_component_option with the host, the component, the option and the new value. It goes live at once, so get a yes first.'
+        : !r.canChange
+          ? (r.canChangeWhy || 'This person may not change these settings.')
+          : 'This person may change these settings, but this connection lacks the permission "Make content visible to people who are not signed in" (graph:publish). ' +
+            'It is a box to tick when connecting VEGR.AI: connect again and tick it, then ask again.'
+      return ok({ success: true, ...payload, canChangeHere, howToChange }, `${r.message || ''} ${howToChange}`.trim())
+    },
+  )
+
   // ── set_component_option (architect 2026-12-06) ─────────────────────────────
   //
   // A served component (graph-portfolio …) is one piece of code for every site; what a page
@@ -9232,6 +9305,7 @@ export const TOOL_NAMES = [
   'set_world_member_roles',
   'create_worker',
   'publish_component',
+  'get_component_options',
   'set_component_option',
   'list_published_sites',
   'search_graphs',

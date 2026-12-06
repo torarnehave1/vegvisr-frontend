@@ -90,3 +90,60 @@ export async function setComponentOption(env, { host, component, option, value, 
     message: data.message || null,
   }
 }
+
+/**
+ * The read half: which listed components are on the page a host serves, and what each option is
+ * set to now. agent-worker reads the page as the caller, so who may read is who may read the
+ * page's graph. Nothing is changed.
+ */
+export async function getComponentOptions(env, { host, actor }) {
+  if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  if (!host) return fail(ERR.INVALID_INPUT, 'host is required.')
+  if (!env.AGENT_WORKER?.fetch) {
+    return fail(ERR.INTERNAL_ERROR, 'The AGENT_WORKER service binding is not configured on this worker.')
+  }
+  const token = await callerToken(env, actor)
+  if (!token) {
+    return fail(ERR.FORBIDDEN_GRAPH, 'No credential on your account for this. Sign in at vegvisr.org once, then try again.')
+  }
+  let res
+  let data
+  try {
+    res = await env.AGENT_WORKER.fetch('https://agent-worker/component/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+      body: JSON.stringify({ host: String(host).trim() }),
+    })
+    data = await res.json().catch(() => ({}))
+  } catch (e) {
+    console.error('[component-option] agent-worker unreachable:', e.message)
+    return fail(ERR.INTERNAL_ERROR, `Could not reach the component service: ${e.message}`)
+  }
+  if (!res.ok || data?.success === false) {
+    const refused = /not one you can read|No signed-in user/.test(String(data?.error || ''))
+    return fail(refused ? ERR.FORBIDDEN_GRAPH : ERR.INVALID_INPUT, data?.error || `The page could not be read (status ${res.status}).`)
+  }
+  return {
+    ok: true,
+    host: data.host || String(host).trim().toLowerCase(),
+    siteUrl: data.siteUrl || `https://${String(host).trim().toLowerCase()}/`,
+    world: data.world || null,
+    publishedAt: data.publishedAt || null,
+    components: (Array.isArray(data.components) ? data.components : []).map((c) => ({
+      component: String(c.component),
+      instance: Number(c.instance) || 1,
+      instances: Number(c.instances) || 1,
+      options: (Array.isArray(c.options) ? c.options : []).map((o) => ({
+        option: String(o.option),
+        value: String(o.value ?? ''),
+        set: o.set === true,
+        default: String(o.default ?? ''),
+        allowed: String(o.allowed ?? ''),
+        about: String(o.about ?? ''),
+      })),
+    })),
+    canChange: data.canChange === true,
+    canChangeWhy: data.canChangeWhy || null,
+    message: data.message || null,
+  }
+}
