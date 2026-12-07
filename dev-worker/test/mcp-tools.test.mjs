@@ -1931,6 +1931,26 @@ describe('update_graph_metadata gives updateMetadata its first caller', () => {
     assert.equal(spaced.code, gs.ERR.INVALID_INPUT)
   })
 
+  test('categories are #-separated: addCategories keeps, a comma list is converted, get_graph shows them', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_RW)
+    const g = await callOk(client, 'create_graph', { title: 'Gruppesamtale', metaArea: '#GRPSMT' })
+    const commas = await callOk(client, 'update_graph_metadata', { graphId: g.graphId, fields: { category: 'Tanker, Følelser' } })
+    assert.equal(commas.category, '#Tanker #Følelser', 'a comma list without # becomes one category per item')
+    const added = await callOk(client, 'update_graph_metadata', { graphId: g.graphId, fields: { addCategories: ['#tanker', 'Energi og stress', 'Søvn'] } })
+    assert.equal(added.category, '#Tanker #Følelser #Energi og stress #Søvn')
+    assert.deepEqual(added.updatedFields, ['category'])
+    assert.equal(added.metaArea, '#GRPSMT', 'meta areas untouched')
+    const read = await callOk(client, 'get_graph', { graphId: g.graphId })
+    assert.equal(read.category, '#Tanker #Følelser #Energi og stress #Søvn')
+    const text = (await client.callTool({ name: 'get_graph', arguments: { graphId: g.graphId } })).content[0].text
+    assert.match(text, /Categories: #Tanker #Følelser #Energi og stress #Søvn/)
+    const both = await callErr(client, 'update_graph_metadata', { graphId: g.graphId, fields: { category: '#X', addCategories: ['Y'] } })
+    assert.equal(both.code, gs.ERR.INVALID_INPUT)
+    const two = await callErr(client, 'update_graph_metadata', { graphId: g.graphId, fields: { addCategories: ['A #B'] } })
+    assert.equal(two.code, gs.ERR.INVALID_INPUT)
+  })
+
   test('createdDate moves the created date, and only that', async () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RW)
@@ -2000,7 +2020,7 @@ describe('update_graph_metadata gives updateMetadata its first caller', () => {
     const { tools } = await client.listTools()
     const t = tools.find((x) => x.name === 'update_graph_metadata')
     const fieldNames = Object.keys(t.inputSchema.properties.fields.properties).sort()
-    assert.deepEqual(fieldNames, ['addMetaAreas', 'category', 'createdDate', 'description', 'metaArea', 'title'])
+    assert.deepEqual(fieldNames, ['addCategories', 'addMetaAreas', 'category', 'createdDate', 'description', 'metaArea', 'title'])
     assert.ok(!fieldNames.includes('publicationState'), 'publishing is its own action')
     assert.ok(!fieldNames.includes('createdBy'), 'a model cannot reassign authorship')
     assert.ok(!fieldNames.includes('version'))

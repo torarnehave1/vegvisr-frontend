@@ -1045,6 +1045,10 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         title: z.string().nullable(),
         description: z.string().nullable(),
         metaArea: z.string().nullable(),
+        category: z
+          .string()
+          .nullable()
+          .describe('The graph\'s categories: one string, each category starting with #, e.g. "#Tanker #Følelser". Viewers show one badge per #.'),
         publicationState: z.string(),
         version: z.number().nullable(),
         createdBy: z.string().nullable(),
@@ -1089,6 +1093,7 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         title: meta.title ?? null,
         description: meta.description ?? null,
         metaArea: meta.metaArea ?? null,
+        category: meta.category ?? null,
         publicationState: meta.publicationState || 'private',
         version: meta.version ?? null,
         createdBy: meta.createdBy ?? null,
@@ -1148,6 +1153,11 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         summary = [
           `Graph "${payload.title}" (${graphId}) — version ${payload.version}, ${payload.nodeCount} nodes, ` +
             `${payload.edgeCount} edges, ${payload.publicationState}${createdText(payload.createdAt)}.`,
+          // Meta areas and categories in the text too (2026-12-07): a client that reads only the
+          // text could not see a graph's categories, so it guessed their format and wrote
+          // "A, B, C" where the viewers split on #.
+          `Meta areas: ${payload.metaArea || '(none)'}`,
+          `Categories: ${payload.category || '(none)'}`,
           ...(lines.length ? ['', 'Nodes:', ...lines] : []),
           ...(edgeLines.length ? ['', 'Edges:', ...edgeLines] : []),
           ...(g.nodes.some((n) => String(n.info || '').replace(/\s+/g, ' ').trim().length > PREVIEW)
@@ -4936,6 +4946,10 @@ ${result.warnings.join('\n')}` : ''),
         'including the tags that were already there. Sending only the new tag silently deletes ' +
         'the rest. To add tags without reading first, send addMetaAreas instead: it keeps what ' +
         'is there. Meta-area tags are written #LIKETHIS, uppercase, separated by spaces. ' +
+        'CATEGORY (metadata.category) holds SEVERAL categories in one string, each starting with #: ' +
+        '"#Tanker #Følelser #Heisen". The viewers split it on # and show one badge per category, so ' +
+        'commas do NOT separate categories ("Tanker, Følelser" is one badge). A category may contain ' +
+        'spaces ("#Energi og stress"). To add categories and keep the ones there, send addCategories. ' +
         'Anything you omit is left untouched. createdDate moves the graph\'s created date (see the field). ' +
         'This cannot publish a graph (publish_graph does that, unpublish_graph takes one back to private) and ' +
         'cannot change who created it. It also cannot set the graph\'s CARD IMAGE (the picture on its card in ' +
@@ -4969,7 +4983,24 @@ ${result.warnings.join('\n')}` : ''),
                   'and a tag it already carries is not added twice. Use this instead of metaArea ' +
                   'when the wish is to add; the two cannot be sent together.',
               ),
-            category: z.string().optional().describe('New category, e.g. "#Uncategorized".'),
+            category: z
+              .string()
+              .optional()
+              .describe(
+                'The COMPLETE new category string, replacing the old one. Several categories go in ' +
+                  'this one string, each starting with #: "#Tanker #Følelser #Heisen". Not commas. ' +
+                  'Read the current value with get_graph first, or send addCategories to add.',
+              ),
+            addCategories: z
+              .array(z.string().min(1).max(60))
+              .min(1)
+              .max(20)
+              .optional()
+              .describe(
+                'Categories to ADD, e.g. ["Tanker", "Følelser"] (with or without #). The graph\'s ' +
+                  'existing categories are kept and one it already has is not added twice. Use this ' +
+                  'instead of category when the wish is to add; the two cannot be sent together.',
+              ),
             createdDate: z
               .string()
               .optional()
@@ -4999,6 +5030,7 @@ ${result.warnings.join('\n')}` : ''),
         createdAt: z.string().nullable().describe("The graph's created date after this update (UTC)."),
         title: z.string().nullable(),
         metaArea: z.string().nullable(),
+        category: z.string().nullable().describe('The categories after this update, e.g. "#Tanker #Følelser".'),
         publicationState: z.string(),
         updatedFields: z.array(z.string()),
         editorUrl: z.string(),
@@ -5047,6 +5079,36 @@ ${result.warnings.join('\n')}` : ''),
         fields = { ...rest, metaArea: have.join(' ') }
       }
 
+      // category / addCategories (2026-12-07): metadata.category holds several categories as
+      // "#A #B" — GNewViewer and graph-portfolio split it on #. The field used to be described as
+      // one value, so the chat wrote "A, B, C" and the viewer showed one badge. A comma list sent
+      // as category is still written as given only when it has a #; one without # is converted.
+      const splitCategories = (value) =>
+        String(value || '').split('#').map((c) => c.trim()).filter(Boolean)
+      if (fields.addCategories) {
+        if (fields.category !== undefined) {
+          return err(gs.ERR.INVALID_INPUT, 'Send either category (replaces) or addCategories (adds), not both.')
+        }
+        const read = await gs.getGraph(env, graphId, { caller: actor })
+        if (!read.ok) return fromService(read)
+        const have = splitCategories(read.graph?.metadata?.category)
+        const seen = new Set(have.map((c) => c.toLowerCase()))
+        for (const raw of fields.addCategories) {
+          const cat = String(raw).trim().replace(/^#+/, '').trim()
+          if (!cat || cat.includes('#')) return err(gs.ERR.INVALID_INPUT, `"${raw}" is not one category: send each category as its own item, e.g. ["Tanker", "Følelser"].`)
+          if (!seen.has(cat.toLowerCase())) {
+            seen.add(cat.toLowerCase())
+            have.push(cat)
+          }
+        }
+        const { addCategories: _c, ...rest } = fields
+        fields = { ...rest, category: have.length ? '#' + have.join(' #') : '' }
+      } else if (typeof fields.category === 'string' && fields.category.trim() && !fields.category.includes('#')) {
+        // "Tanker, Følelser" or "Tanker" — no #, so the viewers would show it as one badge.
+        const cats = fields.category.split(/[,;]/).map((c) => c.trim()).filter(Boolean)
+        fields = { ...fields, category: '#' + cats.join(' #') }
+      }
+
       // updateMetadata compares against MAX(version) in the history table, NOT metadata.version.
       // The two agree for all but nine of the graphs in production, and a model that copied the
       // version out of get_graph would hit a conflict it could not explain. Defaulting from the
@@ -5064,6 +5126,7 @@ ${result.warnings.join('\n')}` : ''),
         { success: true, ...payload, updatedFields },
         `Updated ${updatedFields.join(', ')} on graph ${graphId}.` +
           (result.metaArea ? `\nMeta areas are now: ${result.metaArea}` : '') +
+          (fields.category !== undefined ? `\nCategories are now: ${result.category || '(none)'}` : '') +
           (fields.createdDate ? `\nCreated date is now: ${String(result.createdAt).slice(0, 10)}` : '') +
           `\nVersion is now ${result.newVersion}.\nViewer: ${result.viewerUrl}`,
       )

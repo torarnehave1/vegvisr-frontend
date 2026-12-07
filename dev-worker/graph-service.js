@@ -1295,6 +1295,7 @@ export async function updateMetadata(env, { graphId, fields, expectedVersion, ac
     createdAt: createdDate || row.created_date || null,
     title: graphData.metadata.title || null,
     metaArea: graphData.metadata.metaArea || null,
+    category: graphData.metadata.category || null,
     publicationState: graphData.metadata.publicationState || 'private',
     ...graphLinks(graphId, store.world),
   }
