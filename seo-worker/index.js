@@ -76,6 +76,11 @@ export default {
       return handleGenerate(request, env, corsHeaders)
     }
 
+    // Route: Delete static page & graphId->slug mapping (POST /delete)
+    if (pathname === '/delete' && request.method === 'POST') {
+      return handleDelete(request, env, corsHeaders)
+    }
+
     // Route: Serve static page (GET /graph/{slug})
     if (pathname.startsWith('/graph/')) {
       return handleGraphPage(request, env, url, corsHeaders)
@@ -324,6 +329,102 @@ async function handleGenerate(request, env, corsHeaders) {
           'Content-Type': 'application/json',
         },
       }
+    )
+  }
+}
+
+/**
+ * Delete a static SEO page and its graphId -> slug mapping from KV.
+ * Requires a valid X-API-Token that can read the graph via knowledge.vegvisr.org.
+ */
+async function handleDelete(request, env, corsHeaders) {
+  try {
+    const token = request.headers.get('X-API-Token') || ''
+    if (!token) {
+      return new Response(
+        JSON.stringify({ error: 'Authentication required (X-API-Token).' }),
+        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
+    const body = await request.json().catch(() => ({}))
+    const { graphId, slug: requestedSlug, host: requestedHost } = body || {}
+    if (!graphId) {
+      return new Response(
+        JSON.stringify({ error: 'Missing required field: graphId' }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
+    let worldHost = null
+    let world = null
+    if (requestedHost && String(requestedHost).toLowerCase() !== PLATFORM_SEO_HOST) {
+      worldHost = worldSeoHost(requestedHost)
+      if (!worldHost) {
+        return new Response(
+          JSON.stringify({ error: `"${requestedHost}" is not a World SEO host (seo.<World domain>).` }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+      world = worldHost.slice('seo.'.length)
+    }
+
+    const check = await kgFetch(env, `https://knowledge.vegvisr.org/getknowgraph?id=${encodeURIComponent(graphId)}`, {
+      headers: { 'X-API-Token': token },
+    })
+    if (!check.ok) {
+      return new Response(
+        JSON.stringify({ error: `Graph ${graphId} could not be verified with your sign-in (${check.status}).` }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+    if (world) {
+      const graphWorld = String(check.headers.get('X-Graph-World') || '').toLowerCase()
+      if (graphWorld !== world) {
+        return new Response(
+          JSON.stringify({ error: `Not deleted on ${worldHost}: the graph lives in ${graphWorld || 'the platform, not a World'}.` }),
+          { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+    }
+
+    const deletedSlugs = []
+    if (env.SEO_PAGES) {
+      const mappedSlug = await env.SEO_PAGES.get(mappingKey(worldHost, graphId))
+      const slugs = new Set([mappedSlug, requestedSlug].filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim().toLowerCase()))
+      for (const s of slugs) {
+        await env.SEO_PAGES.delete(pageKey(worldHost, s))
+        deletedSlugs.push(s)
+      }
+      await env.SEO_PAGES.delete(mappingKey(worldHost, graphId))
+
+      // If deleting a World page, also clean up any earlier platform redirect for the same graph.
+      if (worldHost) {
+        const platformSlug = await env.SEO_PAGES.get(mappingKey(null, graphId))
+        if (platformSlug) {
+          const old = JSON.parse((await env.SEO_PAGES.get(pageKey(null, platformSlug))) || 'null')
+          if (!old || old.graphId === graphId) {
+            await env.SEO_PAGES.delete(pageKey(null, platformSlug))
+          }
+          await env.SEO_PAGES.delete(mappingKey(null, graphId))
+        }
+      }
+    }
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        graphId,
+        host: worldHost || PLATFORM_SEO_HOST,
+        deletedSlugs,
+      }),
+      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    )
+  } catch (error) {
+    console.error('Error deleting static page:', error)
+    return new Response(
+      JSON.stringify({ error: error.message }),
+      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     )
   }
 }

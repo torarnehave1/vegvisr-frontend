@@ -204,3 +204,9 @@ service = "anthropic-worker"
 [[services]]
 binding = "OPENAI_WORKER"
 service = "openai-worker"
+
+# seo-worker, for the MCP publish_seo_page tool (Superadmin only). Calls its POST /generate
+# endpoint with the caller's X-API-Token so World ownership checks run as the caller.
+[[services]]
+binding = "SEO_WORKER"
+service = "seo-worker"

@@ -8725,8 +8725,8 @@ const restHandler = {
 
           console.log(`[Worker] addNode: success, version ${inserted.currentVersion} → ${inserted.newVersion}`)
           return new Response(
-            JSON.stringify({ ok: true, graphId, nodeId: inserted.nodeId, newVersion: inserted.newVersion }),
-            { status: 200, headers: corsHeaders }
+            JSON.stringify({ ok: true, graphId, nodeId: inserted.nodeId, newVersion: inserted.newVersion, ...(inserted.world ? { world: inserted.world } : {}) }),
+            { status: 200, headers: { ...corsHeaders, ...(inserted.world ? { 'X-Graph-World': inserted.world } : {}) } }
           )
         } catch (error) {
           console.error('[Worker] Error processing /addNode:', error)

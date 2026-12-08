@@ -802,6 +802,22 @@ export async function createGraph(env, { title, description = '', metaArea, node
  * with VERSION_CONFLICT instead of silently interleaving. Omitting it preserves the
  * existing REST contract for POST /addNode, which never had the check.
  */
+function syncAudioRecordingId(node) {
+  if (!node || node.type !== 'audio') return
+  const metaRecId = typeof node.metadata?.recordingId === 'string' ? node.metadata.recordingId.trim() : ''
+  const infoText = typeof node.info === 'string' ? node.info : ''
+  const infoMatch = infoText.match(/\brec_[A-Za-z0-9_]+\b/)
+  if (metaRecId) {
+    if (!infoText.includes(metaRecId)) {
+      node.info = infoText ? `${infoText.trim()} (recordingId: ${metaRecId})` : `recordingId: ${metaRecId}`
+    }
+  } else if (infoMatch) {
+    node.metadata = (node.metadata && typeof node.metadata === 'object' && !Array.isArray(node.metadata))
+      ? { ...node.metadata, recordingId: infoMatch[0] }
+      : { recordingId: infoMatch[0] }
+  }
+}
+
 export async function addNode(env, { graphId, node, expectedVersion = null, actor = null , caller = undefined}) {
   if (!graphId || !node || typeof node !== 'object') {
     return fail(ERR.INVALID_INPUT, 'graphId and node are required.')
@@ -843,6 +859,7 @@ export async function addNode(env, { graphId, node, expectedVersion = null, acto
 
   const now = new Date().toISOString()
   if (nodeToInsert.metadata && typeof nodeToInsert.metadata === 'object' && !Array.isArray(nodeToInsert.metadata)) nodeToInsert.metadata = { ...nodeToInsert.metadata }
+  syncAudioRecordingId(nodeToInsert)
   setNodeUpdatedAt(nodeToInsert, now)
   graphData.nodes.push(nodeToInsert)
 
@@ -866,6 +883,7 @@ export async function addNode(env, { graphId, node, expectedVersion = null, acto
     title: graphData.metadata?.title || null,
     metaArea: graphData.metadata?.metaArea || null,
     publicationState: graphData.metadata?.publicationState || 'private',
+    world: store.world || null,
     ...graphLinks(graphId, store.world),
   }
   })
@@ -1055,6 +1073,7 @@ export async function addElements(env, { graphId, nodes = [], edges = [], expect
       n.metadata.encrypted = true
     }
     if (n.metadata && typeof n.metadata === 'object' && !Array.isArray(n.metadata)) n.metadata = { ...n.metadata }
+    syncAudioRecordingId(n)
     setNodeUpdatedAt(n, now)
     graphData.nodes.push(n)
   }

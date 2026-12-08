@@ -160,6 +160,11 @@ export default {
         return await handleAudio(request, env, corsHeaders, 'gpt-transcribe');
       }
 
+      // Azure EU Data Zone transcription (Sweden Central, EUR Data Zone) — forces model azure-eu-transcribe
+      if (pathname === '/azure-eu-transcribe' && request.method === 'POST') {
+        return await handleAudio(request, env, corsHeaders, 'azure-eu-transcribe');
+      }
+
       // Branding JSON generation
       if (pathname === '/branding/generate' && request.method === 'POST') {
         return await handleBrandingGenerate(request, env, corsHeaders);
@@ -844,11 +849,12 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
       model = redirectTo;
     }
     const isGptTranscribe = model.startsWith('gpt-transcribe');
+    const isAzureEu = model === 'azure-eu-transcribe';
 
-    if (isGptTranscribe && !(response_format === 'json' || response_format === 'text')) {
+    if ((isGptTranscribe || isAzureEu) && !(response_format === 'json' || response_format === 'text')) {
       return new Response(JSON.stringify({
         success: false,
-        error: `response_format "${response_format}" is only available on whisper-1; gpt-transcribe returns json or text`
+        error: `response_format "${response_format}" is only available on whisper-1; ${model} returns json or text`
       }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -863,6 +869,91 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
         error: 'Missing required field: file'
       }), {
         status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      });
+    }
+
+    // Normalize .opus uploads to .ogg for OpenAI / Azure OpenAI compatibility
+    let outgoingFile = file;
+    if (file && file.name && file.name.toLowerCase().endsWith('.opus')) {
+      const blob = file; // File extends Blob in Workers runtime
+      outgoingFile = new File([blob], file.name.replace(/\.opus$/i, '.ogg'), {
+        type: blob.type || 'audio/ogg'
+      });
+    }
+
+    if (isAzureEu) {
+      const azureKey = env.AZURE_OPENAI_API_KEY;
+      if (!azureKey) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Azure EU transcription API key (AZURE_OPENAI_API_KEY) is not configured on openai-worker',
+          key_source: 'none'
+        }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        });
+      }
+      const azureUrl = env.AZURE_OPENAI_TRANSCRIBE_URL ||
+        'https://vegraichat.openai.azure.com/openai/deployments/gpt-4o-transcribe/audio/transcriptions?api-version=2025-03-01-preview';
+      const azureForm = new FormData();
+      azureForm.append('file', outgoingFile);
+      azureForm.append('model', 'gpt-4o-transcribe');
+      if (language) azureForm.append('language', language);
+      if (prompt) azureForm.append('prompt', prompt);
+      azureForm.append('response_format', response_format === 'text' ? 'text' : 'json');
+
+      const azureResponse = await fetch(azureUrl, {
+        method: 'POST',
+        headers: { 'api-key': azureKey },
+        body: azureForm
+      });
+      const azureRaw = await azureResponse.text();
+      if (!azureResponse.ok) {
+        let errorMessage = azureRaw;
+        let errorObject = null;
+        try {
+          const parsed = JSON.parse(azureRaw);
+          if (parsed && typeof parsed === 'object') {
+            const rawErr = parsed.error;
+            if (typeof rawErr === 'string') errorMessage = rawErr;
+            else if (rawErr && typeof rawErr === 'object') {
+              errorMessage = rawErr.message || JSON.stringify(rawErr);
+              errorObject = rawErr;
+            }
+          }
+        } catch (_) { /* not JSON */ }
+        return new Response(JSON.stringify({
+          success: false,
+          error: errorMessage,
+          openai_error: errorObject,
+          status: azureResponse.status,
+          key_source: 'azure-eu'
+        }), {
+          status: azureResponse.status,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        });
+      }
+      if (response_format === 'text') {
+        let text = azureRaw;
+        try {
+          const parsed = JSON.parse(azureRaw);
+          if (parsed && typeof parsed.text === 'string') text = parsed.text;
+        } catch (_) { /* plain text */ }
+        return new Response(text, {
+          status: 200,
+          headers: { ...corsHeaders, 'Content-Type': 'text/plain; charset=utf-8' }
+        });
+      }
+      let data = {};
+      try { data = JSON.parse(azureRaw); } catch (_) { data = { text: azureRaw }; }
+      return new Response(JSON.stringify({
+        ...data,
+        ...(language && !data.language ? { language } : {}),
+        model: 'azure-eu-transcribe',
+        region: 'swedencentral-eur'
+      }), {
+        status: 200,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       });
     }
@@ -889,15 +980,6 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
 
     // Forward to OpenAI Audio API
     const openaiFormData = new FormData();
-
-    // Normalize .opus uploads to .ogg for OpenAI compatibility
-    let outgoingFile = file;
-    if (file && file.name && file.name.toLowerCase().endsWith('.opus')) {
-      const blob = file; // File extends Blob in Workers runtime
-      outgoingFile = new File([blob], file.name.replace(/\.opus$/i, '.ogg'), {
-        type: blob.type || 'audio/ogg'
-      });
-    }
 
     openaiFormData.append('file', outgoingFile);
     openaiFormData.append('model', model);

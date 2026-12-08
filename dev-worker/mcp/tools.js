@@ -388,7 +388,7 @@ async function registerWorldNodeType(env, actor, { name, description, consumer, 
 }
 
 /** The speech models transcribe_contact_recording runs. */
-export const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'cloudflare']
+export const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'azure-eu-transcribe', 'cloudflare']
 
 /**
  * What the person picked in the app, sent on the connection as a query on the MCP address
@@ -1059,6 +1059,12 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         nodes: z.array(z.record(z.any())),
         edges: z.array(z.record(z.any())),
         world: z.string().nullable().optional().describe("The World whose own storage holds this graph. Null: the platform's shared storage."),
+        seoSlug: z.string().nullable().optional(),
+        seoUrl: z.string().nullable().optional(),
+        seoRawUrl: z.string().nullable().optional(),
+        seoDescription: z.string().nullable().optional(),
+        seoOgImage: z.string().nullable().optional(),
+        seoKeywords: z.string().nullable().optional(),
         editorUrl: z.string(),
         viewerUrl: z.string(),
       },
@@ -1087,6 +1093,11 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         return err(gs.ERR.GRAPH_NOT_FOUND, `Graph ${graphId} has no node with id ${nodeId}.`, { graphId, nodeId })
       }
 
+      const seoSlug = typeof meta.seoSlug === 'string' && meta.seoSlug.trim() ? meta.seoSlug.trim() : null
+      const seoHost = read.world ? `seo.${read.world}` : 'seo.vegvisr.org'
+      const seoUrl = seoSlug ? `https://${seoHost}/graph/${seoSlug}` : null
+      const seoRawUrl = seoSlug ? `https://${seoHost}/graph/${seoSlug}/raw` : null
+
       const payload = {
         success: true,
         graphId,
@@ -1104,6 +1115,12 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         nodes: g.nodes,
         edges: g.edges,
         world: read.world || null,
+        seoSlug,
+        seoUrl,
+        seoRawUrl,
+        seoDescription: meta.seoDescription ?? null,
+        seoOgImage: meta.seoOgImage ?? null,
+        seoKeywords: meta.seoKeywords ?? null,
         ...gs.graphLinks(graphId, read.world),
       }
 
@@ -1158,6 +1175,7 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
           // "A, B, C" where the viewers split on #.
           `Meta areas: ${payload.metaArea || '(none)'}`,
           `Categories: ${payload.category || '(none)'}`,
+          `SEO slug: ${payload.seoSlug || '(none)'}${payload.seoUrl ? ` (${payload.seoUrl})` : ''}`,
           ...(lines.length ? ['', 'Nodes:', ...lines] : []),
           ...(edgeLines.length ? ['', 'Edges:', ...edgeLines] : []),
           ...(g.nodes.some((n) => String(n.info || '').replace(/\s+/g, ' ').trim().length > PREVIEW)
@@ -1244,6 +1262,8 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         title: z.string().nullable(),
         description: z.string().nullable(),
         metaArea: z.string().nullable(),
+        seoSlug: z.string().nullable().optional(),
+        seoUrl: z.string().nullable().optional(),
         nodeCount: z.number(),
         edgeCount: z.number(),
         nodes: z.array(z.record(z.any())),
@@ -1272,6 +1292,10 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         return err(gs.ERR.GRAPH_NOT_FOUND, `Version ${version} of graph ${graphId} has no node with id ${nodeId}.`, { graphId, version, nodeId })
       }
 
+      const seoSlug = typeof meta.seoSlug === 'string' && meta.seoSlug.trim() ? meta.seoSlug.trim() : null
+      const seoHost = read.world ? `seo.${read.world}` : 'seo.vegvisr.org'
+      const seoUrl = seoSlug ? `https://${seoHost}/graph/${seoSlug}` : null
+
       const payload = {
         success: true,
         graphId,
@@ -1279,6 +1303,8 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         title: meta.title ?? null,
         description: meta.description ?? null,
         metaArea: meta.metaArea ?? null,
+        seoSlug,
+        seoUrl,
         nodeCount: g.nodes.length,
         edgeCount: g.edges.length,
         nodes: g.nodes,
@@ -1317,6 +1343,7 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         const edgeLines = g.edges.map((e) => `• ${e.source} → ${e.target}${e.label ? ` (${e.label})` : ''}`)
         summary = [
           `Graph "${payload.title}" (${graphId}) at version ${version} — ${payload.nodeCount} nodes, ${payload.edgeCount} edges.`,
+          `SEO slug: ${payload.seoSlug || '(none)'}${payload.seoUrl ? ` (${payload.seoUrl})` : ''}`,
           ...(lines.length ? ['', 'Nodes:', ...lines] : []),
           ...(edgeLines.length ? ['', 'Edges:', ...edgeLines] : []),
           ...(g.nodes.some((n) => String(n.info || '').replace(/\s+/g, ' ').trim().length > PREVIEW)
@@ -1338,7 +1365,9 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         'never overwritten. Pass expectedVersion (from get_graph) to have a concurrent change ' +
         'refused with VERSION_CONFLICT instead of interleaving. A node of type "portfolio-image" (label, ' +
         'path = image address) sets the graph\'s card image in portfolios and graph-portfolio pages: the ' +
-        'first such node wins; without one the card shows the graph\'s header image. Requires the graph:write scope.',
+        'first such node wins; without one the card shows the graph\'s header image. For a node of type ' +
+        '"audio" referencing an audio portfolio recording, include its recordingId (rec_…) in info and ' +
+        'metadata.recordingId so transcription flows can locate it. Requires the graph:write scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph to add the node to.'),
         node: NodeInput,
@@ -1357,6 +1386,7 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
         title: z.string().nullable(),
         metaArea: z.string().nullable(),
         publicationState: z.string(),
+        world: z.string().nullable().optional(),
         editorUrl: z.string(),
         viewerUrl: z.string(),
       },
@@ -1668,7 +1698,15 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
       inputSchema: {
         graphId: z.string().min(1).describe('The graph id.'),
       },
-      outputSchema: { success: z.boolean(), graphId: z.string(), editorUrl: z.string(), viewerUrl: z.string() },
+      outputSchema: {
+        success: z.boolean(),
+        graphId: z.string(),
+        editorUrl: z.string(),
+        viewerUrl: z.string(),
+        seoSlug: z.string().nullable().optional(),
+        seoUrl: z.string().nullable().optional(),
+        seoRawUrl: z.string().nullable().optional(),
+      },
       annotations: READ_ONLY,
     },
     async ({ graphId }) => {
@@ -1682,10 +1720,22 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
       const access = await gs.checkAccess(env, actor, graphId, 'read')
       if (!access.ok) return fromService(access)
 
+      let seoSlug = null
+      try {
+        const meta = JSON.parse(access.graph.data)?.metadata || {}
+        if (typeof meta.seoSlug === 'string' && meta.seoSlug.trim()) seoSlug = meta.seoSlug.trim()
+      } catch {
+        /* unparseable JSON */
+      }
+      const seoHost = access.world ? `seo.${access.world}` : 'seo.vegvisr.org'
+      const seoUrl = seoSlug ? `https://${seoHost}/graph/${seoSlug}` : null
+      const seoRawUrl = seoSlug ? `https://${seoHost}/graph/${seoSlug}/raw` : null
+
       const links = gs.graphLinks(graphId, access.world)
       return ok(
-        { success: true, ...links },
-        `Editor: ${links.editorUrl}\nViewer: ${links.viewerUrl}`,
+        { success: true, ...links, seoSlug, seoUrl, seoRawUrl },
+        `Editor: ${links.editorUrl}\nViewer: ${links.viewerUrl}` +
+          (seoSlug ? `\nSEO slug: ${seoSlug}\nSEO URL: ${seoUrl}\nSEO raw: ${seoRawUrl}` : '\nSEO slug: (none)'),
       )
     },
   )
@@ -5306,6 +5356,406 @@ ${result.warnings.join('\n')}` : ''),
     },
   )
 
+  // ── publish_seo_page ──────────────────────────────────────────────────────
+  //
+  // Superadmin-only tool that generates/updates a static SEO page via seo-worker
+  // (seo.vegvisr.org/graph/<slug>, or seo.<world>/graph/<slug> for a World graph),
+  // stores seoSlug/seoDescription/seoOgImage/seoKeywords on the graph metadata,
+  // and marks the graph publicationState = 'published'.
+  const slugifySeo = (raw, fallbackId) => {
+    const cleaned = String(raw || '')
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/æ/g, 'ae')
+      .replace(/ø/g, 'o')
+      .replace(/å/g, 'a')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 100)
+    if (cleaned) return cleaned
+    return String(fallbackId || 'graph').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'graph'
+  }
+
+  const findFirstGraphImage = (nodes = []) => {
+    if (!Array.isArray(nodes)) return ''
+    for (const n of nodes) {
+      if (!n || typeof n !== 'object') continue
+      if (n.type === 'portfolio-image' && typeof n.path === 'string' && /^https?:\/\//i.test(n.path)) return n.path
+    }
+    for (const n of nodes) {
+      if (!n || typeof n !== 'object') continue
+      if (typeof n.path === 'string' && /^https?:\/\/.+\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(n.path)) return n.path
+      if (typeof n.info === 'string') {
+        const md = n.info.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/i)
+        if (md?.[1]) return md[1]
+        const html = n.info.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i)
+        if (html?.[1]) return html[1]
+      }
+    }
+    return ''
+  }
+
+  const fallbackSeoDescription = (nodes = []) => {
+    if (!Array.isArray(nodes)) return ''
+    for (const n of nodes) {
+      if (!n || typeof n !== 'object' || typeof n.info !== 'string') continue
+      const text = n.info
+        .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+        .replace(/\[(?:SECTION|QUOTE|FANCY|COMMENTARY|YOUTUBE)[^\]]*\]|\[END [^\]]+\]/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[#*_`>\[\]()]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (text.length >= 20) return text.slice(0, 160)
+    }
+    return ''
+  }
+
+  server.registerTool(
+    'publish_seo_page',
+    {
+      title: 'Publish a graph as a static SEO page (Superadmin)',
+      description:
+        'Generate and publish a static SEO-friendly web page for a graph via seo-worker ' +
+        '(on https://seo.vegvisr.org/graph/<slug>, or https://seo.<world>/graph/<slug> when the ' +
+        'graph lives in a World), save its SEO metadata (seoSlug, seoDescription, seoOgImage, ' +
+        'seoKeywords), and set publicationState to published in one step. Only call this when the ' +
+        'user explicitly asks to publish an SEO page. Slug, title, description, and ogImage fall ' +
+        'back to existing graph metadata/content when omitted. Requires the graph:publish scope ' +
+        'and the Superadmin role.',
+      inputSchema: {
+        graphId: z.string().min(1).describe('The graph to publish as an SEO page.'),
+        slug: z
+          .string()
+          .min(1)
+          .max(120)
+          .optional()
+          .describe('URL slug (lowercase letters, digits, hyphens). Defaults to existing seoSlug or slugified title.'),
+        title: z.string().min(1).max(200).optional().describe('SEO page title. Defaults to graph metadata.title.'),
+        description: z
+          .string()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe('SEO meta description. Defaults to metadata.seoDescription, metadata.description, or an excerpt from the graph.'),
+        ogImage: z
+          .string()
+          .optional()
+          .describe('Open Graph image URL. Defaults to metadata.seoOgImage or the first image in the graph.'),
+        keywords: z
+          .string()
+          .optional()
+          .describe('Comma-separated SEO keywords. Defaults to metadata.seoKeywords.'),
+        expectedVersion: z
+          .number()
+          .int()
+          .optional()
+          .describe('Optional concurrency guard. Omit it to use the graph\'s current version.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        graphId: z.string(),
+        slug: z.string(),
+        seoUrl: z.string(),
+        host: z.string(),
+        world: z.string().nullable(),
+        title: z.string(),
+        description: z.string(),
+        ogImage: z.string(),
+        keywords: z.string(),
+        publicationState: z.string(),
+        newVersion: z.number(),
+        editorUrl: z.string(),
+        viewerUrl: z.string(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ graphId, slug: rawSlug, title: rawTitle, description: rawDescription, ogImage: rawOgImage, keywords: rawKeywords, expectedVersion }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:publish')
+      if (scopeErr) return scopeErr
+
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      if (!actor.isSuperadmin) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, 'Publishing an SEO page from MCP is for the Superadmin only.')
+      }
+
+      const access = await gs.checkAccess(env, actor, graphId, 'write')
+      if (!access.ok) return fromService(access)
+
+      let graphData
+      try {
+        graphData = JSON.parse(access.graph.data)
+      } catch {
+        return err(gs.ERR.INVALID_INPUT, `Graph ${graphId} has unreadable JSON data.`)
+      }
+      const meta = graphData?.metadata || {}
+      const nodes = Array.isArray(graphData?.nodes) ? graphData.nodes : []
+
+      const title = String(rawTitle || meta.title || 'Untitled Graph').trim()
+      const slug = String(rawSlug || meta.seoSlug || slugifySeo(title, graphId)).trim().toLowerCase()
+      if (!/^[a-z0-9-]+$/.test(slug)) {
+        return err(gs.ERR.INVALID_INPUT, `Invalid slug "${slug}". Use lowercase letters, digits, and hyphens only.`)
+      }
+
+      const description = String(
+        rawDescription || meta.seoDescription || meta.description || fallbackSeoDescription(nodes) || '',
+      ).trim()
+      if (!description) {
+        return err(gs.ERR.INVALID_INPUT, 'A description is required to generate an SEO page (pass description or set metadata.description).')
+      }
+
+      const ogImage = String(
+        rawOgImage !== undefined ? rawOgImage : (meta.seoOgImage || findFirstGraphImage(nodes)),
+      ).trim()
+      const keywords = String(
+        rawKeywords !== undefined ? rawKeywords : (meta.seoKeywords || ''),
+      ).trim()
+
+      const world = access.world || null
+      const host = world ? `seo.${world}` : 'seo.vegvisr.org'
+
+      // Look up the caller's session token so seo-worker can verify World ownership via X-API-Token.
+      let apiToken = ''
+      if (env.vegvisr_org && actor.email) {
+        try {
+          const row = await env.vegvisr_org
+            .prepare('SELECT emailVerificationToken AS t FROM config WHERE lower(email) = ? LIMIT 1')
+            .bind(String(actor.email).trim().toLowerCase())
+            .first()
+          apiToken = row?.t || ''
+        } catch {
+          /* proceed without token; platform SEO pages do not require it */
+        }
+      }
+
+      const seoPayload = {
+        graphId,
+        slug,
+        title,
+        description,
+        ogImage,
+        keywords,
+        graphData,
+        createdByApp: 'vegvisr-mcp',
+        ...(world ? { host } : {}),
+      }
+
+      const seoFetcher = env.SEO_WORKER ? (u, init) => env.SEO_WORKER.fetch(u, init) : fetch
+      let seoRes
+      try {
+        seoRes = await seoFetcher('https://seo.vegvisr.org/generate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiToken ? { 'X-API-Token': apiToken } : {}),
+          },
+          body: JSON.stringify(seoPayload),
+        })
+      } catch (e) {
+        return err(gs.ERR.STORE_UNAVAILABLE, `Could not reach seo-worker: ${e.message}`)
+      }
+
+      const seoBody = await seoRes.json().catch(() => null)
+      if (!seoRes.ok || !seoBody?.success) {
+        return err(
+          gs.ERR.STORE_UNAVAILABLE,
+          seoBody?.error ? `SEO page not generated: ${seoBody.error}` : `seo-worker returned ${seoRes.status}`,
+        )
+      }
+
+      const seoUrl = seoBody.url || `https://${host}/graph/${slug}`
+      const current = await gs.currentVersion(env, graphId, actor)
+      const version = Number.isInteger(expectedVersion) ? expectedVersion : current
+
+      const updated = await gs.updateMetadata(env, {
+        graphId,
+        fields: {
+          seoSlug: slug,
+          seoDescription: description,
+          seoOgImage: ogImage,
+          seoKeywords: keywords,
+          publicationState: 'published',
+          publishedAt: meta.publishedAt || new Date().toISOString(),
+        },
+        expectedVersion: version,
+        actor,
+        allowPublicationState: true,
+      })
+      if (!updated.ok) return fromService(updated)
+
+      return ok(
+        {
+          success: true,
+          graphId,
+          slug,
+          seoUrl,
+          host,
+          world,
+          title,
+          description,
+          ogImage,
+          keywords,
+          publicationState: 'published',
+          newVersion: updated.newVersion,
+          editorUrl: updated.editorUrl,
+          viewerUrl: updated.viewerUrl,
+        },
+        `Published SEO page for graph ${graphId} ("${title}").\n` +
+          `SEO URL: ${seoUrl}\n` +
+          `Viewer: ${updated.viewerUrl}\n` +
+          `Version is now ${updated.newVersion}.`,
+      )
+    },
+  )
+
+  // ── unpublish_seo_page ────────────────────────────────────────────────────
+  //
+  // Superadmin-only mirror of publish_seo_page: deletes the static SEO page and
+  // graphId -> slug mapping from seo-worker KV, clears seoSlug on the graph so
+  // open list routes stop listing it, and sets publicationState = 'private'.
+  server.registerTool(
+    'unpublish_seo_page',
+    {
+      title: 'Unpublish a graph and remove its static SEO page (Superadmin)',
+      description:
+        'Remove a graph\'s static SEO page and graphId mapping from seo-worker KV (on ' +
+        'seo.vegvisr.org or seo.<world>), clear seoSlug on the graph metadata so open list ' +
+        'routes no longer list it, and set publicationState back to private in one step. ' +
+        'Set clearAllSeoMetadata to true to also clear seoDescription, seoOgImage, and ' +
+        'seoKeywords. Requires the graph:publish scope and the Superadmin role.',
+      inputSchema: {
+        graphId: z.string().min(1).describe('The graph whose SEO page and publication state should be removed.'),
+        clearAllSeoMetadata: z
+          .boolean()
+          .optional()
+          .describe('If true, also clears seoDescription, seoOgImage, and seoKeywords in addition to seoSlug. Defaults to false.'),
+        expectedVersion: z
+          .number()
+          .int()
+          .optional()
+          .describe('Optional concurrency guard. Omit it to use the graph\'s current version.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        graphId: z.string(),
+        removedSlug: z.string().nullable(),
+        deletedSlugs: z.array(z.string()),
+        host: z.string(),
+        world: z.string().nullable(),
+        publicationState: z.string(),
+        newVersion: z.number(),
+        editorUrl: z.string(),
+        viewerUrl: z.string(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ graphId, clearAllSeoMetadata = false, expectedVersion }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:publish')
+      if (scopeErr) return scopeErr
+
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      if (!actor.isSuperadmin) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, 'Unpublishing an SEO page from MCP is for the Superadmin only.')
+      }
+
+      const access = await gs.checkAccess(env, actor, graphId, 'write')
+      if (!access.ok) return fromService(access)
+
+      let meta = {}
+      try {
+        meta = JSON.parse(access.graph.data)?.metadata || {}
+      } catch {
+        /* unparseable JSON */
+      }
+      const previousSlug = typeof meta.seoSlug === 'string' && meta.seoSlug.trim() ? meta.seoSlug.trim().toLowerCase() : null
+      const world = access.world || null
+      const host = world ? `seo.${world}` : 'seo.vegvisr.org'
+
+      let apiToken = ''
+      if (env.vegvisr_org && actor.email) {
+        try {
+          const row = await env.vegvisr_org
+            .prepare('SELECT emailVerificationToken AS t FROM config WHERE lower(email) = ? LIMIT 1')
+            .bind(String(actor.email).trim().toLowerCase())
+            .first()
+          apiToken = row?.t || ''
+        } catch {
+          /* ignore lookup error */
+        }
+      }
+
+      const seoFetcher = env.SEO_WORKER ? (u, init) => env.SEO_WORKER.fetch(u, init) : fetch
+      let seoRes
+      try {
+        seoRes = await seoFetcher('https://seo.vegvisr.org/delete', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiToken ? { 'X-API-Token': apiToken } : {}),
+          },
+          body: JSON.stringify({
+            graphId,
+            ...(previousSlug ? { slug: previousSlug } : {}),
+            ...(world ? { host } : {}),
+          }),
+        })
+      } catch (e) {
+        return err(gs.ERR.STORE_UNAVAILABLE, `Could not reach seo-worker: ${e.message}`)
+      }
+
+      const seoBody = await seoRes.json().catch(() => null)
+      if (!seoRes.ok || !seoBody?.success) {
+        return err(
+          gs.ERR.STORE_UNAVAILABLE,
+          seoBody?.error ? `SEO page not removed: ${seoBody.error}` : `seo-worker returned ${seoRes.status}`,
+        )
+      }
+
+      const deletedSlugs = Array.isArray(seoBody.deletedSlugs) ? seoBody.deletedSlugs : []
+      const current = await gs.currentVersion(env, graphId, actor)
+      const version = Number.isInteger(expectedVersion) ? expectedVersion : current
+
+      const fields = {
+        seoSlug: null,
+        publicationState: 'private',
+        publishedAt: null,
+        unpublishedAt: new Date().toISOString(),
+        ...(clearAllSeoMetadata ? { seoDescription: null, seoOgImage: null, seoKeywords: null } : {}),
+      }
+      const updated = await gs.updateMetadata(env, {
+        graphId,
+        fields,
+        expectedVersion: version,
+        actor,
+        allowPublicationState: true,
+      })
+      if (!updated.ok) return fromService(updated)
+
+      return ok(
+        {
+          success: true,
+          graphId,
+          removedSlug: previousSlug,
+          deletedSlugs,
+          host,
+          world,
+          publicationState: 'private',
+          newVersion: updated.newVersion,
+          editorUrl: updated.editorUrl,
+          viewerUrl: updated.viewerUrl,
+        },
+        `Unpublished graph ${graphId} and removed its SEO page on ${host}` +
+          (deletedSlugs.length ? ` (deleted slug(s): ${deletedSlugs.join(', ')})` : '') +
+          `.\nGraph is now private with seoSlug cleared. Version is now ${updated.newVersion}.\nEditor: ${updated.editorUrl}`,
+      )
+    },
+  )
+
   // ── unpublish_graph ───────────────────────────────────────────────────────
   //
   // Added 2026-11-10: two internal NIBI graphs (a payment voucher and a draft protocol) were
@@ -7900,16 +8350,18 @@ ${result.warnings.join('\n')}` : ''),
       inputSchema: {
         recordingId: z.string().min(1).describe('From get_contact_logs or list_recordings, exactly as returned.'),
         graphId: z.string().optional().describe('Add the transcript node to this graph instead of creating a new one.'),
+        world: z.string().optional().describe('Store a new transcript graph in this World (e.g. "enkelendring.no") and return its editor.<world> viewer URL.'),
         language: z.string().optional().describe('ISO language code. Default "no" (Norwegian).'),
-        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']).optional().describe('Which speech model. Default "gpt-transcribe" (OpenAI gpt-transcribe, your own key). "openai" = whisper-1 (your own key; OpenAI ends it 26 Feb 2027). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
+        engine: z.enum(TRANSCRIBE_ENGINES).optional().describe('Which speech model. Default "gpt-transcribe" (OpenAI gpt-transcribe, your own key). "azure-eu-transcribe" = Azure EU gpt-4o-transcribe (Sweden Central, EUR Data Zone). "openai" = whisper-1 (your own key; OpenAI ends it 26 Feb 2027). "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
       },
       outputSchema: {
         success: z.boolean(),
         graphId: z.string(),
         nodeId: z.string(),
+        world: z.string().nullable().optional(),
         viewerUrl: z.string(),
         recordingId: z.string(),
-        engine: z.enum(['openai', 'gpt-transcribe', 'cloudflare']),
+        engine: z.enum(TRANSCRIBE_ENGINES),
         model: z.string(),
         seconds: z.number().describe('How long the transcription took.'),
         audioSeconds: z.number().describe('Length of the audio, when the engine reports it; 0 otherwise.'),
@@ -7926,7 +8378,7 @@ ${result.warnings.join('\n')}` : ''),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ recordingId, graphId, language, engine: askedEngine }) => {
+    async ({ recordingId, graphId, world, language, engine: askedEngine }) => {
       const { auth, env, props, picks } = getContext()
       // The person's own pick in the app (Transkripsjon) arrives on the connection, not in the
       // arguments, and wins over what the assistant sent (architect 2026-12-06).
@@ -7941,16 +8393,17 @@ ${result.warnings.join('\n')}` : ''),
       if (portfolioOnly && String(recordingId || '').trim().startsWith('contactlog:')) return requireScope(auth, 'contacts:read')
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, language, portfolioOnly, engine })
+      const r = await users.transcribeContactRecording(env, { actor, recordingId, graphId, world, language, portfolioOnly, engine })
       if (!r.ok) return fromService(r)
       const out = {
         success: true,
         graphId: String(r.graphId || ''),
         nodeId: String(r.nodeId || ''),
+        world: r.world ? String(r.world) : null,
         viewerUrl: String(r.viewerUrl || ''),
         recordingId: String(r.recordingId || recordingId),
         // An agent-worker from before 2026-12-06 names no engine: it only had OpenAI.
-        engine: ['openai', 'gpt-transcribe', 'cloudflare'].includes(r.engine) ? r.engine : 'openai',
+        engine: TRANSCRIBE_ENGINES.includes(r.engine) ? r.engine : 'openai',
         model: String(r.model || 'whisper-1'),
         seconds: Number(r.seconds) || 0,
         audioSeconds: Number(r.audioSeconds) || 0,
@@ -9358,6 +9811,8 @@ export const TOOL_NAMES = [
   'update_graph_metadata',
   'set_graph_password',
   'publish_graph',
+  'publish_seo_page',
+  'unpublish_seo_page',
   'unpublish_graph',
   'publish_html_node',
   'register_user',
