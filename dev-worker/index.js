@@ -7909,7 +7909,10 @@ const restHandler = {
             let bucketNote = null
             if (cfg.cf_r2_bucket) {
               try {
-                const or = await fetch(`https://api.cloudflare.com/client/v4/accounts/${cfg.cf_account_id}/r2/buckets/${cfg.cf_r2_bucket}/objects?prefix=audio/&per_page=1`, { headers: cfHeaders, signal: AbortSignal.timeout(6000) })
+                const r2Headers = /-eu$/i.test(String(cfg.cf_r2_bucket))
+                  ? { ...cfHeaders, 'cf-r2-jurisdiction': 'eu' }
+                  : cfHeaders
+                const or = await fetch(`https://api.cloudflare.com/client/v4/accounts/${cfg.cf_account_id}/r2/buckets/${cfg.cf_r2_bucket}/objects?prefix=audio/&per_page=1`, { headers: r2Headers, signal: AbortSignal.timeout(6000) })
                 const oj = await or.json().catch(() => null)
                 if (or.ok && oj && oj.success) {
                   objectCount = (oj.result || []).length

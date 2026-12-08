@@ -600,8 +600,13 @@ function computeSessionSummary(meetingId, sessionId, hostEmail, events, startedA
 // r2Copy (x-amz-copy-source, x-amz-metadata-directive) and the multipart
 // CreateMultipartUpload call (content-type + x-amz-meta-*). Header names are
 // lower-cased because SigV4 canonicalization requires it.
+function r2S3Host(accountId, bucket, jurisdiction = null) {
+  const j = (jurisdiction || (/-eu$/i.test(String(bucket || '')) ? 'eu' : '')).toLowerCase()
+  return j ? `${accountId}.${j}.r2.cloudflarestorage.com` : `${accountId}.r2.cloudflarestorage.com`
+}
+
 async function signR2Request(method, bucket, key, accessKeyId, secretKey, accountId, body = null, extraHeaders = null) {
-  const host = `${accountId}.r2.cloudflarestorage.com`
+  const host = r2S3Host(accountId, bucket)
   const url = `https://${host}/${bucket}${key ? '/' + key : ''}`
   const now = new Date()
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '')
@@ -691,7 +696,7 @@ async function r2Delete(bucket, key, accessKeyId, secretKey, accountId) {
 // Streaming PUT — uses S3 UNSIGNED-PAYLOAD so we don't have to buffer/hash the whole body
 // in Worker memory. Required for large files (Workers have ~128 MB memory limit).
 async function r2PutStream(bucket, key, stream, contentLength, contentType, metadata, accessKeyId, secretKey, accountId) {
-  const host = `${accountId}.r2.cloudflarestorage.com`
+  const host = r2S3Host(accountId, bucket)
   const url = `https://${host}/${bucket}/${key}`
   const now = new Date()
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '')
@@ -744,7 +749,7 @@ async function r2PutStream(bucket, key, stream, contentLength, contentType, meta
 // overrides (`response-content-disposition`) that let a browser download straight
 // from R2 with an attachment filename instead of streaming through the worker.
 async function r2PresignGet(bucket, key, accessKeyId, secretKey, accountId, expiresSec = 3600, extraQuery = null) {
-  const host = `${accountId}.r2.cloudflarestorage.com`
+  const host = r2S3Host(accountId, bucket)
   const now = new Date()
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '')
   const timeStr = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'
@@ -817,7 +822,7 @@ async function r2Copy(bucket, key, metadata, contentType, accessKeyId, secretKey
 // query (`?uploads=`, `?partNumber=&uploadId=`), so the query must be signed or R2
 // rejects the signature. Returns { url, headers } rather than performing the fetch.
 async function signR2RequestQS(method, bucket, key, queryString, accessKeyId, secretKey, accountId, body = null, extraHeaders = null) {
-  const host = `${accountId}.r2.cloudflarestorage.com`
+  const host = r2S3Host(accountId, bucket)
   const now = new Date()
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '')
   const timeStr = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'
@@ -900,7 +905,7 @@ async function r2AbortMultipartUpload(bucket, key, uploadId, accessKeyId, secret
 }
 
 async function r2List(bucket, prefix, accessKeyId, secretKey, accountId) {
-  const host = `${accountId}.r2.cloudflarestorage.com`
+  const host = r2S3Host(accountId, bucket)
   const now = new Date()
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '')
   const timeStr = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'
