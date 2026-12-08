@@ -361,7 +361,7 @@ async function decide(request, env, runId) {
  * (a transcription writes a second transcript graph — seen live 2026-11-10; an OpenAI image is a
  * second charge).
  */
-const NO_RETRY_TOOLS = new Set(['transcribe_contact_recording', 'generate_image_openai'])
+const NO_RETRY_TOOLS = new Set(['transcribe_contact_recording', 'generate_image_openai', 'dropbox_to_portfolio'])
 
 /** How many times a step is tried again when it throws: metadata.retries (0–3), default 1. */
 export function retryLimit(s) {

@@ -6537,7 +6537,7 @@ ${result.warnings.join('\n')}` : ''),
         'nothing is called or sent. With live: true the flow really runs, as you: read-only tool ' +
         'steps (list_my_graphs, get_graph, search_contacts …) run with the same tools and access as ' +
         'this chat; tool steps that only change your own graphs run too, without an approval: ' +
-        'transcribe_contact_recording, create_graph, add_node, add_nodes, update_node, add_edge, ' +
+        'transcribe_contact_recording, dropbox_to_portfolio, create_graph, add_node, add_nodes, update_node, add_edge, ' +
         'update_graph_metadata, create_calendar_event, reorder_nodes (expectedVersion from an ' +
         'earlier step, e.g. "{{bilde.result.newVersion}}"), and images — generate_node_image (free, ' +
         'fills a ![Header|…] or other image placeholder already in a node; the default for a header ' +
@@ -8474,6 +8474,54 @@ ${result.warnings.join('\n')}` : ''),
   )
 
   server.registerTool(
+    'dropbox_to_portfolio',
+    {
+      title: 'Copy an audio file from your connected Dropbox into your audio portfolio',
+      description:
+        'Copy ONE audio file from your connected Dropbox into YOUR OWN audio portfolio (VEGR.AI ' +
+        'recordings) — by Dropbox file id ("id:…") or path ("/Folder/file.m4a"). M4A, MP3, WAV, ' +
+        'WebM, FLAC, OGG or OPUS, up to 400 MB. Dropbox is only read; nothing there changes. Check ' +
+        'list_recordings first if the file may already be in the portfolio. Returns recordingId (for ' +
+        'transcribe_contact_recording) and audioUrl (for an audio node). Requires the graph:write scope.',
+      inputSchema: {
+        path: z.string().min(1).describe('Dropbox file id ("id:…") or path ("/Folder/file.m4a").'),
+        name: z.string().max(200).optional().describe('Name in the portfolio, with extension. Defaults to the Dropbox file name.'),
+        tags: z.array(z.string().max(60)).max(10).optional().describe('Tags to file it under.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        recordingId: z.string(),
+        name: z.string(),
+        fileName: z.string(),
+        dropboxPath: z.string(),
+        size: z.number().nullable(),
+        audioUrl: z.string().nullable(),
+      },
+      annotations: ADDITIVE_WRITE,
+    },
+    async ({ path, name, tags }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const r = await users.importRecordingFromDropbox(env, { actor, path, name, tags })
+      if (!r.ok) return fromService(r)
+      const out = {
+        success: true,
+        recordingId: String(r.recordingId || ''),
+        name: String(r.name || ''),
+        fileName: String(r.fileName || ''),
+        dropboxPath: String(r.dropboxPath || path),
+        size: typeof r.size === 'number' ? r.size : null,
+        audioUrl: r.audioUrl ? String(r.audioUrl) : null,
+      }
+      return ok(out, `Imported "${out.name}" from Dropbox into your audio portfolio — recordingId ${out.recordingId}.` +
+        (out.audioUrl ? ` Audio URL: ${out.audioUrl}` : ''))
+    },
+  )
+
+  server.registerTool(
     'set_user_groups',
     {
       title: 'Change which groups a person belongs to',
@@ -9837,6 +9885,7 @@ export const TOOL_NAMES = [
   'list_recordings',
   'transcribe_contact_recording',
   'import_recording_from_url',
+  'dropbox_to_portfolio',
   'realtime_list_rooms',
   'realtime_list_meetings',
   'realtime_list_recordings',
