@@ -2514,13 +2514,41 @@ const worker = {
         const rows = await env.vegvisr_org
           .prepare('SELECT email, user_id, Role, Systemowner, display_name FROM config ORDER BY Systemowner DESC, Role DESC, email ASC')
           .all()
-        const users = (rows.results || []).map(r => ({
-          email: r.email,
-          userId: r.user_id,
-          role: r.Role,
-          displayName: r.display_name || null,
-          isSystemOwner: r.Systemowner === 1,
-        }))
+        const worldMap = new Map()
+        try {
+          const wfRows = await env.vegvisr_org
+            .prepare('SELECT domain, founder_email, account_holder_email FROM world_founders ORDER BY domain ASC')
+            .all()
+          for (const w of wfRows.results || []) {
+            const dom = String(w.domain || '').trim().toLowerCase()
+            if (!dom) continue
+            for (const em of [w.founder_email, w.account_holder_email]) {
+              const key = String(em || '').trim().toLowerCase()
+              if (!key) continue
+              if (!worldMap.has(key)) worldMap.set(key, new Set())
+              worldMap.get(key).add(dom)
+            }
+          }
+        } catch (wfErr) {
+          console.error('world_founders lookup failed:', wfErr)
+        }
+        const onlyWorlds = url.searchParams.get('worlds') === '1'
+        let users = (rows.results || []).map(r => {
+          const worlds = [...(worldMap.get(String(r.email || '').trim().toLowerCase()) || [])]
+          return {
+            email: r.email,
+            userId: r.user_id,
+            role: r.Role,
+            displayName: r.display_name || null,
+            isSystemOwner: r.Systemowner === 1,
+            worlds,
+          }
+        })
+        if (onlyWorlds) {
+          users = users
+            .filter(u => u.worlds.length > 0)
+            .sort((a, b) => a.worlds[0].localeCompare(b.worlds[0]) || a.email.localeCompare(b.email))
+        }
         return createResponse(JSON.stringify({ success: true, users, total: users.length }))
       } catch (e) {
         console.error('Error in /realtime/admin/users:', e)
