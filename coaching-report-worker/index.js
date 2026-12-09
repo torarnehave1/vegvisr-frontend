@@ -4,10 +4,14 @@
  * CORS proxy in front of the Enkel endring CMS (sms.heinekolltveit.com/api.php).
  * The CMS sends no CORS headers, so the browser cannot call it directly. This
  * worker adds CORS, keeps the shared `secret` server-side (VEGVISR_SECRET), and
- * exposes two routes on api.vegvisr.org:
+ * exposes these routes on api.vegvisr.org:
  *
  *   GET  /coaching/samtaler[?status=Planlagt]   -> vegvisr_hent_samtaler
  *   POST /coaching/rapport   (JSON or form body) -> vegvisr_send_rapport
+ *   GET  /coaching/undervisere                   -> vegvisr_hent_undervisere        (2026-12-09)
+ *   POST /coaching/endre-deltaker (JSON body)    -> vegvisr_endre_deltaker          (2026-12-09)
+ *        "Endre deltaker": pause, utvid, bytt, forskning, velkomst, avmeld. LIVE WRITES: forskning and
+ *        velkomst e-mail the participant, avmeld unsubscribes. Only the documented fields are forwarded.
  *
  * Separate worker — does NOT touch the user's sms-worker.
  *
@@ -25,6 +29,9 @@ const CMS_BASE = 'https://sms.heinekolltveit.com/api.php';
 const UPSTREAM_HEADERS = {
   'User-Agent': 'Vegvisr-Contacts/1.0',
 };
+
+const ENDRE_HVA = ['pause', 'utvid', 'bytt', 'forskning', 'velkomst', 'avmeld'];
+const ENDRE_FIELDS = ['deltaker_id', 'hva', 'begrunnelse', 'fra', 'til', 'sluttdato', 'underviser_id', 'avklart'];
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -126,6 +133,41 @@ export default {
           params = new URLSearchParams(await request.text());
         }
 
+        const res = await fetch(target.toString(), {
+          method: 'POST',
+          headers: { ...UPSTREAM_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        return passthrough(await res.text(), res.status);
+      }
+
+      // GET /coaching/undervisere -> vegvisr_hent_undervisere
+      if (path === 'undervisere' && request.method === 'GET') {
+        const target = new URL(CMS_BASE);
+        target.searchParams.set('handling', 'vegvisr_hent_undervisere');
+        target.searchParams.set('secret', env.VEGVISR_SECRET);
+        const res = await fetch(target.toString(), { method: 'GET', headers: UPSTREAM_HEADERS });
+        return passthrough(await res.text(), res.status);
+      }
+
+      // POST /coaching/endre-deltaker -> vegvisr_endre_deltaker
+      if (path === 'endre-deltaker' && request.method === 'POST') {
+        const data = await request.json().catch(() => null);
+        if (!data || typeof data !== 'object') return json({ feil: 'Ugyldig JSON-body' }, 400);
+        if (!ENDRE_HVA.includes(String(data.hva))) {
+          return json({ feil: 'Ugyldig hva — gyldige verdier: ' + ENDRE_HVA.join(', ') }, 400);
+        }
+        if (!/^\d+$/.test(String(data.deltaker_id ?? ''))) return json({ feil: 'deltaker_id må være et heltall' }, 400);
+
+        // Forward only the documented fields; never let the caller set handling/secret.
+        const params = new URLSearchParams();
+        for (const k of ENDRE_FIELDS) {
+          const v = data[k];
+          if (v !== null && v !== undefined && String(v) !== '') params.set(k, String(v));
+        }
+        const target = new URL(CMS_BASE);
+        target.searchParams.set('handling', 'vegvisr_endre_deltaker');
+        target.searchParams.set('secret', env.VEGVISR_SECRET);
         const res = await fetch(target.toString(), {
           method: 'POST',
           headers: { ...UPSTREAM_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded' },
