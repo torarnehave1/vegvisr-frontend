@@ -2803,6 +2803,7 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
         COALESCE(j ->> '$.metadata.title', title, '') AS title,
         COALESCE(j ->> '$.metadata.metaArea', '') AS meta_area,
         COALESCE(j ->> '$.metadata.publicationState', 'private') AS publication_state,
+        COALESCE(j ->> '$.metadata.seoSlug', '') AS seo_slug,
         COALESCE(json_array_length(j, '$.nodes'), 0) AS node_count,
         COALESCE(CAST(j ->> '$.metadata.version' AS INTEGER), 0) AS version,
         (SELECT json_group_array(DISTINCT t)
@@ -2867,6 +2868,7 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     title: r.title || null,
     metaArea: r.meta_area || null,
     publicationState: r.publication_state || 'private',
+    seoSlug: typeof r.seo_slug === 'string' && r.seo_slug.trim() ? r.seo_slug.trim() : null,
     nodeCount: r.node_count ?? 0,
     // The graph's version number as the graph itself carries it (metadata.version), read in the
     // same pass as the other fields (2026-11-18: a map lights graphs up by version, and one history
