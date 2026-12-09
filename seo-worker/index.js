@@ -19,14 +19,14 @@
 const PLATFORM_SEO_HOST = 'seo.vegvisr.org'
 const WORLD_PUBLISH_SECRET_PREFIX = 'world-publish-secret:'
 
-async function worldSupportsLocalSeo(worldHost) {
+async function worldSeoMode(worldHost) {
   try {
     const res = await fetch(`https://${worldHost}/health`, { headers: { Accept: 'application/json' } })
-    if (!res.ok) return false
+    if (!res.ok) return null
     const data = await res.json().catch(() => null)
-    return Boolean(data && data.store === 'world-kv')
+    return data && typeof data.store === 'string' ? data.store : null
   } catch {
-    return false
+    return null
   }
 }
 
@@ -143,14 +143,48 @@ export default {
       return handleAlbumPage(request, env, url, corsHeaders)
     }
 
+    // Route: robots.txt & sitemap.xml for dedicated World-owned seo-worker
+    if (pathname === '/robots.txt' && request.method === 'GET') {
+      const host = env.WORLD_DOMAIN ? `seo.${env.WORLD_DOMAIN}` : url.hostname
+      return new Response(
+        `User-agent: *\nAllow: /\nSitemap: https://${host}/sitemap.xml\n`,
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' } }
+      )
+    }
+
+    if (pathname === '/sitemap.xml' && request.method === 'GET' && env.SEO_PAGES) {
+      const host = env.WORLD_DOMAIN ? `seo.${env.WORLD_DOMAIN}` : servedWorldHost(request, url)
+      const prefix = host ? `host:${host}:graph:` : 'graph:'
+      const locHost = host || PLATFORM_SEO_HOST
+      const listed = await env.SEO_PAGES.list({ prefix })
+      const urls = []
+      for (const k of listed.keys || []) {
+        const s = k.name.slice(prefix.length)
+        if (!s) continue
+        urls.push(`  <url><loc>https://${locHost}/graph/${s}</loc></url>`)
+      }
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`
+      return new Response(xml, {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=600' },
+      })
+    }
+
     // Route: Health check
     if (pathname === '/health') {
-      return new Response(JSON.stringify({ status: 'ok', service: 'seo-worker' }), {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json',
-        },
-      })
+      return new Response(
+        JSON.stringify(
+          env.WORLD_DOMAIN
+            ? { status: 'ok', service: 'seo-worker', world: env.WORLD_DOMAIN, store: 'world-seo-worker' }
+            : { status: 'ok', service: 'seo-worker' }
+        ),
+        {
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'application/json',
+          },
+        }
+      )
     }
 
     // 404 for unknown routes
@@ -263,6 +297,27 @@ async function handleGenerate(request, env, corsHeaders) {
         }
       : {}
 
+    // World-owned SEO: if this is the platform seo-worker (no env.WORLD_DOMAIN), delegate to the
+    // World's own seo-worker (store === 'world-seo-worker') or brand-proxy KV (store === 'world-kv')
+    // and never store the World's page in the platform SEO_PAGES KV.
+    const worldMode = !env.WORLD_DOMAIN && worldHost ? await worldSeoMode(worldHost) : null
+    if (worldMode === 'world-seo-worker') {
+      const token = request.headers.get('X-API-Token') || ''
+      const fwdRes = await fetch(`https://${worldHost}/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-API-Token': token } : {}),
+        },
+        body: JSON.stringify(data),
+      })
+      const fwdBody = await fwdRes.text()
+      return new Response(fwdBody, {
+        status: fwdRes.status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
     // Generate the static HTML with dynamic origin domain
     const html = generateStaticHTML({
       graphId,
@@ -276,10 +331,7 @@ async function handleGenerate(request, env, corsHeaders) {
       ...worldPage,
     })
 
-    // World-owned SEO: when the World's brand-proxy supports local KV storage (store === 'world-kv'),
-    // publish directly to https://<worldHost>/__seo/publish and do NOT store the World's page in the
-    // platform SEO_PAGES KV.
-    if (worldHost && (await worldSupportsLocalSeo(worldHost))) {
+    if (worldMode === 'world-kv') {
       const secret = await getWorldPublishSecret(env, world)
       if (!secret) {
         return new Response(
@@ -510,7 +562,23 @@ async function handleDelete(request, env, corsHeaders) {
     }
 
     const deletedSlugs = []
-    if (worldHost && (await worldSupportsLocalSeo(worldHost))) {
+    const delWorldMode = !env.WORLD_DOMAIN && worldHost ? await worldSeoMode(worldHost) : null
+    if (delWorldMode === 'world-seo-worker') {
+      const fwdRes = await fetch(`https://${worldHost}/delete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Token': token,
+        },
+        body: JSON.stringify(body),
+      })
+      const fwdBody = await fwdRes.text()
+      return new Response(fwdBody, {
+        status: fwdRes.status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+    if (delWorldMode === 'world-kv') {
       const secret = await getWorldPublishSecret(env, world)
       if (!secret) {
         return new Response(
