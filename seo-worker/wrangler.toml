@@ -23,6 +23,10 @@ id = "e1d1272f61a746adb0522746319768e5"
 binding = "PHOTO_ALBUMS"
 id = "baaee7b2eac9483990ab74df37547e86"
 
+[[kv_namespaces]]
+binding = "WORLD_TEMPLATES"
+id = "4c0210ec2a3343d19ae47e38078f5263"
+
 # Live graph for /graph/<slug>/raw: a public-URL fetch to knowledge.vegvisr.org from this worker gives 522.
 [[services]]
 binding = "KG_WORKER"

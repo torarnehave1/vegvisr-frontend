@@ -17,6 +17,49 @@
 // Its pages live under their own KV keys, so a World's slugs never collide with the platform's or
 // another World's, and every URL in the page (canonical, og:url) names the World's host.
 const PLATFORM_SEO_HOST = 'seo.vegvisr.org'
+const WORLD_PUBLISH_SECRET_PREFIX = 'world-publish-secret:'
+
+async function worldSupportsLocalSeo(worldHost) {
+  try {
+    const res = await fetch(`https://${worldHost}/health`, { headers: { Accept: 'application/json' } })
+    if (!res.ok) return false
+    const data = await res.json().catch(() => null)
+    return Boolean(data && data.store === 'world-kv')
+  } catch {
+    return false
+  }
+}
+
+async function getWorldPublishSecret(env, world) {
+  const normalized = String(world || '').trim().toLowerCase()
+  if (env.WORLD_TEMPLATES && normalized) {
+    const secret = await env.WORLD_TEMPLATES.get(WORLD_PUBLISH_SECRET_PREFIX + normalized)
+    if (secret) return secret
+  }
+  return env.HTML_PUBLISH_SECRET || null
+}
+
+async function signWorldPublishToken(hostname, secret) {
+  const toB64Url = (bytes) =>
+    btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  const enc = new TextEncoder()
+  const header = toB64Url(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })))
+  const payload = toB64Url(
+    enc.encode(
+      JSON.stringify({
+        uid: 'seo-worker',
+        appId: 'seo-worker',
+        hostname,
+        scope: ['save', 'delete'],
+        exp: Math.floor(Date.now() / 1000) + 300,
+      })
+    )
+  )
+  const data = `${header}.${payload}`
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(data)))
+  return `${data}.${toB64Url(sig)}`
+}
 
 function worldSeoHost(host) {
   const h = String(host || '').trim().toLowerCase()
@@ -233,6 +276,84 @@ async function handleGenerate(request, env, corsHeaders) {
       ...worldPage,
     })
 
+    // World-owned SEO: when the World's brand-proxy supports local KV storage (store === 'world-kv'),
+    // publish directly to https://<worldHost>/__seo/publish and do NOT store the World's page in the
+    // platform SEO_PAGES KV.
+    if (worldHost && (await worldSupportsLocalSeo(worldHost))) {
+      const secret = await getWorldPublishSecret(env, world)
+      if (!secret) {
+        return new Response(
+          JSON.stringify({ error: `No publish secret configured for World ${world}.` }),
+          { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+      const pubToken = await signWorldPublishToken(worldHost, secret)
+      const pubRes = await fetch(`https://${worldHost}/__seo/publish`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Publish-Token': pubToken,
+        },
+        body: JSON.stringify({
+          hostname: worldHost,
+          graphId,
+          slug,
+          title,
+          description,
+          ogImage,
+          keywords,
+          html,
+          viewUrl: worldPage.viewUrl,
+          canonicalUrl: worldPage.canonicalUrl,
+        }),
+      })
+      const pubBody = await pubRes.json().catch(() => null)
+      if (!pubRes.ok || !pubBody?.ok) {
+        return new Response(
+          JSON.stringify({
+            error: `World SEO publish failed on ${worldHost} (${pubRes.status}): ${pubBody?.error || 'unknown error'}`,
+          }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+
+      // If this graph previously had a page on the platform host, redirect it to the World's page.
+      if (env.SEO_PAGES) {
+        try {
+          const platformSlug = await env.SEO_PAGES.get(mappingKey(null, graphId))
+          if (platformSlug) {
+            const old = JSON.parse((await env.SEO_PAGES.get(pageKey(null, platformSlug))) || 'null')
+            if (old && old.graphId === graphId) {
+              await env.SEO_PAGES.put(
+                pageKey(null, platformSlug),
+                JSON.stringify({
+                  graphId,
+                  slug: platformSlug,
+                  title,
+                  description,
+                  ogImage,
+                  redirectToUrl: worldPage.canonicalUrl,
+                  movedAt: new Date().toISOString(),
+                })
+              )
+            }
+          }
+        } catch (e) {
+          console.error('Platform redirect update failed:', e)
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          url: worldPage.canonicalUrl,
+          slug,
+          store: 'world-kv',
+        }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
     // Store in KV (if env.SEO_PAGES is configured)
     console.log('Checking KV binding:', !!env.SEO_PAGES)
     if (env.SEO_PAGES) {
@@ -389,6 +510,26 @@ async function handleDelete(request, env, corsHeaders) {
     }
 
     const deletedSlugs = []
+    if (worldHost && (await worldSupportsLocalSeo(worldHost))) {
+      const secret = await getWorldPublishSecret(env, world)
+      if (!secret) {
+        return new Response(
+          JSON.stringify({ error: `No publish secret configured for World ${world}.` }),
+          { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+      }
+      const pubToken = await signWorldPublishToken(worldHost, secret)
+      const unpubRes = await fetch(`https://${worldHost}/__seo/unpublish`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Publish-Token': pubToken,
+        },
+        body: JSON.stringify({ hostname: worldHost, graphId, slug: requestedSlug || '' }),
+      })
+      const unpubBody = await unpubRes.json().catch(() => null)
+      if (unpubRes.ok && unpubBody?.slug) deletedSlugs.push(unpubBody.slug)
+    }
     if (env.SEO_PAGES) {
       const mappedSlug = await env.SEO_PAGES.get(mappingKey(worldHost, graphId))
       const slugs = new Set([mappedSlug, requestedSlug].filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim().toLowerCase()))
