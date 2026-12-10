@@ -4629,12 +4629,33 @@ const worker = {
         const result = await env.vegvisr_org
           .prepare('SELECT id, slug, meeting_id, owner_email, allowed_emails, active, created_at, scheduled_start_at FROM custom_room_slugs WHERE owner_email = ? AND active = 1 ORDER BY created_at DESC')
           .bind(user.email).all()
-        const slugs = result.results.map(row => ({
+        const rawSlugs = result.results.map(row => ({
+          row,
+          allowedEmails: JSON.parse(row.allowed_emails),
+        }))
+        const emails = [...new Set(rawSlugs.flatMap(x => x.allowedEmails).map(e => String(e).trim().toLowerCase()).filter(Boolean))]
+        const nameByEmail = new Map()
+        if (emails.length) {
+          try {
+            const placeholders = emails.map(() => '?').join(', ')
+            const q = await env.vegvisr_org
+              .prepare(`SELECT LOWER(email) AS email, json_extract(data, '$.profile.name') AS name FROM config WHERE LOWER(email) IN (${placeholders})`)
+              .bind(...emails)
+              .all()
+            for (const r of q?.results || []) {
+              if (r?.email && r?.name) nameByEmail.set(String(r.email).toLowerCase(), String(r.name))
+            }
+          } catch {
+            /* proceed with email-only if config lookup fails */
+          }
+        }
+        const slugs = rawSlugs.map(({ row, allowedEmails }) => ({
           id: row.id,
           slug: row.slug,
           meetingId: row.meeting_id,
           ownerEmail: row.owner_email,
-          allowedEmails: JSON.parse(row.allowed_emails),
+          allowedEmails,
+          allowedUsers: allowedEmails.map(email => ({ email, name: nameByEmail.get(String(email).trim().toLowerCase()) || null })),
           active: row.active === 1,
           createdAt: row.created_at,
           scheduledStartAt: row.scheduled_start_at,
