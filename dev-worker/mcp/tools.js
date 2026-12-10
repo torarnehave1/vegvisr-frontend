@@ -7598,11 +7598,13 @@ ${result.warnings.join('\n')}` : ''),
       title: 'List my invitation slugs (Vegvisr Realtime)',
       description:
         'Your active custom room addresses in Vegvisr Realtime — short links like ' +
-        'realtime.vegvisr.org/momentum that lead approved people into one of your rooms. Each ' +
-        'slug has its url, the meetingId of the room it opens (see realtime_list_rooms), ' +
-        'allowedEmails (who may enter through it) and scheduledStartAt (UTC) when a meeting time ' +
-        'is set. Available to Admin and Superadmin accounts, as in the app. Requires the ' +
-        'contacts:read scope.',
+        'realtime.vegvisr.org/momentum. Every slug has two separate mechanisms: (1) the bare ' +
+        'slug URL is a permanent, time-neutral room link that anyone in allowedEmails can join ' +
+        'at any time after logging in, regardless of scheduledStartAt; (2) scheduledStartAt (UTC) ' +
+        'is an optional meeting time used only to generate separate time-windowed ?t= guest ' +
+        'share links (realtime_share_slug). Each slug also has the meetingId of the room it ' +
+        'opens (see realtime_list_rooms). Available to Admin and Superadmin accounts, as in the ' +
+        'app. Requires the contacts:read scope.',
       inputSchema: {},
       outputSchema: {
         success: z.boolean(),
@@ -7628,8 +7630,8 @@ ${result.warnings.join('\n')}` : ''),
       const r = await realtime.listSlugs(env, { actor })
       if (!r.ok) return fromService(r)
       const lines = r.slugs.map((s) =>
-        `• ${s.url} → meetingId ${s.meetingId} · ${s.allowedEmails.length} allowed` +
-        (s.scheduledStartAt ? ` · meeting ${s.scheduledStartAt.replace('T', ' ').slice(0, 16)} UTC` : ''))
+        `• ${s.url} → meetingId ${s.meetingId} · ${s.allowedEmails.length} allowed (time-neutral for allowedEmails)` +
+        (s.scheduledStartAt ? ` · scheduled ${s.scheduledStartAt.replace('T', ' ').slice(0, 16)} UTC (for ?t= share links)` : ''))
       return ok({ success: true, total: r.slugs.length, slugs: r.slugs },
         [r.slugs.length ? `${r.slugs.length} active slug${r.slugs.length === 1 ? '' : 's'}:` : 'No active slugs.', ...lines].join('\n'))
     },
@@ -8036,6 +8038,8 @@ ${result.warnings.join('\n')}` : ''),
       title: 'Change an invitation address (Vegvisr Realtime)',
       description:
         'Change ONE of your own slugs: who may enter, the meeting time, or which room it opens. ' +
+        'The bare slug URL itself stays permanent and time-neutral for allowedEmails; ' +
+        'scheduledStartAt only sets the meeting time used when making ?t= guest share links. ' +
         'slugId is the id from realtime_list_slugs, not the slug text. Use addEmails and ' +
         'removeEmails to change the list — allowedEmails REPLACES the whole list and removes ' +
         'everyone not in it, so use it only when the user gives the complete list. ' +
@@ -8072,9 +8076,10 @@ ${result.warnings.join('\n')}` : ''),
     {
       title: 'Make a share link for an invitation address (Vegvisr Realtime)',
       description:
-        'Make a share link for ONE of your own slugs. ANYONE holding the link enters the ' +
-        'meeting without logging in and without being on the allowlist — from one hour before ' +
-        'to one hour after the slug\'s meeting time (validFrom / validUntil, UTC). The slug must ' +
+        'Make a time-windowed ?t= guest share link for ONE of your own slugs (the bare slug ' +
+        'URL itself remains time-neutral for registered allowedEmails). ANYONE holding the ?t= ' +
+        'link enters the meeting without logging in and without being on the allowlist — from ' +
+        'one hour before to one hour after the slug\'s meeting time (validFrom / validUntil, UTC). The slug must ' +
         'have a meeting time; set it with realtime_update_slug. Every call makes ANOTHER link ' +
         'and the earlier ones stay valid, so call it once and reuse the link ' +
         '(realtime_list_share_links shows the ones that exist). A link is withdrawn with ' +
