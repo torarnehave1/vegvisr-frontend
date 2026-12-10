@@ -6777,6 +6777,122 @@ ${result.warnings.join('\n')}` : ''),
   )
 
   server.registerTool(
+    'list_agents',
+    {
+      title: 'List Agent Builder agents',
+      description:
+        'List agents created in Agent Builder (name, id, description, model, active status). ' +
+        'Requires the graph:read scope.',
+      inputSchema: {},
+      outputSchema: {
+        success: z.boolean(),
+        count: z.number(),
+        agents: z.array(z.object({
+          id: z.string(),
+          name: z.string(),
+          description: z.string().optional(),
+          avatar_url: z.string().optional(),
+          model: z.string().optional(),
+          is_active: z.union([z.number(), z.boolean()]).optional(),
+        })),
+      },
+      annotations: READ_ONLY,
+    },
+    async () => {
+      const { auth, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      let res
+      try {
+        res = await fetch('https://agent.vegvisr.org/agents', { method: 'GET' })
+      } catch (e) {
+        return err(gs.ERR.STORE_UNAVAILABLE, `Could not reach agent-worker: ${e.message}`)
+      }
+      if (!res.ok) return err(gs.ERR.STORE_UNAVAILABLE, `agent-worker returned HTTP ${res.status}.`)
+      const data = await res.json().catch(() => ({}))
+      const agents = Array.isArray(data?.agents) ? data.agents : []
+      const lines = agents.map((a) => `• ${a.name} (${a.id}) — ${a.model || 'default'}${a.description ? `: ${a.description}` : ''}`)
+      return ok({ success: true, count: agents.length, agents }, `Found ${agents.length} agent(s):\n${lines.join('\n')}`)
+    },
+  )
+
+  server.registerTool(
+    'create_agent',
+    {
+      title: 'Create an Agent Builder agent',
+      description:
+        'Create a new agent in Agent Builder (appears in Agent Builder and VEGR.AI Chat Agents). ' +
+        'Requires the graph:write scope.',
+      inputSchema: {
+        name: z.string().min(1).describe('Display name of the agent.'),
+        description: z.string().optional().describe('Short description of what the agent does.'),
+        model: z.string().optional().describe('Model ID (defaults to claude-haiku-4-5-20251001).'),
+        system_prompt: z.string().optional().describe('System prompt / instructions for the agent.'),
+        avatar_url: z.string().optional().describe('Optional avatar image URL.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        agent: z.object({
+          id: z.string(),
+          name: z.string(),
+          description: z.string().optional(),
+          avatar_url: z.string().optional(),
+          model: z.string().optional(),
+        }),
+      },
+      annotations: ADDITIVE_WRITE,
+    },
+    async ({ name, description, model, system_prompt, avatar_url }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      let apiToken = ''
+      if (env.vegvisr_org && actor.email) {
+        try {
+          const row = await env.vegvisr_org
+            .prepare('SELECT emailVerificationToken AS t FROM config WHERE lower(email) = ? LIMIT 1')
+            .bind(String(actor.email).trim().toLowerCase())
+            .first()
+          apiToken = row?.t || ''
+        } catch {
+          /* proceed without token */
+        }
+      }
+      const payload = {
+        name: name.trim(),
+        ...(description !== undefined ? { description: description.trim() } : {}),
+        ...(model ? { model: model.trim() } : {}),
+        ...(system_prompt !== undefined ? { system_prompt: system_prompt.trim() } : {}),
+        ...(avatar_url ? { avatar_url: avatar_url.trim() } : {}),
+      }
+      let res
+      try {
+        res = await fetch('https://agent.vegvisr.org/agents', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiToken ? { 'X-API-Token': apiToken } : {}),
+          },
+          body: JSON.stringify(payload),
+        })
+      } catch (e) {
+        return err(gs.ERR.STORE_UNAVAILABLE, `Could not reach agent-worker: ${e.message}`)
+      }
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) return err(gs.ERR.INVALID_INPUT, body?.error || `agent-worker returned HTTP ${res.status}.`)
+      const agent = body?.agent || body
+      return ok(
+        { success: true, agent },
+        `Created agent "${agent.name || name}" (${agent.id || 'created'}).`,
+      )
+    },
+  )
+
+  server.registerTool(
     'decide_flow_approval',
     {
       title: 'Approve or reject a waiting VEGR Flow step',
@@ -9937,4 +10053,6 @@ export const TOOL_NAMES = [
   'list_node_types',
   'get_node_types',
   'save_node_template',
+  'list_agents',
+  'create_agent',
 ]
