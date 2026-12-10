@@ -238,7 +238,7 @@ test('listSlugs builds the slug address; a non-admin refusal is FORBIDDEN_GRAPH'
     { id: 's1', slug: 'stillerom', meetingId: 'p-1', ownerEmail: 'alice@example.com', allowedEmails: ['m@example.com'], active: true, createdAt: '2026-10-17T09:21:54.594Z', scheduledStartAt: '2026-10-22T10:00:00.000Z' },
   ] }] })
   const r = await rt.listSlugs(env, { actor: ALICE })
-  assert.deepEqual(r.slugs, [{ id: 's1', slug: 'stillerom', url: 'https://realtime.vegvisr.org/stillerom', meetingId: 'p-1', allowedEmails: ['m@example.com'], scheduledStartAt: '2026-10-22T10:00:00.000Z', createdAt: '2026-10-17T09:21:54.594Z' }])
+  assert.deepEqual(r.slugs, [{ id: 's1', slug: 'stillerom', url: 'https://realtime.vegvisr.org/stillerom', meetingId: 'p-1', allowedEmails: ['m@example.com'], allowedUsers: [{ email: 'm@example.com', name: null }], scheduledStartAt: '2026-10-22T10:00:00.000Z', createdAt: '2026-10-17T09:21:54.594Z' }])
 
   const denied = world2({ '/realtime/slugs': [403, { success: false, error: 'Forbidden: Admin or Superadmin role required' }] })
   const d = await rt.listSlugs(denied.env, { actor: ALICE })

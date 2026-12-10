@@ -7615,6 +7615,7 @@ ${result.warnings.join('\n')}` : ''),
           url: z.string(),
           meetingId: z.string(),
           allowedEmails: z.array(z.string()),
+          allowedUsers: z.array(z.object({ email: z.string(), name: z.string().nullable() })).optional(),
           scheduledStartAt: z.string().nullable(),
           createdAt: z.string().nullable(),
         })),
@@ -7629,9 +7630,16 @@ ${result.warnings.join('\n')}` : ''),
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
       const r = await realtime.listSlugs(env, { actor })
       if (!r.ok) return fromService(r)
-      const lines = r.slugs.map((s) =>
-        `• ${s.url} → meetingId ${s.meetingId} · ${s.allowedEmails.length} allowed (time-neutral for allowedEmails)` +
-        (s.scheduledStartAt ? ` · scheduled ${s.scheduledStartAt.replace('T', ' ').slice(0, 16)} UTC (for ?t= share links)` : ''))
+      const lines = r.slugs.map((s) => {
+        const people = (s.allowedUsers || s.allowedEmails.map((email) => ({ email, name: null })))
+          .map((u) => (u.name ? `${u.name} <${u.email}>` : u.email))
+          .join(', ')
+        return (
+          `• ${s.url} → meetingId ${s.meetingId} · ${s.allowedEmails.length} allowed (time-neutral for allowedEmails)` +
+          (s.scheduledStartAt ? ` · scheduled ${s.scheduledStartAt.replace('T', ' ').slice(0, 16)} UTC (for ?t= share links)` : '') +
+          (people ? `\n  allowed: ${people}` : '')
+        )
+      })
       return ok({ success: true, total: r.slugs.length, slugs: r.slugs },
         [r.slugs.length ? `${r.slugs.length} active slug${r.slugs.length === 1 ? '' : 's'}:` : 'No active slugs.', ...lines].join('\n'))
     },

@@ -330,15 +330,36 @@ export async function listSlugs(env, { actor }) {
   if (t.error) return t.error
   const r = await callRealtime(env, t.token, '/realtime/slugs')
   if (!r.ok) return r
-  const slugs = (Array.isArray(r.data.slugs) ? r.data.slugs : []).filter((s) => s?.slug).map((s) => ({
-    id: String(s.id || ''),
-    slug: String(s.slug),
-    url: `${REALTIME_APP_ORIGIN}/${encodeURIComponent(String(s.slug))}`,
-    meetingId: String(s.meetingId || ''),
-    allowedEmails: Array.isArray(s.allowedEmails) ? s.allowedEmails.map(String) : [],
-    scheduledStartAt: s.scheduledStartAt ? String(s.scheduledStartAt) : null,
-    createdAt: s.createdAt ? String(s.createdAt) : null,
-  }))
+  const raw = (Array.isArray(r.data.slugs) ? r.data.slugs : []).filter((s) => s?.slug)
+  const emails = [...new Set(raw.flatMap((s) => (Array.isArray(s.allowedEmails) ? s.allowedEmails : [])).map((e) => String(e).trim().toLowerCase()).filter(Boolean))]
+  const nameByEmail = new Map()
+  if (env?.vegvisr_org && emails.length) {
+    try {
+      const placeholders = emails.map(() => '?').join(', ')
+      const q = await env.vegvisr_org
+        .prepare(`SELECT LOWER(email) AS email, json_extract(data, '$.profile.name') AS name FROM config WHERE LOWER(email) IN (${placeholders})`)
+        .bind(...emails)
+        .all()
+      for (const row of q?.results || []) {
+        if (row?.email && row?.name) nameByEmail.set(String(row.email).toLowerCase(), String(row.name))
+      }
+    } catch {
+      /* proceed with email-only if config is unavailable */
+    }
+  }
+  const slugs = raw.map((s) => {
+    const allowedEmails = Array.isArray(s.allowedEmails) ? s.allowedEmails.map(String) : []
+    return {
+      id: String(s.id || ''),
+      slug: String(s.slug),
+      url: `${REALTIME_APP_ORIGIN}/${encodeURIComponent(String(s.slug))}`,
+      meetingId: String(s.meetingId || ''),
+      allowedEmails,
+      allowedUsers: allowedEmails.map((email) => ({ email, name: nameByEmail.get(email.trim().toLowerCase()) || null })),
+      scheduledStartAt: s.scheduledStartAt ? String(s.scheduledStartAt) : null,
+      createdAt: s.createdAt ? String(s.createdAt) : null,
+    }
+  })
   return { ok: true, slugs }
 }
 
