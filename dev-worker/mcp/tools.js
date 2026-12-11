@@ -646,6 +646,130 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
     },
   )
 
+  // ── grant_world_access / list_world_grants / revoke_world_grant ────────────
+  // Granular World Sharing (locked 2026-12-11): single graph, graph_set, dynamic meta_area, or
+  // full World delegation to a named Superadmin (default 30-day expiry, audio blocked by default).
+  const GRANT_ROW = z.object({
+    id: z.string(),
+    sourceWorld: z.string(),
+    scopeType: z.enum(['graph', 'graph_set', 'meta_area', 'world']),
+    scopeValue: z.string(),
+    granteeType: z.enum(['world', 'user']),
+    granteeId: z.string(),
+    permission: z.enum(['read', 'write', 'manage']),
+    includeMedia: z.boolean(),
+    grantedBy: z.string(),
+    createdAt: z.string(),
+    expiresAt: z.string().nullable(),
+    revokedAt: z.string().nullable(),
+  })
+
+  server.registerTool(
+    'grant_world_access',
+    {
+      title: 'Grant granular access to a World',
+      description:
+        'Grant explicit, revocable access to a World across four levels: single graph ("graph"), ' +
+        'selected graphs ("graph_set"), dynamic meta area ("meta_area", e.g. "#KURS"), or full World ' +
+        'delegation ("world", defaults to 30-day expiry). Grantee may be another World ("world") or ' +
+        'a specific named user email ("user"). Audio/recording playback is blocked by default unless ' +
+        'includeMedia=true. Owner of sourceWorld (or Systemowner) only; no transitive re-sharing. ' +
+        'Requires the graph:write scope.',
+      inputSchema: {
+        sourceWorld: z.string().min(1).describe('The World granting access, e.g. "enkelendring.no".'),
+        scopeType: z.enum(['graph', 'graph_set', 'meta_area', 'world']).describe('Granularity level.'),
+        scopeValue: z.union([z.string(), z.array(z.string())]).optional().describe('graphId, array of graphIds, "#META_AREA" tag, or "*" for full World.'),
+        granteeType: z.enum(['world', 'user']).describe('"world" (target World domain) or "user" (specific named email).'),
+        granteeId: z.string().min(1).describe('Target World domain or specific user email.'),
+        permission: z.enum(['read', 'write', 'manage']).optional().describe('"read" (default), "write", or "manage" (only for scopeType="world" + granteeType="user").'),
+        includeMedia: z.boolean().optional().describe('Allow audio/realtime-video playback on shared reads (default false).'),
+        expiryDays: z.number().int().min(0).optional().describe('Optional expiry in days (0 = no expiry; defaults to 30 for scopeType="world").'),
+        expiresAt: z.string().nullable().optional().describe('Optional explicit ISO expiry timestamp (null = no expiry).'),
+      },
+      outputSchema: { success: z.boolean(), grant: GRANT_ROW },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ sourceWorld, scopeType, scopeValue, granteeType, granteeId, permission, includeMedia, expiryDays, expiresAt }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await gs.grantWorldAccess(env, {
+        sourceWorld,
+        scopeType,
+        scopeValue: scopeValue ?? '*',
+        granteeType,
+        granteeId,
+        permission: permission || 'read',
+        includeMedia: Boolean(includeMedia),
+        expiryDays,
+        expiresAt,
+        actor,
+      })
+      if (!result.ok) return fromService(result)
+      const g = result.grant
+      return ok(
+        { success: true, grant: g },
+        `Granted ${g.permission} access on ${g.sourceWorld} (${g.scopeType}: ${g.scopeValue}) to ${g.granteeType} ${g.granteeId}${g.expiresAt ? ` until ${g.expiresAt}` : ''}.`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'list_world_grants',
+    {
+      title: 'List access grants for a World',
+      description: 'List active (or all, with includeRevoked=true) granular access grants for a World. Owner of sourceWorld (or Systemowner) only. Requires the graph:read scope.',
+      inputSchema: {
+        sourceWorld: z.string().min(1).describe('The World whose grants to list.'),
+        includeRevoked: z.boolean().optional().describe('Include revoked grants (default false).'),
+      },
+      outputSchema: { success: z.boolean(), sourceWorld: z.string(), grants: z.array(GRANT_ROW) },
+      annotations: READ_ONLY,
+    },
+    async ({ sourceWorld, includeRevoked }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await gs.listGrantsForWorld(env, { sourceWorld, includeRevoked: Boolean(includeRevoked), actor })
+      if (!result.ok) return fromService(result)
+      return ok(
+        { success: true, sourceWorld: result.sourceWorld, grants: result.grants },
+        result.grants.length ? `${result.grants.length} grant(s) on ${result.sourceWorld}.` : `No active grants on ${result.sourceWorld}.`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'revoke_world_grant',
+    {
+      title: 'Revoke a World access grant',
+      description: 'Instantly revoke one grant created with grant_world_access. Owner of sourceWorld (or Systemowner) only. Requires the graph:write scope.',
+      inputSchema: {
+        sourceWorld: z.string().min(1).describe('The World that owns the grant.'),
+        grantId: z.string().min(1).describe('The grant id to revoke.'),
+      },
+      outputSchema: { success: z.boolean(), sourceWorld: z.string(), grantId: z.string(), revoked: z.boolean() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ sourceWorld, grantId }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await gs.revokeGrantForWorld(env, { sourceWorld, grantId, actor })
+      if (!result.ok) return fromService(result)
+      return ok(
+        { success: true, sourceWorld: result.sourceWorld, grantId: result.grantId, revoked: result.revoked },
+        result.revoked ? `Revoked grant ${result.grantId} on ${result.sourceWorld}.` : `Grant ${result.grantId} was already inactive or not found.`,
+      )
+    },
+  )
+
   // ── register_node_type ────────────────────────────────────────────────────
   server.registerTool(
     'register_node_type',
@@ -10059,6 +10183,9 @@ export const TOOL_NAMES = [
   'share_graph_with_world',
   'unshare_graph_from_world',
   'list_graph_shares',
+  'grant_world_access',
+  'list_world_grants',
+  'revoke_world_grant',
   'register_node_type',
   'set_node_type_renderer',
   'approve_node_type_renderer',

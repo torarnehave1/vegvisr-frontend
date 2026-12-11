@@ -51,6 +51,7 @@ export const STARTER_TOOLS = [
   'set_node_type_renderer', 'approve_node_type_renderer',
   // Worlds and sharing
   'move_graph_to_world', 'share_graph_with_world', 'unshare_graph_from_world', 'list_graph_shares',
+  'grant_world_access', 'list_world_grants', 'revoke_world_grant',
   // Publish and unpublish (architect 2026-12-03). publish_graph still needs the graph:publish
   // box; that box adds nothing else to Starter (publish_html_node, create_worker and
   // publish_component stay out).

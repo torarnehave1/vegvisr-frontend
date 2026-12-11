@@ -20,7 +20,7 @@
  */
 
 import { parseQuery, matchGraph, collectWords, suggest } from './mcp/search-text.js'
-import { platformStore, resolveGraphStore, GraphStoreError, reserveLocation, activateLocation, dropPendingLocation, relocateGraph, worldStoresFor, defaultWorldFor, setLocationStatus, graphIdOfTrashId, sharedInFor, sharedWorldStore, sharesOf, putShare, dropShare, knownWorld, SHARE_MODES } from './graph-store.js'
+import { platformStore, resolveGraphStore, GraphStoreError, reserveLocation, activateLocation, dropPendingLocation, relocateGraph, worldStoresFor, defaultWorldFor, setLocationStatus, graphIdOfTrashId, sharedInFor, sharedWorldStore, sharesOf, putShare, dropShare, knownWorld, SHARE_MODES, isWorldOwner, grantedInFor, putWorldGrant, listWorldGrants, revokeWorldGrant, GRANT_SCOPES, GRANT_GRANTEE_TYPES, GRANT_PERMISSIONS, DEFAULT_WORLD_DELEGATION_DAYS } from './graph-store.js'
 
 /**
  * resolveGraphStore() throws on routing failures; the service speaks in fail() results. `caller`
@@ -527,7 +527,7 @@ export async function getGraph(env, id, opts = {}) {
   const result = await store.getRow(id)
   if (!result) return fail(ERR.GRAPH_NOT_FOUND, 'Graph not found.')
 
-  const graphData = await shapeGraphData(env, JSON.parse(result.data), opts)
+  const graphData = await shapeGraphData(env, JSON.parse(result.data), { ...opts, blockMedia: Boolean(store.blockMedia) })
   graphData.created_date = result.created_date
   graphData.updated_at = result.updated_at
 
@@ -543,12 +543,26 @@ export async function getGraph(env, id, opts = {}) {
 async function shapeGraphData(env, raw, opts = {}) {
   const graphData = sanitizeGraphData(raw)
 
-  graphData.nodes = graphData.nodes.map((node) => ({
-    ...node,
-    imageWidth: node.imageWidth || null,
-    imageHeight: node.imageHeight || null,
-    path: node.path || null,
-  }))
+  const BLOCKED_MEDIA_TYPES = new Set(['audio', 'realtime-video'])
+  graphData.nodes = graphData.nodes.map((node) => {
+    const blocked = Boolean(opts.blockMedia && BLOCKED_MEDIA_TYPES.has(String(node.type || '').toLowerCase()))
+    if (blocked) {
+      return {
+        ...node,
+        imageWidth: node.imageWidth || null,
+        imageHeight: node.imageHeight || null,
+        path: null,
+        info: '[Recording playback blocked by World share policy]',
+        metadata: { ...(node.metadata && typeof node.metadata === 'object' ? node.metadata : {}), mediaBlocked: true },
+      }
+    }
+    return {
+      ...node,
+      imageWidth: node.imageWidth || null,
+      imageHeight: node.imageHeight || null,
+      path: node.path || null,
+    }
+  })
   graphData.edges = withEdgeIds(graphData.edges)
 
   const { nodeId, nodeTitle } = opts
@@ -2508,6 +2522,123 @@ export async function listGraphShares(env, { graphId, actor }) {
   return guarded(async () => ({ ok: true, graphId, world: access.world || null, shares: (await sharesOf(env, [graphId])).get(graphId) || [] }))
 }
 
+// ── Granular World Sharing (world_access_grants, locked 2026-12-11) ──────────
+
+export async function grantWorldAccess(
+  env,
+  { sourceWorld, scopeType, scopeValue, granteeType, granteeId, permission = 'read', includeMedia = false, expiresAt = undefined, expiryDays = undefined, actor },
+) {
+  if (!actor || !actor.email) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  return guarded(async () => {
+    const src = await knownWorld(env, sourceWorld)
+    if (!src) return fail(ERR.INVALID_INPUT, `${sourceWorld} is not a known World.`)
+    if (!(await isWorldOwner(env, actor, src))) {
+      return fail(ERR.FORBIDDEN_GRAPH, `Only the owner of ${src} (or a Systemowner) may grant access to it.`)
+    }
+    if (!GRANT_SCOPES.includes(scopeType)) {
+      return fail(ERR.INVALID_INPUT, `scopeType must be one of: ${GRANT_SCOPES.join(', ')}.`)
+    }
+    if (!GRANT_GRANTEE_TYPES.includes(granteeType)) {
+      return fail(ERR.INVALID_INPUT, `granteeType must be one of: ${GRANT_GRANTEE_TYPES.join(', ')}.`)
+    }
+    if (!GRANT_PERMISSIONS.includes(permission)) {
+      return fail(ERR.INVALID_INPUT, `permission must be one of: ${GRANT_PERMISSIONS.join(', ')}.`)
+    }
+    if (permission === 'manage' && !(scopeType === 'world' && granteeType === 'user')) {
+      return fail(ERR.INVALID_INPUT, 'permission "manage" is only allowed for full World delegation (scopeType="world") to a specific named user.')
+    }
+
+    let normalizedGrantee = ''
+    if (granteeType === 'world') {
+      const target = await knownWorld(env, granteeId)
+      if (!target) return fail(ERR.INVALID_INPUT, `${granteeId} is not a known World.`)
+      if (target === src) return fail(ERR.INVALID_INPUT, `Cannot grant ${src} access to itself.`)
+      normalizedGrantee = target
+    } else {
+      const email = String(granteeId || '').trim().toLowerCase()
+      if (!email || !email.includes('@')) return fail(ERR.INVALID_INPUT, 'granteeId must be a valid email address when granteeType="user".')
+      normalizedGrantee = email
+    }
+
+    let normalizedScopeValue = ''
+    if (scopeType === 'graph') {
+      const gid = String(scopeValue || '').trim()
+      if (!gid) return fail(ERR.INVALID_INPUT, 'scopeValue must be a graphId when scopeType="graph".')
+      normalizedScopeValue = gid
+    } else if (scopeType === 'graph_set') {
+      const arr = Array.isArray(scopeValue)
+        ? scopeValue
+        : typeof scopeValue === 'string'
+          ? (() => { try { return JSON.parse(scopeValue) } catch { return scopeValue.split(',').map((s) => s.trim()).filter(Boolean) } })()
+          : []
+      const clean = [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))]
+      if (!clean.length) return fail(ERR.INVALID_INPUT, 'scopeValue must be a non-empty list of graphIds when scopeType="graph_set".')
+      normalizedScopeValue = JSON.stringify(clean)
+    } else if (scopeType === 'meta_area') {
+      const tag = String(scopeValue || '').trim().replace(/^#+/, '').toUpperCase()
+      if (!tag) return fail(ERR.INVALID_INPUT, 'scopeValue must be a meta-area tag (e.g. "#KURS") when scopeType="meta_area".')
+      normalizedScopeValue = `#${tag}`
+    } else {
+      normalizedScopeValue = '*'
+    }
+
+    // Default 30-day expiry for full World delegation unless caller explicitly sets expiresAt or expiryDays=0.
+    let finalExpiresAt = null
+    if (expiresAt === null || expiryDays === 0) {
+      finalExpiresAt = null
+    } else if (typeof expiresAt === 'string' && expiresAt.trim()) {
+      const ms = Date.parse(expiresAt)
+      if (!Number.isFinite(ms)) return fail(ERR.INVALID_INPUT, 'expiresAt must be a valid ISO timestamp.')
+      finalExpiresAt = new Date(ms).toISOString()
+    } else if (typeof expiryDays === 'number' && expiryDays > 0) {
+      finalExpiresAt = new Date(Date.now() + expiryDays * 86400_000).toISOString()
+    } else if (scopeType === 'world') {
+      finalExpiresAt = new Date(Date.now() + DEFAULT_WORLD_DELEGATION_DAYS * 86400_000).toISOString()
+    }
+
+    const grant = await putWorldGrant(env, {
+      sourceWorld: src,
+      scopeType,
+      scopeValue: normalizedScopeValue,
+      granteeType,
+      granteeId: normalizedGrantee,
+      permission,
+      includeMedia: Boolean(includeMedia),
+      grantedBy: actor.email,
+      expiresAt: finalExpiresAt,
+    })
+    return { ok: true, grant }
+  })
+}
+
+export async function listGrantsForWorld(env, { sourceWorld, includeRevoked = false, actor }) {
+  if (!actor || !actor.email) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  return guarded(async () => {
+    const src = await knownWorld(env, sourceWorld)
+    if (!src) return fail(ERR.INVALID_INPUT, `${sourceWorld} is not a known World.`)
+    if (!(await isWorldOwner(env, actor, src))) {
+      return fail(ERR.FORBIDDEN_GRAPH, `Only the owner of ${src} (or a Systemowner) may list its grants.`)
+    }
+    const grants = await listWorldGrants(env, src, { includeRevoked: Boolean(includeRevoked) })
+    return { ok: true, sourceWorld: src, grants }
+  })
+}
+
+export async function revokeGrantForWorld(env, { sourceWorld, grantId, actor }) {
+  if (!actor || !actor.email) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  return guarded(async () => {
+    const src = await knownWorld(env, sourceWorld)
+    if (!src) return fail(ERR.INVALID_INPUT, `${sourceWorld} is not a known World.`)
+    if (!(await isWorldOwner(env, actor, src))) {
+      return fail(ERR.FORBIDDEN_GRAPH, `Only the owner of ${src} (or a Systemowner) may revoke its grants.`)
+    }
+    const gid = String(grantId || '').trim()
+    if (!gid) return fail(ERR.INVALID_INPUT, 'grantId is required.')
+    const revoked = await revokeWorldGrant(env, { sourceWorld: src, grantId: gid })
+    return { ok: true, sourceWorld: src, grantId: gid, revoked }
+  })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The whole collection in one read (2026-11-13)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2838,16 +2969,63 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     for (const r of page) rows.push({ ...r, _world: store.world })
   }
   // Graphs shared INTO the caller's Worlds from a World whose store the caller cannot otherwise
-  // use (graph_shares, 2026-11-19): asked of that store by id, with the same filters.
-  const sharedIn = await sharedInFor(env, actor, stores.filter((s) => s.kind === 'world'))
+  // use (graph_shares + world_access_grants: graph, graph_set, dynamic meta_area).
+  const ownWorldStores = stores.filter((s) => s.kind === 'world')
+  const [sharedIn, grantedIn] = await Promise.all([
+    sharedInFor(env, actor, ownWorldStores),
+    grantedInFor(env, actor, ownWorldStores),
+  ])
+  const seenShared = new Set(rows.map((r) => r.id))
   for (const [home, list] of sharedIn) {
     const store = await sharedWorldStore(env, home)
     if (!store) continue
     const by = new Map(list.map((x) => [x.graphId, x]))
-    const ids = [...by.keys()]
+    const ids = [...by.keys()].filter((id) => !seenShared.has(id))
+    if (!ids.length) continue
     const c = [`id IN (${ids.map(() => '?').join(', ')})`, ...areaClause]
     const page = await store.all(`${selectSql} WHERE ${c.join(' AND ')} ORDER BY created_date ASC LIMIT ?`, [...ids, ...areaBind, cap + 1])
-    for (const r of page) rows.push({ ...r, _world: home, _sharedVia: by.get(r.id)?.via, _sharedMode: by.get(r.id)?.mode })
+    for (const r of page) {
+      if (seenShared.has(r.id)) continue
+      seenShared.add(r.id)
+      rows.push({ ...r, _world: home, _sharedVia: by.get(r.id)?.via, _sharedMode: by.get(r.id)?.mode })
+    }
+  }
+  for (const [home, entry] of grantedIn) {
+    const store = await sharedWorldStore(env, home)
+    if (!store) continue
+    // 1. Explicit graph / graph_set grants
+    const ids = [...entry.byId.keys()].filter((id) => !seenShared.has(id))
+    if (ids.length) {
+      const c = [`id IN (${ids.map(() => '?').join(', ')})`, ...areaClause]
+      const page = await store.all(`${selectSql} WHERE ${c.join(' AND ')} ORDER BY created_date ASC LIMIT ?`, [...ids, ...areaBind, cap + 1])
+      for (const r of page) {
+        if (seenShared.has(r.id)) continue
+        seenShared.add(r.id)
+        const g = entry.byId.get(r.id)
+        rows.push({ ...r, _world: home, _sharedVia: g?.via, _sharedMode: g?.mode })
+      }
+    }
+    // 2. Dynamic meta_area grants
+    for (const mg of entry.metaAreas) {
+      const tagNoHash = mg.tag.replace(/^#/, '').toLowerCase()
+      const c = [
+        "(LOWER(COALESCE(json_extract(data, '$.metadata.metaArea'), '')) LIKE ? OR LOWER(COALESCE(json_extract(data, '$.metadata.metaArea'), '')) LIKE ?)",
+        ...areaClause,
+      ]
+      const binds = [`%#${tagNoHash}%`, `%${tagNoHash}%`, ...areaBind, cap + 1]
+      const page = await store.all(`${selectSql} WHERE ${c.join(' AND ')} ORDER BY created_date ASC LIMIT ?`, binds)
+      for (const r of page) {
+        // Verify exact whole-tag match so #KURS doesn't accidentally match #KURS-TEST
+        const tags = String(r.meta_area || '')
+          .split(/[\s,]+/)
+          .map((p) => p.trim().replace(/^#+/, '').toUpperCase())
+          .filter(Boolean)
+        if (!tags.includes(mg.tag.replace(/^#/, ''))) continue
+        if (seenShared.has(r.id)) continue
+        seenShared.add(r.id)
+        rows.push({ ...r, _world: home, _sharedVia: mg.via, _sharedMode: mg.mode })
+      }
+    }
   }
   const shareMap = await sharesOf(env)
   if (includeNodes && rows.length > INDEX_NODES_MAX_GRAPHS) {

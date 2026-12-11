@@ -519,19 +519,29 @@ export async function isSystemOwner(env, actor) {
 }
 
 /**
- * Who RUNS a World: a Superadmin, a system owner, or the World's founder or account holder. This
- * is the gate for what shapes the World itself — its node types and their renderers. An actor
- * with no identity — a trusted origin, a service binding that names no user — never may.
+ * Strict World ownership: Systemowner or the World's founder/account holder.
+ * Only an owner may create, edit, or revoke world_access_grants (prevents transitive re-sharing).
  */
-export async function mayManageWorld(env, actor, domain) {
-  if (!actor || actor.anonymous || (!actor.email && !actor.isSuperadmin)) return false
-  if (actor.isSuperadmin || (await isSystemOwner(env, actor))) return true
+export async function isWorldOwner(env, actor, domain) {
+  if (!actor || actor.anonymous || !actor.email) return false
+  if (await isSystemOwner(env, actor)) return true
   const row = await registryRead(
     env,
     'SELECT 1 AS ok FROM world_founders WHERE domain = ? AND (LOWER(founder_email) = ? OR LOWER(COALESCE(account_holder_email, \'\')) = ?) LIMIT 1',
-    [String(domain).toLowerCase(), actor.email, actor.email],
+    [String(domain).toLowerCase(), actor.email.toLowerCase(), actor.email.toLowerCase()],
   )
   return Boolean(row)
+}
+
+/**
+ * Who RUNS a World: a system owner, the World's founder or account holder, or a specific named
+ * user holding an active delegated 'world' grant with permission = 'manage'. An actor with no
+ * identity — a trusted origin, a service binding that names no user — never may.
+ */
+export async function mayManageWorld(env, actor, domain) {
+  if (await isWorldOwner(env, actor, domain)) return true
+  const g = await worldGrantFor(env, actor, domain)
+  return g?.permission === 'manage'
 }
 
 /**
@@ -598,24 +608,43 @@ export async function systemWorldStore(env, domain) {
 }
 
 async function authorizedWorldStore(env, row, actor, graphId) {
-  if (!(await mayUseWorld(env, actor, row.domain))) {
-    // Not a member of the World that holds the graph — but the graph may be shared with a World
-    // the actor is a member of (graph_shares, 2026-11-19).
-    const share = graphId ? await shareFor(env, actor, graphId) : null
-    if (share) {
+  if ((await isWorldOwner(env, actor, row.domain)) || (await isWorldMember(env, actor, row.domain))) {
+    return new WorldStore(env, row)
+  }
+  // Delegated full-World grant (scope_type = 'world') for a named user or grantee World.
+  const wg = await worldGrantFor(env, actor, row.domain)
+  if (wg) {
+    const store = new WorldStore(env, row)
+    store.sharedVia = wg.via
+    store.readOnly = wg.permission === 'read'
+    store.blockMedia = !wg.includeMedia
+    return store
+  }
+  // Not a member or delegated user of the World that holds the graph — check graph-level shares
+  // (graph_shares) and granular grants (graph, graph_set, meta_area).
+  if (graphId) {
+    const [share, grant] = await Promise.all([
+      shareFor(env, actor, graphId),
+      grantForGraph(env, actor, row, graphId),
+    ])
+    const best = pickBestAccess(
+      share ? { via: share.world, permission: share.mode, includeMedia: false } : null,
+      grant,
+    )
+    if (best) {
       const store = new WorldStore(env, row)
-      store.sharedVia = share.world
-      store.readOnly = share.mode !== 'write'
+      store.sharedVia = best.via
+      store.readOnly = best.permission === 'read'
+      store.blockMedia = !best.includeMedia
       return store
     }
-    throw new GraphStoreError(
-      'FORBIDDEN_GRAPH',
-      graphId
-        ? `Graph ${graphId} is stored in the World ${row.domain}, and this request is not signed in as a member of that World.`
-        : `Only members of ${row.domain} (people carrying its tag), its founder or a Superadmin may store graphs there.`,
-    )
   }
-  return new WorldStore(env, row)
+  throw new GraphStoreError(
+    'FORBIDDEN_GRAPH',
+    graphId
+      ? `Graph ${graphId} is stored in the World ${row.domain}, and this request is not signed in as a member of that World.`
+      : `Only members of ${row.domain} (people carrying its tag), its founder or a delegated Superadmin may store graphs there.`,
+  )
 }
 
 /**
@@ -698,8 +727,8 @@ export async function setLocationStatus(env, graphId, status, now = new Date().t
  * else, none.
  */
 export async function worldStoresFor(env, actor) {
-  if (!actor || actor.anonymous || (!actor.email && !actor.isSuperadmin)) return []
-  const seesAll = actor.isSuperadmin || (await isSystemOwner(env, actor))
+  if (!actor || actor.anonymous || !actor.email) return []
+  const seesAll = await isSystemOwner(env, actor)
   let rows
   try {
     rows = (await env.vegvisr_org.prepare("SELECT * FROM world_graph_stores WHERE status IN ('provisioned', 'active') ORDER BY domain").all()).results || []
@@ -707,6 +736,7 @@ export async function worldStoresFor(env, actor) {
     if (/no such table/i.test(e.message)) return []
     throw new GraphStoreError('STORE_UNAVAILABLE', `The graph registry could not be read: ${e.message}`)
   }
+  const delegated = new Map()
   if (!seesAll && rows.length) {
     // One read of the founder rows and one of the person's tags, not one of each per World.
     let founders
@@ -717,10 +747,35 @@ export async function worldStoresFor(env, actor) {
       founders = []
     }
     const tags = await groupTagsOf(env, actor.email)
+    const grants = await activeWorldGrantsForActor(env, actor)
+    for (const g of grants) {
+      if (g.scope_type !== 'world') continue
+      const d = String(g.source_world || '').toLowerCase()
+      const prev = delegated.get(d)
+      delegated.set(d, pickBestAccess(prev, { via: g.grantee_type === 'user' ? `delegated:${g.grantee_id}` : g.grantee_id, permission: g.permission, includeMedia: Boolean(g.include_media) }))
+    }
+    const nativeDomains = new Set()
     rows = rows.filter((row) => {
       const mine = founders.filter((f) => String(f.domain || '').toLowerCase() === row.domain)
-      if (mine.some((f) => [f.founder_email, f.account_holder_email].some((e) => String(e || '').toLowerCase() === actor.email))) return true
-      return tags.has(worldTagOf(row.domain, mine[0]))
+      if (mine.some((f) => [f.founder_email, f.account_holder_email].some((e) => String(e || '').toLowerCase() === actor.email))) {
+        nativeDomains.add(row.domain)
+        return true
+      }
+      if (tags.has(worldTagOf(row.domain, mine[0]))) {
+        nativeDomains.add(row.domain)
+        return true
+      }
+      return delegated.has(row.domain)
+    })
+    return rows.map((row) => {
+      const store = new WorldStore(env, row)
+      if (!nativeDomains.has(row.domain) && delegated.has(row.domain)) {
+        const d = delegated.get(row.domain)
+        store.sharedVia = d.via
+        store.readOnly = d.permission === 'read'
+        store.blockMedia = !d.includeMedia
+      }
+      return store
     })
   }
   return rows.map((row) => new WorldStore(env, row))
@@ -870,6 +925,279 @@ export async function dropShare(env, { graphId, world }) {
   } catch (e) {
     if (/no such table/i.test(e.message)) return false
     throw new GraphStoreError('STORE_UNAVAILABLE', `The share registry could not be written: ${e.message}`)
+  }
+}
+
+// ── Granular World Sharing (world_access_grants, locked 2026-12-11) ─────────────────────────────
+//
+// Unified grant table covering all four sharing levels:
+//   1. 'graph'     — one graphId
+//   2. 'graph_set' — JSON array of graphIds
+//   3. 'meta_area' — dynamic #META_AREA tag in source_world
+//   4. 'world'     — full World delegation to a named Superadmin (default 30-day expiry)
+//
+// Invariants: default-deny, owner-only grant/revoke (no transitive re-sharing), instant revoke
+// and expiry check on every read, audio/recording nodes blocked unless include_media = 1.
+
+export const GRANT_SCOPES = Object.freeze(['graph', 'graph_set', 'meta_area', 'world'])
+export const GRANT_GRANTEE_TYPES = Object.freeze(['world', 'user'])
+export const GRANT_PERMISSIONS = Object.freeze(['read', 'write', 'manage'])
+export const DEFAULT_WORLD_DELEGATION_DAYS = 30
+
+const GRANTS_DDL = `CREATE TABLE IF NOT EXISTS world_access_grants (
+  id TEXT PRIMARY KEY,
+  source_world TEXT NOT NULL,
+  scope_type TEXT NOT NULL,
+  scope_value TEXT NOT NULL,
+  grantee_type TEXT NOT NULL,
+  grantee_id TEXT NOT NULL,
+  permission TEXT NOT NULL DEFAULT 'read',
+  include_media INTEGER NOT NULL DEFAULT 0,
+  granted_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  revoked_at TEXT
+)`
+
+const PERM_RANK = { read: 1, write: 2, manage: 3 }
+
+function pickBestAccess(a, b) {
+  if (!a) return b || null
+  if (!b) return a
+  const ra = PERM_RANK[a.permission] || 0
+  const rb = PERM_RANK[b.permission] || 0
+  const best = rb > ra ? b : a
+  return { ...best, includeMedia: Boolean(a.includeMedia || b.includeMedia) }
+}
+
+function normGrantTag(s) {
+  const t = String(s || '').trim().replace(/^#+/, '').toUpperCase()
+  return t ? `#${t}` : ''
+}
+
+function metaAreaHasTag(metaArea, wantTag) {
+  if (!metaArea || !wantTag) return false
+  const want = normGrantTag(wantTag)
+  const parts = String(metaArea)
+    .split(/[\s,]+/)
+    .map((p) => normGrantTag(p))
+    .filter(Boolean)
+  return parts.includes(want)
+}
+
+async function grantsRead(env, sql, params = []) {
+  try {
+    return (await env.vegvisr_org.prepare(sql).bind(...params).all()).results || []
+  } catch (e) {
+    if (/no such table/i.test(e.message)) return []
+    throw new GraphStoreError('STORE_UNAVAILABLE', `The grant registry could not be read: ${e.message}`)
+  }
+}
+
+/** All active (non-revoked, non-expired) grants that apply to this actor (by email or member Worlds). */
+export async function activeWorldGrantsForActor(env, actor, now = new Date().toISOString()) {
+  if (!actor || actor.anonymous || !actor.email) return []
+  const email = String(actor.email).toLowerCase()
+  const mine = await worldsOfActor(env, actor)
+  const rows = await grantsRead(
+    env,
+    'SELECT * FROM world_access_grants WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)',
+    [now],
+  )
+  return rows.filter((g) => {
+    if (g.grantee_type === 'user') return String(g.grantee_id || '').toLowerCase() === email
+    if (g.grantee_type === 'world') return mine.has(String(g.grantee_id || '').toLowerCase())
+    return false
+  })
+}
+
+/** Active full-World ('world') grant for this actor on `domain`, or null. */
+export async function worldGrantFor(env, actor, domain, now = new Date().toISOString()) {
+  const d = String(domain || '').toLowerCase()
+  if (!d) return null
+  const grants = await activeWorldGrantsForActor(env, actor, now)
+  let best = null
+  for (const g of grants) {
+    if (g.scope_type !== 'world' || String(g.source_world || '').toLowerCase() !== d) continue
+    best = pickBestAccess(best, {
+      via: g.grantee_type === 'user' ? `delegated:${g.grantee_id}` : g.grantee_id,
+      permission: g.permission,
+      includeMedia: Boolean(g.include_media),
+    })
+  }
+  return best
+}
+
+/** Active graph / graph_set / dynamic meta_area grant for `graphId` in `row.domain`, or null. */
+export async function grantForGraph(env, actor, worldRow, graphId, now = new Date().toISOString()) {
+  if (!actor || actor.anonymous || !actor.email || !graphId) return null
+  const d = String(worldRow.domain || '').toLowerCase()
+  const grants = (await activeWorldGrantsForActor(env, actor, now)).filter(
+    (g) => String(g.source_world || '').toLowerCase() === d && g.scope_type !== 'world',
+  )
+  if (!grants.length) return null
+
+  let best = null
+  const metaGrants = []
+  for (const g of grants) {
+    const via = g.grantee_type === 'user' ? `grant:${g.grantee_id}` : g.grantee_id
+    if (g.scope_type === 'graph' && g.scope_value === graphId) {
+      best = pickBestAccess(best, { via, permission: g.permission, includeMedia: Boolean(g.include_media) })
+    } else if (g.scope_type === 'graph_set') {
+      try {
+        const ids = JSON.parse(g.scope_value || '[]')
+        if (Array.isArray(ids) && ids.includes(graphId)) {
+          best = pickBestAccess(best, { via, permission: g.permission, includeMedia: Boolean(g.include_media) })
+        }
+      } catch {
+        /* ignore malformed graph_set */
+      }
+    } else if (g.scope_type === 'meta_area') {
+      metaGrants.push({ g, via })
+    }
+  }
+
+  // Dynamic meta_area check: inspect the graph's live metaArea in its holding WorldStore.
+  if (metaGrants.length) {
+    try {
+      const probe = new WorldStore(env, worldRow)
+      probe.readOnly = true
+      const rec = await probe.first("SELECT json_extract(data, '$.metadata.metaArea') AS ma FROM knowledge_graphs WHERE id = ?", [graphId])
+      const ma = rec?.ma || ''
+      for (const { g, via } of metaGrants) {
+        if (metaAreaHasTag(ma, g.scope_value)) {
+          best = pickBestAccess(best, { via: `${via} (${g.scope_value})`, permission: g.permission, includeMedia: Boolean(g.include_media) })
+        }
+      }
+    } catch {
+      /* fail closed if store read fails */
+    }
+  }
+  return best
+}
+
+/**
+ * Dynamic meta_area and graph/graph_set grants reaching INTO the actor from Worlds the actor does
+ * not otherwise own or belong to. Used by graph_index to include granted graphs in listings.
+ */
+export async function grantedInFor(env, actor, ownStores, now = new Date().toISOString()) {
+  const own = new Set(ownStores.map((s) => s.world))
+  const grants = await activeWorldGrantsForActor(env, actor, now)
+  // Map source_world -> { byId: Map<graphId, { via, mode, includeMedia }>, metaAreas: [{ tag, via, mode, includeMedia }] }
+  const out = new Map()
+  const ensure = (w) => {
+    let entry = out.get(w)
+    if (!entry) {
+      entry = { byId: new Map(), metaAreas: [] }
+      out.set(w, entry)
+    }
+    return entry
+  }
+  const addId = (entry, graphId, via, mode, includeMedia) => {
+    const prev = entry.byId.get(graphId)
+    if (prev) {
+      if (mode === 'write') prev.mode = 'write'
+      if (includeMedia) prev.includeMedia = true
+      return
+    }
+    entry.byId.set(graphId, { graphId, via, mode, includeMedia })
+  }
+
+  for (const g of grants) {
+    const home = String(g.source_world || '').toLowerCase()
+    if (!home || own.has(home) || g.scope_type === 'world') continue
+    const via = g.grantee_type === 'user' ? `grant:${g.grantee_id}` : g.grantee_id
+    const mode = g.permission === 'write' || g.permission === 'manage' ? 'write' : 'read'
+    const includeMedia = Boolean(g.include_media)
+    const entry = ensure(home)
+    if (g.scope_type === 'graph') {
+      addId(entry, g.scope_value, via, mode, includeMedia)
+    } else if (g.scope_type === 'graph_set') {
+      try {
+        const ids = JSON.parse(g.scope_value || '[]')
+        if (Array.isArray(ids)) for (const id of ids) if (id) addId(entry, String(id), via, mode, includeMedia)
+      } catch {
+        /* ignore */
+      }
+    } else if (g.scope_type === 'meta_area') {
+      entry.metaAreas.push({ tag: normGrantTag(g.scope_value), via: `${via} (${normGrantTag(g.scope_value)})`, mode, includeMedia })
+    }
+  }
+  return out
+}
+
+export async function putWorldGrant(
+  env,
+  { id, sourceWorld, scopeType, scopeValue, granteeType, granteeId, permission, includeMedia = false, grantedBy, expiresAt = null, now = new Date().toISOString() },
+) {
+  await env.vegvisr_org.prepare(GRANTS_DDL).run()
+  const grantId = id || crypto.randomUUID()
+  await env.vegvisr_org
+    .prepare(
+      'INSERT INTO world_access_grants (id, source_world, scope_type, scope_value, grantee_type, grantee_id, permission, include_media, granted_by, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+    )
+    .bind(
+      grantId,
+      String(sourceWorld).toLowerCase(),
+      scopeType,
+      scopeValue,
+      granteeType,
+      String(granteeId).toLowerCase(),
+      permission,
+      includeMedia ? 1 : 0,
+      String(grantedBy || '').toLowerCase(),
+      now,
+      expiresAt || null,
+    )
+    .run()
+  return {
+    id: grantId,
+    sourceWorld: String(sourceWorld).toLowerCase(),
+    scopeType,
+    scopeValue,
+    granteeType,
+    granteeId: String(granteeId).toLowerCase(),
+    permission,
+    includeMedia: Boolean(includeMedia),
+    grantedBy: String(grantedBy || '').toLowerCase(),
+    createdAt: now,
+    expiresAt: expiresAt || null,
+    revokedAt: null,
+  }
+}
+
+export async function listWorldGrants(env, sourceWorld, { includeRevoked = false } = {}) {
+  const d = String(sourceWorld || '').toLowerCase()
+  const sql = includeRevoked
+    ? 'SELECT * FROM world_access_grants WHERE source_world = ? ORDER BY created_at DESC'
+    : 'SELECT * FROM world_access_grants WHERE source_world = ? AND revoked_at IS NULL ORDER BY created_at DESC'
+  const rows = await grantsRead(env, sql, [d])
+  return rows.map((r) => ({
+    id: r.id,
+    sourceWorld: r.source_world,
+    scopeType: r.scope_type,
+    scopeValue: r.scope_value,
+    granteeType: r.grantee_type,
+    granteeId: r.grantee_id,
+    permission: r.permission,
+    includeMedia: Boolean(r.include_media),
+    grantedBy: r.granted_by,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at || null,
+    revokedAt: r.revoked_at || null,
+  }))
+}
+
+export async function revokeWorldGrant(env, { sourceWorld, grantId, now = new Date().toISOString() }) {
+  try {
+    const r = await env.vegvisr_org
+      .prepare('UPDATE world_access_grants SET revoked_at = ? WHERE id = ? AND source_world = ? AND revoked_at IS NULL')
+      .bind(now, grantId, String(sourceWorld).toLowerCase())
+      .run()
+    return Boolean(r?.meta?.changes)
+  } catch (e) {
+    if (/no such table/i.test(e.message)) return false
+    throw new GraphStoreError('STORE_UNAVAILABLE', `The grant registry could not be written: ${e.message}`)
   }
 }
 
