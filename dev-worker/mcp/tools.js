@@ -6390,9 +6390,10 @@ ${result.warnings.join('\n')}` : ''),
     createdAt: z.string().nullable(),
   })
   const contactLines = (r) => {
+    const where = r.world ? ` (${r.world})` : ''
     const head = r.count === 0
-      ? 'No contacts matched.'
-      : `${r.count}${r.total > r.count ? ` of ${r.total}` : ''} contact${r.count === 1 ? '' : 's'}:`
+      ? `No contacts matched${where}.`
+      : `${r.count}${r.total > r.count ? ` of ${r.total}` : ''} contact${r.count === 1 ? '' : 's'}${where}:`
     const lines = r.contacts.map(
       // contactId is in the TEXT as well as the structured result: clients (Claude.ai) show the
       // model only the text, and set_meeting_report could not be called without it (2026-10-21).
@@ -6418,6 +6419,7 @@ ${result.warnings.join('\n')}` : ''),
         'To give one of them a platform account, pass their name, e-mail and phone to ' +
         'register_user (check list_users first). Requires the contacts:read scope.',
       inputSchema: {
+        world: z.string().optional().describe('Optional World domain (e.g. "sodesign.no") whose ContactHub database to read. Omit for your own address book (World founders fall back to their World automatically).'),
         label: z.string().optional().describe('Only contacts with this ContactHub label, matched exactly (case-insensitive).'),
         createdFrom: z.string().optional().describe('Only contacts added on or after this day, YYYY-MM-DD (UTC).'),
         createdTo: z.string().optional().describe('Only contacts added on or before this day, YYYY-MM-DD (UTC, the whole day included).'),
@@ -6426,13 +6428,14 @@ ${result.warnings.join('\n')}` : ''),
       },
       outputSchema: {
         success: z.boolean(),
+        world: z.string().optional(),
         count: z.number(),
         total: z.number(),
         contacts: z.array(CONTACT_SHAPE),
       },
       annotations: READ_ONLY,
     },
-    async ({ label, limit, offset, createdFrom, createdTo }) => {
+    async ({ world, label, limit, offset, createdFrom, createdTo }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'contacts:read')
       if (scopeErr) return scopeErr
@@ -6440,7 +6443,7 @@ ${result.warnings.join('\n')}` : ''),
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
 
-      const r = await users.listContacts(env, { actor, label, limit, offset, createdFrom, createdTo })
+      const r = await users.listContacts(env, { actor, world, label, limit, offset, createdFrom, createdTo })
       if (!r.ok) return fromService(r)
       const { ok: _o, ...payload } = r
       return ok({ success: true, ...payload }, contactLines(r))
@@ -6457,18 +6460,20 @@ ${result.warnings.join('\n')}` : ''),
         'same fields as list_contacts. THESE ARE OTHER PEOPLE\'S CONTACT DETAILS. Requires the ' +
         'contacts:read scope.',
       inputSchema: {
+        world: z.string().optional().describe('Optional World domain (e.g. "sodesign.no") whose ContactHub database to search. Omit for your own address book (World founders fall back to their World automatically).'),
         query: z.string().min(1).describe('Words to look for, e.g. a name.'),
         limit: z.number().int().optional().describe('Maximum contacts to return, 1–200. Default 20.'),
       },
       outputSchema: {
         success: z.boolean(),
+        world: z.string().optional(),
         count: z.number(),
         total: z.number(),
         contacts: z.array(CONTACT_SHAPE),
       },
       annotations: READ_ONLY,
     },
-    async ({ query, limit }) => {
+    async ({ world, query, limit }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'contacts:read')
       if (scopeErr) return scopeErr
@@ -6476,7 +6481,7 @@ ${result.warnings.join('\n')}` : ''),
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
 
-      const r = await users.searchContacts(env, { actor, query, limit })
+      const r = await users.searchContacts(env, { actor, world, query, limit })
       if (!r.ok) return fromService(r)
       const { ok: _o, ...payload } = r
       return ok({ success: true, ...payload }, contactLines(r))
@@ -7191,6 +7196,7 @@ ${result.warnings.join('\n')}` : ''),
         'directory: it does not give anyone an account (that is register_user). Requires the ' +
         'graph:write scope.',
       inputSchema: {
+        world: z.string().optional().describe('Optional World domain (e.g. "sodesign.no") whose ContactHub database to write to. Omit for your own address book (World founders fall back to their World automatically).'),
         name: z.string().min(1).describe('Full name.'),
         email: z.string().min(3).describe('E-mail address.'),
         phone: z.string().min(3).describe('Phone number, e.g. "+47 952 56 324".'),
@@ -7200,6 +7206,7 @@ ${result.warnings.join('\n')}` : ''),
       },
       outputSchema: {
         success: z.boolean(),
+        world: z.string().optional(),
         contactId: z.string(),
         name: z.string(),
         email: z.string(),
@@ -7221,7 +7228,7 @@ ${result.warnings.join('\n')}` : ''),
       const { ok: _o, ...payload } = r
       return ok(
         { success: true, ...payload },
-        `Added to ContactHub: ${r.name} — ${r.email} · ${r.phone}` +
+        `Added to ContactHub${r.world ? ` (${r.world})` : ''}: ${r.name} — ${r.email} · ${r.phone}` +
           `${r.labels.length ? ` · ${r.labels.join(', ')}` : ''} (contactId ${r.contactId}).`,
       )
     },

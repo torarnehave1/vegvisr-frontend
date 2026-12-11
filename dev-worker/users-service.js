@@ -573,16 +573,18 @@ async function contactsCall(env, actor, path, payload) {
   }))
   // A window can hold no rows; its total is then 0, not the page length.
   const total = data.total != null && !isNaN(Number(data.total)) ? Number(data.total) : contacts.length
-  return { ok: true, count: contacts.length, total, contacts }
+  return { ok: true, count: contacts.length, total, ...(data.world ? { world: String(data.world) } : {}), contacts }
 }
 
-export function listContacts(env, { actor, label = null, limit = 50, offset = 0, createdFrom = null, createdTo = null }) {
+export function listContacts(env, { actor, world = null, label = null, limit = 50, offset = 0, createdFrom = null, createdTo = null }) {
   const n = Math.min(Math.max(Number(limit) || 50, 1), 200)
   const day = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim())
   for (const v of [day(createdFrom), day(createdTo)]) {
     if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return Promise.resolve(fail(ERR.INVALID_INPUT, `"${v}" is not a date. Use YYYY-MM-DD.`))
   }
+  const w = world == null ? '' : String(world).trim().toLowerCase()
   return contactsCall(env, actor, '/contacts/list', {
+    ...(w ? { world: w } : {}),
     ...(label ? { label: String(label).trim() } : {}),
     ...(day(createdFrom) ? { createdFrom: day(createdFrom) } : {}),
     ...(day(createdTo) ? { createdTo: day(createdTo) } : {}),
@@ -591,10 +593,15 @@ export function listContacts(env, { actor, label = null, limit = 50, offset = 0,
   })
 }
 
-export function searchContacts(env, { actor, query, limit = 20 }) {
+export function searchContacts(env, { actor, world = null, query, limit = 20 }) {
   if (!String(query || '').trim()) return Promise.resolve(fail(ERR.INVALID_INPUT, 'query is required.'))
   const n = Math.min(Math.max(Number(limit) || 20, 1), 200)
-  return contactsCall(env, actor, '/contacts/search', { query: String(query).trim(), limit: n })
+  const w = world == null ? '' : String(world).trim().toLowerCase()
+  return contactsCall(env, actor, '/contacts/search', {
+    ...(w ? { world: w } : {}),
+    query: String(query).trim(),
+    limit: n,
+  })
 }
 
 /**
@@ -602,7 +609,7 @@ export function searchContacts(env, { actor, query, limit = 20 }) {
  * /contacts/create — the same executor the Agent-Builder chat uses, which also refuses a
  * duplicate (same e-mail, or same phone by its last 8 digits) instead of writing a second row.
  */
-export async function createContact(env, { actor, name, email, phone, labels, organization, notes }) {
+export async function createContact(env, { actor, world = null, name, email, phone, labels, organization, notes }) {
   if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
   const clean = (v) => (v == null ? '' : String(v).trim())
   if (!clean(name) || !clean(email) || !clean(phone)) {
@@ -616,7 +623,9 @@ export async function createContact(env, { actor, name, email, phone, labels, or
     return fail(ERR.FORBIDDEN_GRAPH, 'No credential on your account. Sign in at vegvisr.org once, then try again.')
   }
   const labelList = Array.isArray(labels) ? labels : clean(labels) ? clean(labels).split(',') : []
+  const w = clean(world).toLowerCase()
   const payload = {
+    ...(w ? { world: w } : {}),
     name: clean(name),
     email: clean(email),
     phone: clean(phone),
@@ -651,6 +660,7 @@ export async function createContact(env, { actor, name, email, phone, labels, or
   }
   return {
     ok: true,
+    ...(data.world ? { world: String(data.world) } : {}),
     contactId: String(data.contactId || ''),
     name: payload.name,
     email: payload.email,
