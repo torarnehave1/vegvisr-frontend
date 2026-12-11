@@ -902,10 +902,14 @@ export async function sharedWorldStore(env, domain) {
   return store
 }
 
-/** Is this a World in the registry (world_founders)? Lowercase domain, or null. */
+/** Canonical World id for the shared platform D1 store (Vegvisr.org Plattform). */
+export const PLATFORM_WORLD = 'vegvisr.org'
+
+/** Is this a World in the registry (world_founders), or the Vegvisr.org Plattform? Lowercase domain, or null. */
 export async function knownWorld(env, domain) {
   const d = String(domain || '').trim().toLowerCase()
   if (!d) return null
+  if (d === PLATFORM_WORLD || d === 'vegvisr.org plattform' || d === 'platform') return PLATFORM_WORLD
   const row = await registryRead(env, 'SELECT domain FROM world_founders WHERE LOWER(domain) = ? LIMIT 1', [d])
   return row ? d : null
 }
@@ -1076,19 +1080,49 @@ export async function grantForGraph(env, actor, worldRow, graphId, now = new Dat
   return best
 }
 
+/** Active grant on the platform World ('vegvisr.org') for a platform graph, or null. */
+export async function platformGrantForGraph(env, actor, graphId, metaArea = '', now = new Date().toISOString()) {
+  if (!actor || actor.anonymous || !actor.email || !graphId) return null
+  const grants = (await activeWorldGrantsForActor(env, actor, now)).filter(
+    (g) => String(g.source_world || '').toLowerCase() === PLATFORM_WORLD,
+  )
+  if (!grants.length) return null
+  let best = null
+  for (const g of grants) {
+    const via = g.grantee_type === 'user' ? `grant:${g.grantee_id}` : g.grantee_id
+    if (g.scope_type === 'world') {
+      best = pickBestAccess(best, { via, permission: g.permission, includeMedia: Boolean(g.include_media) })
+    } else if (g.scope_type === 'graph' && g.scope_value === graphId) {
+      best = pickBestAccess(best, { via, permission: g.permission, includeMedia: Boolean(g.include_media) })
+    } else if (g.scope_type === 'graph_set') {
+      try {
+        const ids = JSON.parse(g.scope_value || '[]')
+        if (Array.isArray(ids) && ids.includes(graphId)) {
+          best = pickBestAccess(best, { via, permission: g.permission, includeMedia: Boolean(g.include_media) })
+        }
+      } catch {
+        /* ignore malformed graph_set */
+      }
+    } else if (g.scope_type === 'meta_area' && metaAreaHasTag(metaArea, g.scope_value)) {
+      best = pickBestAccess(best, { via: `${via} (${g.scope_value})`, permission: g.permission, includeMedia: Boolean(g.include_media) })
+    }
+  }
+  return best
+}
+
 /**
  * Dynamic meta_area and graph/graph_set grants reaching INTO the actor from Worlds the actor does
- * not otherwise own or belong to. Used by graph_index to include granted graphs in listings.
+ * not otherwise own or belong to (plus grants from the platform World 'vegvisr.org').
  */
 export async function grantedInFor(env, actor, ownStores, now = new Date().toISOString()) {
   const own = new Set(ownStores.map((s) => s.world))
   const grants = await activeWorldGrantsForActor(env, actor, now)
-  // Map source_world -> { byId: Map<graphId, { via, mode, includeMedia }>, metaAreas: [{ tag, via, mode, includeMedia }] }
+  // Map source_world -> { byId: Map<graphId, { via, mode, includeMedia }>, metaAreas: [{ tag, via, mode, includeMedia }], allWorld: { via, mode, includeMedia } | null }
   const out = new Map()
   const ensure = (w) => {
     let entry = out.get(w)
     if (!entry) {
-      entry = { byId: new Map(), metaAreas: [] }
+      entry = { byId: new Map(), metaAreas: [], allWorld: null }
       out.set(w, entry)
     }
     return entry
@@ -1105,12 +1139,15 @@ export async function grantedInFor(env, actor, ownStores, now = new Date().toISO
 
   for (const g of grants) {
     const home = String(g.source_world || '').toLowerCase()
-    if (!home || own.has(home) || g.scope_type === 'world') continue
+    if (!home || own.has(home)) continue
+    if (g.scope_type === 'world' && home !== PLATFORM_WORLD) continue
     const via = g.grantee_type === 'user' ? `grant:${g.grantee_id}` : g.grantee_id
     const mode = g.permission === 'write' || g.permission === 'manage' ? 'write' : 'read'
     const includeMedia = Boolean(g.include_media)
     const entry = ensure(home)
-    if (g.scope_type === 'graph') {
+    if (g.scope_type === 'world' && home === PLATFORM_WORLD) {
+      entry.allWorld = entry.allWorld && entry.allWorld.mode === 'write' ? entry.allWorld : { via, mode, includeMedia }
+    } else if (g.scope_type === 'graph') {
       addId(entry, g.scope_value, via, mode, includeMedia)
     } else if (g.scope_type === 'graph_set') {
       try {

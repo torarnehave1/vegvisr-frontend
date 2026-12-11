@@ -20,7 +20,7 @@
  */
 
 import { parseQuery, matchGraph, collectWords, suggest } from './mcp/search-text.js'
-import { platformStore, resolveGraphStore, GraphStoreError, reserveLocation, activateLocation, dropPendingLocation, relocateGraph, worldStoresFor, defaultWorldFor, setLocationStatus, graphIdOfTrashId, sharedInFor, sharedWorldStore, sharesOf, putShare, dropShare, knownWorld, SHARE_MODES, isWorldOwner, grantedInFor, putWorldGrant, listWorldGrants, revokeWorldGrant, GRANT_SCOPES, GRANT_GRANTEE_TYPES, GRANT_PERMISSIONS, DEFAULT_WORLD_DELEGATION_DAYS } from './graph-store.js'
+import { platformStore, resolveGraphStore, GraphStoreError, reserveLocation, activateLocation, dropPendingLocation, relocateGraph, worldStoresFor, defaultWorldFor, setLocationStatus, graphIdOfTrashId, sharedInFor, sharedWorldStore, sharesOf, putShare, dropShare, knownWorld, SHARE_MODES, isWorldOwner, grantedInFor, putWorldGrant, listWorldGrants, revokeWorldGrant, GRANT_SCOPES, GRANT_GRANTEE_TYPES, GRANT_PERMISSIONS, DEFAULT_WORLD_DELEGATION_DAYS, PLATFORM_WORLD, platformGrantForGraph } from './graph-store.js'
 
 /**
  * resolveGraphStore() throws on routing failures; the service speaks in fail() results. `caller`
@@ -458,6 +458,15 @@ export async function checkAccess(env, actor, graphId, action = 'read') {
 
   if (action === 'read' && isPublished) return { ok: true, graph: row, owner, isPublished }
 
+  // Granular grant on Vegvisr.org Plattform (source_world = 'vegvisr.org').
+  const pGrant = await platformGrantForGraph(env, actor, graphId, meta.metaArea || '')
+  if (pGrant) {
+    if (action !== 'read' && action !== 'run' && pGrant.permission === 'read') {
+      return fail(ERR.FORBIDDEN_GRAPH, `Graph ${graphId} is shared from ${PLATFORM_WORLD} for reading only, so you may not ${action} it.`)
+    }
+    return { ok: true, graph: row, owner, isPublished, sharedVia: pGrant.via, sharedMode: pGrant.permission === 'read' ? 'read' : 'write', blockMedia: !pGrant.includeMedia }
+  }
+
   return fail(
     ERR.FORBIDDEN_GRAPH,
     action === 'read'
@@ -527,7 +536,19 @@ export async function getGraph(env, id, opts = {}) {
   const result = await store.getRow(id)
   if (!result) return fail(ERR.GRAPH_NOT_FOUND, 'Graph not found.')
 
-  const graphData = await shapeGraphData(env, JSON.parse(result.data), { ...opts, blockMedia: Boolean(store.blockMedia) })
+  const parsedRaw = JSON.parse(result.data)
+  let blockMedia = Boolean(store.blockMedia)
+  if (!blockMedia && store.kind === 'platform' && opts.caller && !opts.caller.anonymous && !opts.caller.isSuperadmin) {
+    const meta = parsedRaw?.metadata || {}
+    const owner = ownerOf(result, meta)
+    const isOwner = Boolean(owner && opts.caller.email && owner === opts.caller.email)
+    const userIdMatch = Boolean(result.user_id && opts.caller.userId && result.user_id === opts.caller.userId)
+    if (!isOwner && !userIdMatch && meta.publicationState !== 'published') {
+      const pGrant = await platformGrantForGraph(env, opts.caller, id, meta.metaArea || '')
+      if (pGrant) blockMedia = !pGrant.includeMedia
+    }
+  }
+  const graphData = await shapeGraphData(env, parsedRaw, { ...opts, blockMedia })
   graphData.created_date = result.created_date
   graphData.updated_at = result.updated_at
 
@@ -2991,8 +3012,21 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     }
   }
   for (const [home, entry] of grantedIn) {
-    const store = await sharedWorldStore(env, home)
+    const isPlat = home === PLATFORM_WORLD
+    const store = isPlat ? platformStore(env) : await sharedWorldStore(env, home)
     if (!store) continue
+    const rowWorld = isPlat ? null : home
+    // 0. Full platform delegation (scope_type = 'world' on vegvisr.org)
+    if (isPlat && entry.allWorld) {
+      const c = [...areaClause]
+      const whereSql = c.length ? `WHERE ${c.join(' AND ')}` : ''
+      const page = await store.all(`${selectSql} ${whereSql} ORDER BY created_date ASC LIMIT ?`, [...areaBind, cap + 1])
+      for (const r of page) {
+        if (seenShared.has(r.id)) continue
+        seenShared.add(r.id)
+        rows.push({ ...r, _world: rowWorld, _sharedVia: entry.allWorld.via, _sharedMode: entry.allWorld.mode })
+      }
+    }
     // 1. Explicit graph / graph_set grants
     const ids = [...entry.byId.keys()].filter((id) => !seenShared.has(id))
     if (ids.length) {
@@ -3002,7 +3036,7 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
         if (seenShared.has(r.id)) continue
         seenShared.add(r.id)
         const g = entry.byId.get(r.id)
-        rows.push({ ...r, _world: home, _sharedVia: g?.via, _sharedMode: g?.mode })
+        rows.push({ ...r, _world: rowWorld, _sharedVia: g?.via, _sharedMode: g?.mode })
       }
     }
     // 2. Dynamic meta_area grants
@@ -3023,7 +3057,7 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
         if (!tags.includes(mg.tag.replace(/^#/, ''))) continue
         if (seenShared.has(r.id)) continue
         seenShared.add(r.id)
-        rows.push({ ...r, _world: home, _sharedVia: mg.via, _sharedMode: mg.mode })
+        rows.push({ ...r, _world: rowWorld, _sharedVia: mg.via, _sharedMode: mg.mode })
       }
     }
   }

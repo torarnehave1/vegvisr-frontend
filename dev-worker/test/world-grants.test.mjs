@@ -29,6 +29,7 @@ const FOUNDER = authFor('founder@enkel.example', 'Admin')
 const OTHER_FOUNDER = authFor('other@partner.example', 'Admin')
 const SUPER_DELEGATED = authFor('helper@vegr.ai', 'Superadmin')
 const SUPER_UNLISTED = authFor('other-super@vegr.ai', 'Superadmin')
+const SYSOWNER = authFor('torarne@vegvisr.org', 'Superadmin')
 
 let privateJwk, env, worldDbs, realFetch
 
@@ -40,6 +41,8 @@ before(async () => {
 beforeEach(() => {
   const { env: p } = freshDb()
   p.vegvisr_org.db.exec(`
+    CREATE TABLE system_owners (email TEXT PRIMARY KEY);
+    INSERT INTO system_owners VALUES ('torarne@vegvisr.org');
     CREATE TABLE world_founders (id TEXT, founder_email TEXT, account_holder_email TEXT, hosting_model TEXT, cf_account_id TEXT, domain TEXT, created_at TEXT);
     INSERT INTO world_founders VALUES ('a', 'founder@enkel.example', NULL, 'own_account', 'acc', '${WORLD}', '2026-10-18');
     INSERT INTO world_founders VALUES ('b', 'other@partner.example', NULL, 'own_account', 'acc2', '${OTHER}', '2026-10-18');
@@ -201,5 +204,47 @@ describe('world_access_grants', () => {
     }))
     const readAllowed = okr(await call(other, 'get_graph', { graphId: gAudio }))
     assert.equal(readAllowed.nodes.find((n) => n.id === 'a1').path, 'https://r2.example/private.mp3')
+  })
+
+  test('Vegvisr.org Plattform (vegvisr.org): system owner grants dynamic meta_area on platform graphs', async () => {
+    const sys = await connect(SYSOWNER)
+    const founder = await connect(FOUNDER)
+    const other = await connect(OTHER_FOUNDER)
+
+    // Create a private platform graph (no world) with an audio node
+    const plat = okr(await call(sys, 'create_graph', {
+      title: 'Platform Guide',
+      metaArea: '#PLATTFORM-DELT',
+      nodes: [
+        { id: 't1', label: 'Intro', type: 'fulltext', info: 'Hello platform' },
+        { id: 'a1', label: 'Clip', type: 'audio', info: 'Private clip', path: 'https://r2.example/plat.mp3' },
+      ],
+    }))
+    // Without a grant, other World founder cannot open private platform graph
+    assert.equal(code(await call(other, 'get_graph', { graphId: plat.graphId })), 'FORBIDDEN_GRAPH')
+    // Non-systemowner cannot grant on Vegvisr.org Plattform
+    assert.equal(
+      code(await call(founder, 'grant_world_access', {
+        sourceWorld: 'Vegvisr.org Plattform', scopeType: 'meta_area', scopeValue: '#PLATTFORM-DELT', granteeType: 'world', granteeId: OTHER, permission: 'read',
+      })),
+      'FORBIDDEN_GRAPH',
+    )
+
+    // Systemowner grants dynamic meta_area on 'Vegvisr.org Plattform' -> canonical 'vegvisr.org'
+    const gr = okr(await call(sys, 'grant_world_access', {
+      sourceWorld: 'Vegvisr.org Plattform', scopeType: 'meta_area', scopeValue: '#PLATTFORM-DELT', granteeType: 'world', granteeId: OTHER, permission: 'read',
+    }))
+    assert.equal(gr.grant.sourceWorld, 'vegvisr.org')
+
+    // Recipient opens platform graph with audio blocked by default, and sees it in graph_index
+    const read = okr(await call(other, 'get_graph', { graphId: plat.graphId }))
+    assert.equal(read.nodes.find((n) => n.id === 'a1').path, null)
+    assert.equal(read.nodes.find((n) => n.id === 'a1').metadata?.mediaBlocked, true)
+    const idx = okr(await call(other, 'graph_index', { scope: 'all' }))
+    assert.equal(idx.graphs.some((g) => g.graphId === plat.graphId), true)
+
+    // Revoke immediately blocks access again
+    okr(await call(sys, 'revoke_world_grant', { sourceWorld: 'vegvisr.org', grantId: gr.grant.id }))
+    assert.equal(code(await call(other, 'get_graph', { graphId: plat.graphId })), 'FORBIDDEN_GRAPH')
   })
 })
