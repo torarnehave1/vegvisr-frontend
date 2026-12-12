@@ -74,6 +74,30 @@ async function getUserApiKey(env, userId, provider) {
   }
 }
 
+async function getUserAzureConfig(env, userId) {
+  const [userKey, userEndpoint] = userId
+    ? await Promise.all([
+        getUserApiKey(env, userId, 'azure'),
+        getUserApiKey(env, userId, 'azure-endpoint'),
+      ])
+    : [null, null];
+  let customOrigin = null;
+  if (userEndpoint) {
+    try {
+      customOrigin = new URL(userEndpoint.trim()).origin;
+    } catch {
+      /* ignore malformed URL */
+    }
+  }
+  const hasUserAzure = Boolean(userKey);
+  return {
+    apiKey: userKey || env.AZURE_OPENAI_API_KEY || null,
+    origin: customOrigin || 'https://vegraichat.openai.azure.com',
+    hasCustomEndpoint: Boolean(customOrigin),
+    keySource: hasUserAzure ? 'user-azure' : 'azure-eu',
+  };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -150,9 +174,14 @@ export default {
         return await handleAudio(request, env, corsHeaders);
       }
 
-      // Live speech to text (gpt-live-transcribe) over a WebSocket — signed-in users only
+      // Live speech to text (gpt-live-transcribe / Azure gpt-realtime) over a WebSocket — signed-in users only
       if (pathname === '/live-transcribe') {
-        return handleLiveTranscribe(request, env, corsHeaders);
+        return handleLiveTranscribe(request, env, corsHeaders, 'transcribe');
+      }
+
+      // Live voice-to-voice (Azure Foundry gpt-realtime) over a WebSocket — signed-in users only
+      if (pathname === '/live-voice') {
+        return handleLiveTranscribe(request, env, corsHeaders, 'voice');
       }
 
       // Successor to whisper-1 (shuts down 26 Feb 2027) — forces model gpt-transcribe
@@ -163,6 +192,11 @@ export default {
       // Azure EU Data Zone transcription (Sweden Central, EUR Data Zone) — forces model azure-eu-transcribe
       if (pathname === '/azure-eu-transcribe' && request.method === 'POST') {
         return await handleAudio(request, env, corsHeaders, 'azure-eu-transcribe');
+      }
+
+      // Per-user transcription engine preference shared across VEGR.AI and vegvisr-realtime
+      if (pathname === '/preferences/transcribe-engine' && (request.method === 'GET' || request.method === 'PUT')) {
+        return await handleTranscribeEnginePreference(request, env, corsHeaders);
       }
 
       // Branding JSON generation
@@ -825,6 +859,78 @@ async function handleImageEdits(request, env, corsHeaders) {
   }
 }
 
+const VALID_TRANSCRIBE_ENGINES = new Set(['gpt-transcribe', 'azure-eu-transcribe', 'cloudflare', 'openai']);
+const DEFAULT_TRANSCRIBE_ENGINE = 'gpt-transcribe';
+
+async function ensureTranscribePrefsTable(env) {
+  await env.DB.prepare(
+    'CREATE TABLE IF NOT EXISTS user_transcribe_preferences (user_id TEXT PRIMARY KEY, engine TEXT NOT NULL, updated_at TEXT NOT NULL)'
+  ).run();
+}
+
+async function handleTranscribeEnginePreference(request, env, corsHeaders) {
+  const userId = await verifiedUserId(request, env);
+  if (!userId) {
+    return new Response(JSON.stringify({ success: false, error: 'Authentication required (X-API-Token)' }), {
+      status: 401,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+  if (!env.DB) {
+    return new Response(JSON.stringify({ success: false, error: 'Database binding not configured' }), {
+      status: 500,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+  await ensureTranscribePrefsTable(env);
+
+  if (request.method === 'GET') {
+    const row = await env.DB
+      .prepare('SELECT engine, updated_at FROM user_transcribe_preferences WHERE user_id = ?1 LIMIT 1')
+      .bind(userId)
+      .first();
+    const engine = row && VALID_TRANSCRIBE_ENGINES.has(row.engine) ? row.engine : DEFAULT_TRANSCRIBE_ENGINE;
+    return new Response(JSON.stringify({
+      success: true,
+      engine,
+      isDefault: !row,
+      updatedAt: row?.updated_at || null,
+    }), {
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+
+  let body = null;
+  try {
+    body = await request.json();
+  } catch {
+    body = null;
+  }
+  const engine = typeof body?.engine === 'string' ? body.engine.trim() : '';
+  if (!VALID_TRANSCRIBE_ENGINES.has(engine)) {
+    return new Response(JSON.stringify({
+      success: false,
+      error: `Invalid engine "${engine}". Allowed: ${Array.from(VALID_TRANSCRIBE_ENGINES).join(', ')}`,
+    }), {
+      status: 400,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare(
+      'INSERT INTO user_transcribe_preferences (user_id, engine, updated_at) VALUES (?1, ?2, ?3) ' +
+      'ON CONFLICT(user_id) DO UPDATE SET engine = excluded.engine, updated_at = excluded.updated_at'
+    )
+    .bind(userId, engine, now)
+    .run();
+
+  return new Response(JSON.stringify({ success: true, engine, updatedAt: now }), {
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
 // Handle audio transcription endpoint
 async function handleAudio(request, env, corsHeaders, forcedModel = null) {
   try {
@@ -883,7 +989,8 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
     }
 
     if (isAzureEu) {
-      const azureKey = env.AZURE_OPENAI_API_KEY;
+      const azure = await getUserAzureConfig(env, await verifiedUserId(request, env, userId));
+      const azureKey = azure.apiKey;
       if (!azureKey) {
         return new Response(JSON.stringify({
           success: false,
@@ -894,8 +1001,9 @@ async function handleAudio(request, env, corsHeaders, forcedModel = null) {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       }
-      const azureUrl = env.AZURE_OPENAI_TRANSCRIBE_URL ||
-        'https://vegraichat.openai.azure.com/openai/deployments/gpt-4o-transcribe/audio/transcriptions?api-version=2025-03-01-preview';
+      const azureUrl = (azure.hasCustomEndpoint || !env.AZURE_OPENAI_TRANSCRIBE_URL)
+        ? `${azure.origin}/openai/deployments/gpt-4o-transcribe/audio/transcriptions?api-version=2025-03-01-preview`
+        : env.AZURE_OPENAI_TRANSCRIBE_URL;
       const azureForm = new FormData();
       azureForm.append('file', outgoingFile);
       azureForm.append('model', 'gpt-4o-transcribe');
@@ -1142,13 +1250,106 @@ function liveSessionUpdate(opts = {}) {
   };
 }
 
+function azureLiveSessionUpdate(opts = {}) {
+  const transcription = { model: 'gpt-4o-transcribe' };
+  const languages = (Array.isArray(opts.languages) ? opts.languages : [])
+    .filter((l) => typeof l === 'string' && /^[a-z]{2,3}(-[a-z]{2})?$/i.test(l.trim())).map((l) => l.trim().toLowerCase());
+  // gpt-realtime only accepts a single ISO-639-1 `language`; omit when multiple (e.g. no + en) so it auto-detects both.
+  if (languages.length === 1) transcription.language = languages[0];
+  const promptParts = [];
+  if (typeof opts.prompt === 'string' && opts.prompt.trim()) promptParts.push(opts.prompt.trim().slice(0, 1500));
+  const keywords = (Array.isArray(opts.keywords) ? opts.keywords : [])
+    .filter((k) => typeof k === 'string').map((k) => k.replace(/[<>\r\n]/g, ' ').trim()).filter(Boolean).slice(0, 100);
+  if (keywords.length) promptParts.push('Vocabulary: ' + keywords.join(', '));
+  if (languages.length > 1) promptParts.push(`Languages: ${languages.join(', ')}`);
+  if (promptParts.length) transcription.prompt = promptParts.join('\n').slice(0, 2000);
+  return {
+    type: 'session.update',
+    session: {
+      type: 'realtime',
+      output_modalities: ['text'],
+      audio: {
+        input: {
+          format: { type: 'audio/pcm', rate: 24000 },
+          transcription,
+          turn_detection: null
+        }
+      }
+    }
+  };
+}
+
+function azureVoiceSessionUpdate(opts = {}) {
+  const transcription = { model: 'gpt-4o-transcribe' };
+  const languages = (Array.isArray(opts.languages) ? opts.languages : [])
+    .filter((l) => typeof l === 'string' && /^[a-z]{2,3}(-[a-z]{2})?$/i.test(l.trim())).map((l) => l.trim().toLowerCase());
+  if (languages.length === 1) transcription.language = languages[0];
+  const keywords = (Array.isArray(opts.keywords) ? opts.keywords : [])
+    .filter((k) => typeof k === 'string').map((k) => k.replace(/[<>\r\n]/g, ' ').trim()).filter(Boolean).slice(0, 100);
+  if (keywords.length || languages.length > 1) {
+    const parts = [];
+    if (keywords.length) parts.push('Vocabulary: ' + keywords.join(', '));
+    if (languages.length > 1) parts.push(`Languages: ${languages.join(', ')}`);
+    transcription.prompt = parts.join('\n').slice(0, 2000);
+  }
+  const baseInstructions = typeof opts.instructions === 'string' && opts.instructions.trim()
+    ? opts.instructions.trim().slice(0, 3000)
+    : 'You are VEGR.AI, a helpful, concise voice assistant. Reply naturally in the same language the user speaks (Norwegian or English). When the user asks to inspect, search, create, update, or run anything in VEGR.AI (graphs, nodes, flows, agents, contacts, emails, SMS, Realtime rooms/slugs, albums, or web pages), call the run_vegr_task tool with a clear description of the request, then summarize the tool result concisely for the user.';
+  const ctx = typeof opts.context === 'string' && opts.context.trim()
+    ? `\n\nCurrent UI context: ${opts.context.trim().slice(0, 800)}`
+    : '';
+  const instructions = baseInstructions + ctx;
+  const voice = typeof opts.voice === 'string' && opts.voice.trim() ? opts.voice.trim() : 'alloy';
+  return {
+    type: 'session.update',
+    session: {
+      type: 'realtime',
+      output_modalities: ['audio'],
+      instructions,
+      tools: [
+        {
+          type: 'function',
+          name: 'run_vegr_task',
+          description: 'Send a task or question that needs VEGR.AI MCP tools or workspace context (graphs, nodes, flows, agents, contacts, emails, SMS, Realtime slugs, albums, web search) to the main VEGR.AI agent and return its result.',
+          parameters: {
+            type: 'object',
+            properties: {
+              task: { type: 'string', description: 'Clear task or question for the VEGR.AI agent.' }
+            },
+            required: ['task']
+          }
+        }
+      ],
+      tool_choice: 'auto',
+      audio: {
+        input: {
+          format: { type: 'audio/pcm', rate: 24000 },
+          transcription,
+          turn_detection: {
+            type: 'server_vad',
+            threshold: 0.5,
+            prefix_padding_ms: 300,
+            silence_duration_ms: 550,
+            create_response: true,
+            interrupt_response: true
+          }
+        },
+        output: {
+          format: { type: 'audio/pcm', rate: 24000 },
+          voice
+        }
+      }
+    }
+  };
+}
+
 function bytesToBase64(bytes) {
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
 
-async function handleLiveTranscribe(request, env, corsHeaders) {
+async function handleLiveTranscribe(request, env, corsHeaders, mode = 'transcribe') {
   if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') {
     return new Response(JSON.stringify({ error: 'Expected a WebSocket (Upgrade: websocket)' }), {
       status: 426,
@@ -1198,6 +1399,18 @@ async function handleLiveTranscribe(request, env, corsHeaders) {
       let m = null;
       try { m = JSON.parse(data); } catch (_) { return; }
       if (m?.type === 'commit') forward(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+      else if (m?.type === 'interrupt') forward(JSON.stringify({ type: 'response.cancel' }));
+      else if (m?.type === 'tool_result' && typeof m.call_id === 'string') {
+        forward(JSON.stringify({
+          type: 'conversation.item.create',
+          item: {
+            type: 'function_call_output',
+            call_id: m.call_id,
+            output: typeof m.output === 'string' ? m.output : JSON.stringify(m.output ?? '')
+          }
+        }));
+        forward(JSON.stringify({ type: 'response.create' }));
+      }
       else if (m?.type === 'stop') close(1000, 'stopped');
       return;
     }
@@ -1215,27 +1428,39 @@ async function handleLiveTranscribe(request, env, corsHeaders) {
       started = true;
       const user = await liveUser(env, m.token);
       if (!user) return fail('Sign in to use live transcription', 4401);
-      const userKey = await getUserApiKey(env, user.user_id, 'openai');
+      const isVoice = mode === 'voice';
+      const useAzure = isVoice || m.engine === 'azure-realtime' || m.engine === 'azure-eu-transcribe';
+      const azure = useAzure ? await getUserAzureConfig(env, user.user_id) : null;
+      const userKey = useAzure ? null : await getUserApiKey(env, user.user_id, 'openai');
       // vegr.ai sends requireUserKey: true (2026-12-02) — no platform key for its users.
-      if (!userKey && m.requireUserKey === true) return fail(NO_USER_KEY, 4403);
-      const key = userKey || env.OPENAI_API_KEY;
-      if (!key) return fail('OpenAI API key not configured', 4500);
+      if (!useAzure && !userKey && m.requireUserKey === true) return fail(NO_USER_KEY, 4403);
+      const key = useAzure ? azure?.apiKey : (userKey || env.OPENAI_API_KEY);
+      if (!key) return fail(useAzure ? 'Azure OpenAI API key not configured' : 'OpenAI API key not configured', 4500);
 
       let resp;
       try {
-        resp = await fetch('https://api.openai.com/v1/realtime?intent=transcription', {
-          headers: { Upgrade: 'websocket', Authorization: `Bearer ${key}` }
-        });
+        if (useAzure) {
+          const azureRealtimeUrl = (azure.hasCustomEndpoint || !env.AZURE_OPENAI_REALTIME_URL)
+            ? `${azure.origin}/openai/v1/realtime?model=gpt-realtime`
+            : env.AZURE_OPENAI_REALTIME_URL;
+          resp = await fetch(azureRealtimeUrl, {
+            headers: { Upgrade: 'websocket', 'api-key': key }
+          });
+        } else {
+          resp = await fetch('https://api.openai.com/v1/realtime?intent=transcription', {
+            headers: { Upgrade: 'websocket', Authorization: `Bearer ${key}` }
+          });
+        }
       } catch (e) {
         return fail('Could not reach OpenAI: ' + e.message);
       }
       if (!resp.webSocket) {
         const body = await resp.text().catch(() => '');
-        return fail(`OpenAI refused the live session (HTTP ${resp.status}) ${body.slice(0, 200)}`);
+        return fail(`${useAzure ? 'Azure OpenAI' : 'OpenAI'} refused the live session (HTTP ${resp.status}) ${body.slice(0, 200)}`);
       }
       upstream = resp.webSocket;
       upstream.accept();
-      console.log('🎙️ live session', { email: user.email, key: userKey ? 'user' : 'system' });
+      console.log('🎙️ live session', { email: user.email, key: useAzure ? azure.keySource : (userKey ? 'user' : 'system') });
 
       upstream.addEventListener('message', (e) => {
         const text = typeof e.data === 'string' ? e.data : new TextDecoder().decode(e.data);
@@ -1251,7 +1476,7 @@ async function handleLiveTranscribe(request, env, corsHeaders) {
       upstream.addEventListener('close', () => close(1000, 'OpenAI closed the session'));
       upstream.addEventListener('error', () => fail('The connection to OpenAI failed'));
 
-      upstream.send(JSON.stringify(liveSessionUpdate(m)));
+      upstream.send(JSON.stringify(isVoice ? azureVoiceSessionUpdate(m) : useAzure ? azureLiveSessionUpdate(m) : liveSessionUpdate(m)));
       // If OpenAI names its acknowledgement differently, do not hang: an error would have arrived by now.
       setTimeout(() => { if (!ready && !closed) markReady(); }, 4000);
       timer = setTimeout(() => fail('The live session reached its 10-minute limit', 4408), LIVE_MAX_MS);
