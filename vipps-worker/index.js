@@ -25,6 +25,12 @@ import {
   deletePaymentConnection,
   resolveVippsEnvForWorld,
 } from './connections.js'
+import {
+  createStripeProduct,
+  listStripeProducts,
+  createStripeCheckoutSession,
+  listStripePayments,
+} from './stripe.js'
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -249,6 +255,40 @@ export default {
         const res = await deletePaymentConnection(env, user, mConnDel[1], worldId)
         console.log(JSON.stringify({ event: 'payment_connection_deleted', provider: mConnDel[1], worldId: res.worldId, actor: user.email }))
         return json(res)
+      }
+
+      // ── Per-World Stripe Products, Checkout & Payments ──
+      if (path === '/vipps/stripe/products' && request.method === 'GET') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const worldId = url.searchParams.get('worldId') || ''
+        const limit = url.searchParams.get('limit') || '25'
+        return json({ ok: true, ...(await listStripeProducts(env, user, { worldId, limit })) })
+      }
+
+      if (path === '/vipps/stripe/products' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const product = await createStripeProduct(env, user, body)
+        console.log(JSON.stringify({ event: 'stripe_product_created', id: product.id, priceId: product.priceId, worldId: product.worldId, mode: product.mode, actor: user.email }))
+        return json({ ok: true, product }, 201)
+      }
+
+      if (path === '/vipps/stripe/checkout' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}))
+        const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
+        const session = await createStripeCheckoutSession(env, { ...body, backUrl })
+        console.log(JSON.stringify({ event: 'stripe_checkout_created', sessionId: session.sessionId, worldId: session.worldId, mode: session.mode }))
+        return json({ ok: true, ...session }, 201)
+      }
+
+      if (path === '/vipps/stripe/payments' && request.method === 'GET') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const worldId = url.searchParams.get('worldId') || ''
+        const limit = url.searchParams.get('limit') || '20'
+        return json({ ok: true, ...(await listStripePayments(env, user, { worldId, limit })) })
       }
 
       if (path === '/vipps/products' && request.method === 'GET') {

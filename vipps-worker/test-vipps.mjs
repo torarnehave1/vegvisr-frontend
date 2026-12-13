@@ -25,6 +25,12 @@ import {
   deletePaymentConnection,
   resolveVippsEnvForWorld,
 } from './connections.js'
+import {
+  createStripeProduct,
+  listStripeProducts,
+  createStripeCheckoutSession,
+  listStripePayments,
+} from './stripe.js'
 
 function d1() {
   const db = new DatabaseSync(':memory:')
@@ -230,6 +236,38 @@ assert.equal(resolvedEnv.VIPPS_CLIENT_ID, 'cid-sd')
 
 const retested = await testStoredConnection(env, founderUser, 'stripe', 'sodesign.no', { fetch: connFetch })
 assert.equal(retested.ok, true)
+
+// 9. Per-World Stripe products, checkout session, and payments listing.
+const stripeApiFetch = async (url, init = {}) => {
+  const u = String(url)
+  assert.equal(init.headers.Authorization, 'Bearer sk_test_1234567890abcdef')
+  if (u === 'https://api.stripe.com/v1/products' && init.method === 'POST') {
+    return new Response(JSON.stringify({ id: 'prod_sd1', name: 'Småstrikk til jul', description: 'Oppskrift' }), { status: 200 })
+  }
+  if (u === 'https://api.stripe.com/v1/prices' && init.method === 'POST') {
+    return new Response(JSON.stringify({ id: 'price_sd1', unit_amount: 17500, currency: 'nok' }), { status: 200 })
+  }
+  if (u.startsWith('https://api.stripe.com/v1/prices?') && init.method === 'GET') {
+    return new Response(JSON.stringify({ data: [{ id: 'price_sd1', unit_amount: 17500, currency: 'nok', product: { id: 'prod_sd1', name: 'Småstrikk til jul', active: true, metadata: { world_id: 'sodesign.no' } } }] }), { status: 200 })
+  }
+  if (u === 'https://api.stripe.com/v1/checkout/sessions' && init.method === 'POST') {
+    assert.match(String(init.body), /price_sd1/)
+    assert.match(String(init.body), /vipps-test\.sodesign\.no/)
+    return new Response(JSON.stringify({ id: 'cs_test_123', url: 'https://checkout.stripe.com/c/pay/cs_test_123' }), { status: 200 })
+  }
+  if (u.startsWith('https://api.stripe.com/v1/checkout/sessions?') && init.method === 'GET') {
+    return new Response(JSON.stringify({ data: [{ id: 'cs_test_123', status: 'complete', payment_status: 'paid', amount_total: 17500, currency: 'nok', customer_details: { email: 'buyer@example.com' }, created: 1797180000 }] }), { status: 200 })
+  }
+  throw new Error(`Unexpected Stripe fetch ${init.method} ${u}`)
+}
+const sp = await createStripeProduct(env, founderUser, { name: 'Småstrikk til jul', amountMinor: 17500, worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
+assert.equal(sp.priceId, 'price_sd1')
+const spList = await listStripeProducts(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
+assert.equal(spList.products.length, 1)
+const sc = await createStripeCheckoutSession(env, { priceId: 'price_sd1', worldId: 'sodesign.no', backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: stripeApiFetch })
+assert.equal(sc.url, 'https://checkout.stripe.com/c/pay/cs_test_123')
+const spays = await listStripePayments(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
+assert.equal(spays.payments[0].paymentStatus, 'paid')
 
 await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no')
 assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 1)

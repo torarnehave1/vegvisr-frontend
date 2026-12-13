@@ -10220,6 +10220,171 @@ document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) 
       )
     },
   )
+
+  // ── Stripe per-World Products, Checkout & Payments (via vipps-worker /vipps/stripe/*) ──
+  function stripeButtonSnippet(product) {
+    const priceLabel = `${(Number(product.amountMinor) / 100).toFixed(2).replace('.', ',')} ${product.currency || 'NOK'}`
+    const worldAttr = product.worldId || ''
+    return `<button type="button" data-stripe-price="${product.priceId}" data-stripe-world="${worldAttr}" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 24px;border:0;border-radius:999px;background:#635bff;color:#fff;font:700 16px/1 system-ui,-apple-system,sans-serif;cursor:pointer">Betal ${priceLabel} med kort</button>
+<script>
+document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const r = await fetch('${VIPPS_API}/stripe/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          priceId: '${product.priceId}',
+          worldId: btn.getAttribute('data-stripe-world') || window.location.hostname.split('.').slice(-2).join('.'),
+          backUrl: window.location.href
+        })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.url) throw new Error(d.error || 'Stripe checkout failed');
+      window.location.href = d.url;
+    } catch (e) {
+      alert(e.message || 'Kunne ikke starte Stripe-betaling');
+      btn.disabled = false;
+    }
+  });
+});
+</script>`
+  }
+
+  server.registerTool(
+    'stripe_create_product',
+    {
+      title: 'Create a Stripe product and Checkout button for a landing page',
+      description:
+        'Create a product and price in the user\'s connected Stripe account (configured in Connections → Payments) ' +
+        'and return a ready-to-embed "Betal med kort" HTML/JS Checkout button snippet for any landing page html-node. ' +
+        'Pass amountNok (e.g. 175) OR amountMinor (øre, e.g. 17500). Requires the graph:write scope.',
+      inputSchema: {
+        name: z.string().min(1).max(120).describe('Product title shown in Stripe Checkout and on the landing page.'),
+        amountNok: z.number().positive().optional().describe('Price in major units (e.g. 175 NOK). Converted to minor units.'),
+        amountMinor: z.number().int().positive().optional().describe('Price in minor units (e.g. 17500 øre). Overrides amountNok if both given.'),
+        currency: z.string().min(3).max(3).optional().describe('3-letter currency code. Defaults to "NOK".'),
+        description: z.string().max(400).optional().describe('Short product description.'),
+        worldId: z.string().max(120).optional().describe('World domain whose connected Stripe account to use, e.g. "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const amountMinor = args.amountMinor != null ? Math.round(args.amountMinor) : args.amountNok != null ? Math.round(args.amountNok * 100) : 0
+      if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+        return err(gs.ERR.INVALID_INPUT, 'Provide a positive amountNok (e.g. 175) or amountMinor (øre, e.g. 17500).')
+      }
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token.')
+      const r = await fetch(`${VIPPS_API}/stripe/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+        body: JSON.stringify({
+          name: args.name,
+          description: args.description,
+          amountMinor,
+          currency: args.currency || 'NOK',
+          worldId: args.worldId,
+        }),
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok || !data?.product) {
+        return err(gs.ERR.INVALID_INPUT, data?.error || `Stripe request failed (HTTP ${r.status})`)
+      }
+      const snippet = stripeButtonSnippet(data.product)
+      const out = {
+        success: true,
+        product: data.product,
+        checkoutEndpoint: `${VIPPS_API}/stripe/checkout`,
+        buttonSnippet: snippet,
+      }
+      return ok(
+        out,
+        `Created Stripe product "${data.product.name}" (productId: ${data.product.id}, priceId: ${data.product.priceId}, mode: ${data.product.mode}) — ${(data.product.amountMinor / 100).toFixed(2)} ${data.product.currency}.\n\nEmbed this button snippet inside your landing page html-node:\n\n\`\`\`html\n${snippet}\n\`\`\``,
+      )
+    },
+  )
+
+  server.registerTool(
+    'stripe_list_products',
+    {
+      title: 'List Stripe products in the connected Stripe account',
+      description: 'List active products and prices from the user\'s connected Stripe account (Connections → Payments). Requires the graph:read scope.',
+      inputSchema: {
+        worldId: z.string().max(120).optional().describe('World domain whose Stripe account to query, e.g. "sodesign.no".'),
+        limit: z.number().int().min(1).max(50).optional().describe('Maximum number of prices to return (default 25).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token.')
+      const qs = new URLSearchParams()
+      if (args.worldId) qs.set('worldId', args.worldId)
+      if (args.limit) qs.set('limit', String(args.limit))
+      const r = await fetch(`${VIPPS_API}/stripe/products${qs.toString() ? `?${qs}` : ''}`, {
+        headers: { 'X-API-Token': token },
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) return err(gs.ERR.INVALID_INPUT, data?.error || `Stripe request failed (HTTP ${r.status})`)
+      const list = data.products || []
+      const summary = list.length
+        ? list.map((p) => `• ${p.name} — ${(p.amountMinor / 100).toFixed(2)} ${p.currency} (priceId: ${p.priceId})`).join('\n')
+        : 'No active Stripe products found.'
+      return ok({ success: true, mode: data.mode, worldId: data.worldId, products: list }, `Stripe (${data.mode || 'test'}):\n${summary}`)
+    },
+  )
+
+  server.registerTool(
+    'stripe_list_payments',
+    {
+      title: 'List recent Stripe Checkout payments',
+      description: 'List recent Stripe Checkout sessions and payment statuses from the user\'s connected Stripe account. Requires the graph:read scope.',
+      inputSchema: {
+        worldId: z.string().max(120).optional().describe('World domain whose Stripe account to query, e.g. "sodesign.no".'),
+        limit: z.number().int().min(1).max(50).optional().describe('Maximum number of sessions to return (default 20).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token.')
+      const qs = new URLSearchParams()
+      if (args.worldId) qs.set('worldId', args.worldId)
+      if (args.limit) qs.set('limit', String(args.limit))
+      const r = await fetch(`${VIPPS_API}/stripe/payments${qs.toString() ? `?${qs}` : ''}`, {
+        headers: { 'X-API-Token': token },
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) return err(gs.ERR.INVALID_INPUT, data?.error || `Stripe request failed (HTTP ${r.status})`)
+      const list = data.payments || []
+      const summary = list.length
+        ? list
+            .map(
+              (p) =>
+                `• ${p.id} — ${p.paymentStatus} (${p.status}) · ${p.amountTotal != null ? (p.amountTotal / 100).toFixed(2) : '?'} ${p.currency || ''}${p.customerEmail ? ` · ${p.customerEmail}` : ''}`,
+            )
+            .join('\n')
+        : 'No Stripe Checkout sessions found yet.'
+      return ok({ success: true, mode: data.mode, worldId: data.worldId, payments: list }, `Stripe (${data.mode || 'test'}):\n${summary}`)
+    },
+  )
 }
 
 /** A zod shape from a validated manifest's fields. */
@@ -10441,4 +10606,7 @@ export const TOOL_NAMES = [
   'vipps_create_product',
   'vipps_list_products',
   'vipps_get_payment',
+  'stripe_create_product',
+  'stripe_list_products',
+  'stripe_list_payments',
 ]
