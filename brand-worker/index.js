@@ -495,7 +495,7 @@ ${message}`;
           return new Response(injectContactFormScript(html), {
             headers: {
               "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+              "Cache-Control": "no-cache",
               ...CORS_READ_HEADERS
             }
           });
@@ -509,6 +509,15 @@ ${message}`;
       } else if (url.pathname.startsWith("/mystmkrasave") || url.pathname.startsWith("/generate-header-image") || url.pathname.startsWith("/grok-ask") || url.pathname.startsWith("/grok-elaborate") || url.pathname.startsWith("/apply-style-template")) {
         targetUrl = "https://api.vegvisr.org" + url.pathname + url.search;
       } else {
+        const hostLower = url.hostname.toLowerCase();
+        const isVegvisrHost = hostLower === "vegvisr.org" || hostLower.endsWith(".vegvisr.org");
+        const isAssetOrApi = url.pathname.startsWith("/assets/") || url.pathname.startsWith("/api/") || url.pathname === "/branding.json" || url.pathname === "/favicon.ico";
+        if (!isVegvisrHost && !isAssetOrApi) {
+          return new Response(
+            `<!doctype html><html lang="no"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ikke publisert ennå</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#faf8f5;color:#1f2937;font-family:system-ui,-apple-system,sans-serif}.box{max-width:420px;background:#fff;border:1px solid #e5e2dc;border-radius:16px;padding:28px;text-align:center}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#6b7280;font-size:14px;line-height:1.5}</style></head><body><main class="box"><h1>Denne siden er ikke publisert ennå</h1><p>Ingen publisert side er koblet til <strong>${url.hostname}</strong> ennå.</p></main></body></html>`,
+            { status: 404, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+          );
+        }
         targetUrl = "https://www.vegvisr.org" + url.pathname + url.search;
       }
       const headers = new Headers(request.headers);
