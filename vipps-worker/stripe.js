@@ -6,39 +6,62 @@ function normWorld(w) {
   return String(w || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]
 }
 
-export async function resolveStripeConnection(env, { worldId = '', ownerEmail = '' } = {}) {
+export async function resolveStripeConnection(env, { worldId = '', ownerEmail = '', mode = '' } = {}) {
   if (!env.vegvisr_org) throw new VippsError('Database not configured.', 500, 'missing_config')
   await ensureConnectionsTable(env.vegvisr_org)
   const w = normWorld(worldId)
   const email = String(ownerEmail || '').trim().toLowerCase()
+  const rawMode = String(mode || '').trim().toLowerCase()
+  const m = rawMode === 'live' || rawMode === 'prod' ? 'prod' : rawMode === 'test' ? 'test' : ''
   let row = null
   if (w) {
-    row = await env.vegvisr_org
-      .prepare(
-        `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
-         FROM payment_connections
-         WHERE provider = 'stripe' AND world_id = ?1 AND status = 'connected'
-         ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .bind(w)
-      .first()
+    row = m
+      ? await env.vegvisr_org
+          .prepare(
+            `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
+             FROM payment_connections
+             WHERE provider = 'stripe' AND world_id = ?1 AND mode = ?2 AND status = 'connected'
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .bind(w, m)
+          .first()
+      : await env.vegvisr_org
+          .prepare(
+            `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
+             FROM payment_connections
+             WHERE provider = 'stripe' AND world_id = ?1 AND status = 'connected'
+             ORDER BY CASE WHEN mode = 'test' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+          )
+          .bind(w)
+          .first()
   }
   if (!row && email) {
-    row = await env.vegvisr_org
-      .prepare(
-        `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
-         FROM payment_connections
-         WHERE provider = 'stripe' AND lower(owner_email) = ?1 AND status = 'connected'
-         ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .bind(email)
-      .first()
+    row = m
+      ? await env.vegvisr_org
+          .prepare(
+            `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
+             FROM payment_connections
+             WHERE provider = 'stripe' AND lower(owner_email) = ?1 AND mode = ?2 AND status = 'connected'
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .bind(email, m)
+          .first()
+      : await env.vegvisr_org
+          .prepare(
+            `SELECT id, owner_email AS ownerEmail, world_id AS worldId, mode, label, encrypted_json
+             FROM payment_connections
+             WHERE provider = 'stripe' AND lower(owner_email) = ?1 AND status = 'connected'
+             ORDER BY CASE WHEN mode = 'test' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+          )
+          .bind(email)
+          .first()
   }
   if (!row?.encrypted_json) {
+    const modeLabel = m === 'prod' ? ' (Live)' : m === 'test' ? ' (Test)' : ''
     throw new VippsError(
       w
-        ? `No Stripe account connected for "${w}". Connect Stripe in VEGR.AI → Connections → Payments first.`
-        : 'No Stripe account connected. Connect Stripe in VEGR.AI → Connections → Payments first.',
+        ? `No Stripe${modeLabel} account connected for "${w}". Connect Stripe${modeLabel} in VEGR.AI → Connections → Payments first.`
+        : `No Stripe${modeLabel} account connected. Connect Stripe${modeLabel} in VEGR.AI → Connections → Payments first.`,
       400,
       'stripe_not_connected',
     )
@@ -89,7 +112,7 @@ export async function createStripeProduct(env, user, input, deps = {}) {
   }
   const currency = String(input?.currency || 'NOK').trim().toUpperCase()
   const description = input?.description ? String(input.description).trim().slice(0, 400) : ''
-  const conn = await resolveStripeConnection(env, { worldId: input?.worldId, ownerEmail: user?.email })
+  const conn = await resolveStripeConnection(env, { worldId: input?.worldId, ownerEmail: user?.email, mode: input?.mode })
   const prod = await stripeRequest(
     conn.secretKey,
     'POST',
@@ -124,8 +147,8 @@ export async function createStripeProduct(env, user, input, deps = {}) {
   }
 }
 
-export async function listStripeProducts(env, user, { worldId = '', limit = 25 } = {}, deps = {}) {
-  const conn = await resolveStripeConnection(env, { worldId, ownerEmail: user?.email })
+export async function listStripeProducts(env, user, { worldId = '', mode = '', limit = 25 } = {}, deps = {}) {
+  const conn = await resolveStripeConnection(env, { worldId, ownerEmail: user?.email, mode })
   const lim = Math.min(50, Math.max(1, Number(limit) || 25))
   const data = await stripeRequest(
     conn.secretKey,
@@ -162,7 +185,7 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
   }
   const worldId = normWorld(input?.worldId)
   if (!worldId) throw new VippsError('worldId is required for public Stripe checkout.', 400, 'invalid_input')
-  const conn = await resolveStripeConnection(env, { worldId })
+  const conn = await resolveStripeConnection(env, { worldId, mode: input?.mode })
   const baseBack = safeBackUrl(input?.backUrl) || `https://${worldId}/`
   const successUrl = appendQueryParam(baseBack, 'stripe', 'success') + '&session_id={CHECKOUT_SESSION_ID}'
   const cancelUrl = appendQueryParam(baseBack, 'stripe', 'cancelled')
@@ -188,8 +211,8 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
   }
 }
 
-export async function listStripePayments(env, user, { worldId = '', limit = 20 } = {}, deps = {}) {
-  const conn = await resolveStripeConnection(env, { worldId, ownerEmail: user?.email })
+export async function listStripePayments(env, user, { worldId = '', mode = '', limit = 20 } = {}, deps = {}) {
+  const conn = await resolveStripeConnection(env, { worldId, ownerEmail: user?.email, mode })
   const lim = Math.min(50, Math.max(1, Number(limit) || 20))
   const data = await stripeRequest(conn.secretKey, 'GET', '/checkout/sessions', { limit: lim }, deps)
   const payments = (data?.data || []).map((s) => ({

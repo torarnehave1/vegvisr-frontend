@@ -242,7 +242,7 @@ export default {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const body = await request.json().catch(() => ({}))
-        const res = await testStoredConnection(env, user, mConnTest[1], body.worldId || '')
+        const res = await testStoredConnection(env, user, mConnTest[1], body.worldId || '', body.mode || '')
         return json(res)
       }
 
@@ -252,8 +252,9 @@ export default {
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {}
         const worldId = body.worldId ?? url.searchParams.get('worldId') ?? ''
-        const res = await deletePaymentConnection(env, user, mConnDel[1], worldId)
-        console.log(JSON.stringify({ event: 'payment_connection_deleted', provider: mConnDel[1], worldId: res.worldId, actor: user.email }))
+        const mode = body.mode ?? url.searchParams.get('mode') ?? ''
+        const res = await deletePaymentConnection(env, user, mConnDel[1], worldId, mode)
+        console.log(JSON.stringify({ event: 'payment_connection_deleted', provider: mConnDel[1], worldId: res.worldId, mode: res.mode || null, actor: user.email }))
         return json(res)
       }
 
@@ -262,8 +263,9 @@ export default {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const worldId = url.searchParams.get('worldId') || ''
+        const mode = url.searchParams.get('mode') || ''
         const limit = url.searchParams.get('limit') || '25'
-        return json({ ok: true, ...(await listStripeProducts(env, user, { worldId, limit })) })
+        return json({ ok: true, ...(await listStripeProducts(env, user, { worldId, mode, limit })) })
       }
 
       if (path === '/vipps/stripe/products' && request.method === 'POST') {
@@ -287,8 +289,9 @@ export default {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const worldId = url.searchParams.get('worldId') || ''
+        const mode = url.searchParams.get('mode') || ''
         const limit = url.searchParams.get('limit') || '20'
-        return json({ ok: true, ...(await listStripePayments(env, user, { worldId, limit })) })
+        return json({ ok: true, ...(await listStripePayments(env, user, { worldId, mode, limit })) })
       }
 
       if (path === '/vipps/products' && request.method === 'GET') {

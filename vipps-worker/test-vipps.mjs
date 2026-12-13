@@ -234,8 +234,25 @@ const resolvedEnv = await resolveVippsEnvForWorld(env, 'sodesign.no')
 assert.equal(resolvedEnv.VIPPS_MSN, '588779')
 assert.equal(resolvedEnv.VIPPS_CLIENT_ID, 'cid-sd')
 
-const retested = await testStoredConnection(env, founderUser, 'stripe', 'sodesign.no', { fetch: connFetch })
+const retested = await testStoredConnection(env, founderUser, 'stripe', 'sodesign.no', 'test', { fetch: connFetch })
 assert.equal(retested.ok, true)
+
+// Save a Live Stripe connection alongside Test for the same World.
+const liveConnFetch = async (url, init = {}) => {
+  if (String(url) === 'https://api.stripe.com/v1/account') {
+    assert.equal(init.headers.Authorization, 'Bearer rk_live_1234567890abcdef')
+    return new Response(JSON.stringify({ id: 'acct_live1', business_profile: { name: 'SO Design Live' } }), { status: 200 })
+  }
+  return connFetch(url, init)
+}
+const sLive = await saveStripeConnection(
+  env,
+  founderUser,
+  { worldId: 'sodesign.no', expectedMode: 'prod', secretKey: 'rk_live_1234567890abcdef' },
+  { fetch: liveConnFetch },
+)
+assert.equal(sLive.mode, 'prod')
+assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 3)
 
 // 9. Per-World Stripe products, checkout session, and payments listing.
 const stripeApiFetch = async (url, init = {}) => {
@@ -269,7 +286,9 @@ assert.equal(sc.url, 'https://checkout.stripe.com/c/pay/cs_test_123')
 const spays = await listStripePayments(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(spays.payments[0].paymentStatus, 'paid')
 
-await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no')
+await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no', 'test')
+assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 2)
+await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no', 'prod')
 assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 1)
 
 console.log('test-vipps: all passed')

@@ -65,8 +65,9 @@ function normWorld(w) {
   return String(w || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]
 }
 
-function connId(ownerEmail, provider, worldId) {
-  return `${String(ownerEmail).trim().toLowerCase()}:${provider}:${normWorld(worldId)}`
+function connId(ownerEmail, provider, worldId, mode = '') {
+  const base = `${String(ownerEmail).trim().toLowerCase()}:${provider}:${normWorld(worldId)}`
+  return mode ? `${base}:${mode}` : base
 }
 
 async function listUserWorlds(env, email) {
@@ -192,6 +193,13 @@ export async function saveStripeConnection(env, user, input, deps = {}) {
     throw new VippsError('secretKey must start with sk_test_, sk_live_, rk_test_, or rk_live_.', 400, 'invalid_input')
   }
   const mode = isLive ? 'prod' : 'test'
+  const expectedMode = String(input?.expectedMode || '').trim().toLowerCase()
+  if (expectedMode === 'test' && mode !== 'test') {
+    throw new VippsError('Use a test secret key (sk_test_… / rk_test_…) for Stripe (Test).', 400, 'invalid_input')
+  }
+  if (expectedMode === 'prod' && mode !== 'prod') {
+    throw new VippsError('Use a live secret key (sk_live_… / rk_live_…) for Stripe (Live).', 400, 'invalid_input')
+  }
   if (publishableKey) {
     if (isLive && !publishableKey.startsWith('pk_live_')) {
       throw new VippsError('publishableKey must start with pk_live_ when using a live secret key.', 400, 'invalid_input')
@@ -203,8 +211,14 @@ export async function saveStripeConnection(env, user, input, deps = {}) {
   const creds = { mode, publishableKey, secretKey, ...(webhookSecret ? { webhookSecret } : {}) }
   const tested = await testStripeCredentials(creds, deps)
   const encrypted = await encryptCredentials(env, creds)
-  const id = connId(email, 'stripe', worldId)
+  const legacyId = connId(email, 'stripe', worldId)
+  const id = connId(email, 'stripe', worldId, mode)
   const nowIso = new Date().toISOString()
+  // Clean up any legacy mode-less row for the same mode so test & live stay distinct without duplicates.
+  await env.vegvisr_org
+    .prepare('DELETE FROM payment_connections WHERE id = ?1 AND mode = ?2')
+    .bind(legacyId, mode)
+    .run()
   await env.vegvisr_org
     .prepare(
       `INSERT INTO payment_connections (id, owner_email, world_id, provider, mode, label, encrypted_json, status, last_tested_at, updated_at)
@@ -216,33 +230,50 @@ export async function saveStripeConnection(env, user, input, deps = {}) {
   return { id, ownerEmail: email, worldId, provider: 'stripe', mode, label: tested.label, status: 'connected', lastTestedAt: nowIso }
 }
 
-export async function testStoredConnection(env, user, provider, worldId = '', deps = {}) {
+export async function testStoredConnection(env, user, provider, worldId = '', mode = '', deps = {}) {
   if (!env.vegvisr_org) throw new VippsError('Database not configured.', 500, 'missing_config')
   await ensureConnectionsTable(env.vegvisr_org)
   const email = String(user?.email || '').trim().toLowerCase()
-  const id = connId(email, provider, worldId)
-  const row = await env.vegvisr_org
-    .prepare('SELECT id, provider, mode, encrypted_json FROM payment_connections WHERE id = ?1 LIMIT 1')
-    .bind(id)
-    .first()
-  if (!row) throw new VippsError(`No stored ${provider} connection found.`, 404, 'not_found')
+  const w = normWorld(worldId)
+  const m = mode === 'prod' || mode === 'test' ? mode : ''
+  const row = m
+    ? await env.vegvisr_org
+        .prepare('SELECT id, provider, mode, encrypted_json FROM payment_connections WHERE lower(owner_email) = ?1 AND provider = ?2 AND world_id = ?3 AND mode = ?4 ORDER BY updated_at DESC LIMIT 1')
+        .bind(email, provider, w, m)
+        .first()
+    : await env.vegvisr_org
+        .prepare('SELECT id, provider, mode, encrypted_json FROM payment_connections WHERE lower(owner_email) = ?1 AND provider = ?2 AND world_id = ?3 ORDER BY updated_at DESC LIMIT 1')
+        .bind(email, provider, w)
+        .first()
+  if (!row) throw new VippsError(`No stored ${provider}${m ? ` (${m})` : ''} connection found.`, 404, 'not_found')
   const creds = await decryptCredentials(env, row.encrypted_json)
   const tested = provider === 'vipps' ? await testVippsCredentials(creds, deps) : await testStripeCredentials(creds, deps)
   const nowIso = new Date().toISOString()
   await env.vegvisr_org
     .prepare("UPDATE payment_connections SET label = ?1, status = 'connected', last_tested_at = ?2, updated_at = datetime('now') WHERE id = ?3")
-    .bind(tested.label, nowIso, id)
+    .bind(tested.label, nowIso, row.id)
     .run()
-  return { ok: true, id, provider, mode: tested.mode, label: tested.label, lastTestedAt: nowIso }
+  return { ok: true, id: row.id, provider, mode: tested.mode, label: tested.label, lastTestedAt: nowIso }
 }
 
-export async function deletePaymentConnection(env, user, provider, worldId = '') {
+export async function deletePaymentConnection(env, user, provider, worldId = '', mode = '') {
   if (!env.vegvisr_org) throw new VippsError('Database not configured.', 500, 'missing_config')
   await ensureConnectionsTable(env.vegvisr_org)
   const email = String(user?.email || '').trim().toLowerCase()
-  const id = connId(email, provider, worldId)
-  await env.vegvisr_org.prepare('DELETE FROM payment_connections WHERE id = ?1').bind(id).run()
-  return { ok: true, id, provider, worldId: normWorld(worldId) }
+  const w = normWorld(worldId)
+  const m = mode === 'prod' || mode === 'test' ? mode : ''
+  if (m) {
+    await env.vegvisr_org
+      .prepare('DELETE FROM payment_connections WHERE lower(owner_email) = ?1 AND provider = ?2 AND world_id = ?3 AND mode = ?4')
+      .bind(email, provider, w, m)
+      .run()
+  } else {
+    await env.vegvisr_org
+      .prepare('DELETE FROM payment_connections WHERE lower(owner_email) = ?1 AND provider = ?2 AND world_id = ?3')
+      .bind(email, provider, w)
+      .run()
+  }
+  return { ok: true, provider, worldId: w, ...(m ? { mode: m } : {}) }
 }
 
 /** Resolve per-World Vipps credentials overlay for vipps-worker calls (falls back to worker secrets). */

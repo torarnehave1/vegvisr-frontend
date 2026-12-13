@@ -10127,6 +10127,7 @@ document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) 
           amountMinor,
           currency: args.currency || 'NOK',
           worldId: args.worldId,
+          ...(args.mode ? { mode: args.mode } : {}),
         }),
       })
       const data = await r.json().catch(() => ({}))
@@ -10225,7 +10226,8 @@ document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) 
   function stripeButtonSnippet(product) {
     const priceLabel = `${(Number(product.amountMinor) / 100).toFixed(2).replace('.', ',')} ${product.currency || 'NOK'}`
     const worldAttr = product.worldId || ''
-    return `<button type="button" data-stripe-price="${product.priceId}" data-stripe-world="${worldAttr}" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 24px;border:0;border-radius:999px;background:#635bff;color:#fff;font:700 16px/1 system-ui,-apple-system,sans-serif;cursor:pointer">Betal ${priceLabel} med kort</button>
+    const modeAttr = product.mode === 'prod' ? 'prod' : 'test'
+    return `<button type="button" data-stripe-price="${product.priceId}" data-stripe-world="${worldAttr}" data-stripe-mode="${modeAttr}" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 24px;border:0;border-radius:999px;background:#635bff;color:#fff;font:700 16px/1 system-ui,-apple-system,sans-serif;cursor:pointer">Betal ${priceLabel} med kort</button>
 <script>
 document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((btn) => {
   btn.addEventListener('click', async () => {
@@ -10237,6 +10239,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         body: JSON.stringify({
           priceId: '${product.priceId}',
           worldId: btn.getAttribute('data-stripe-world') || window.location.hostname.split('.').slice(-2).join('.'),
+          mode: btn.getAttribute('data-stripe-mode') || '${modeAttr}',
           backUrl: window.location.href
         })
       });
@@ -10267,6 +10270,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         currency: z.string().min(3).max(3).optional().describe('3-letter currency code. Defaults to "NOK".'),
         description: z.string().max(400).optional().describe('Short product description.'),
         worldId: z.string().max(120).optional().describe('World domain whose connected Stripe account to use, e.g. "sodesign.no".'),
+        mode: z.enum(['test', 'prod']).optional().describe('Which Stripe connection to use: "test" (default when both exist) or "prod" (live).'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
@@ -10291,6 +10295,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
           amountMinor,
           currency: args.currency || 'NOK',
           worldId: args.worldId,
+          ...(args.mode ? { mode: args.mode } : {}),
         }),
       })
       const data = await r.json().catch(() => ({}))
@@ -10318,6 +10323,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       description: 'List active products and prices from the user\'s connected Stripe account (Connections → Payments). Requires the graph:read scope.',
       inputSchema: {
         worldId: z.string().max(120).optional().describe('World domain whose Stripe account to query, e.g. "sodesign.no".'),
+        mode: z.enum(['test', 'prod']).optional().describe('Which Stripe connection to query: "test" or "prod" (live). Defaults to "test" if both are connected.'),
         limit: z.number().int().min(1).max(50).optional().describe('Maximum number of prices to return (default 25).'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -10332,6 +10338,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token.')
       const qs = new URLSearchParams()
       if (args.worldId) qs.set('worldId', args.worldId)
+      if (args.mode) qs.set('mode', args.mode)
       if (args.limit) qs.set('limit', String(args.limit))
       const r = await fetch(`${VIPPS_API}/stripe/products${qs.toString() ? `?${qs}` : ''}`, {
         headers: { 'X-API-Token': token },
@@ -10353,6 +10360,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       description: 'List recent Stripe Checkout sessions and payment statuses from the user\'s connected Stripe account. Requires the graph:read scope.',
       inputSchema: {
         worldId: z.string().max(120).optional().describe('World domain whose Stripe account to query, e.g. "sodesign.no".'),
+        mode: z.enum(['test', 'prod']).optional().describe('Which Stripe connection to query: "test" or "prod" (live). Defaults to "test" if both are connected.'),
         limit: z.number().int().min(1).max(50).optional().describe('Maximum number of sessions to return (default 20).'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -10367,6 +10375,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token.')
       const qs = new URLSearchParams()
       if (args.worldId) qs.set('worldId', args.worldId)
+      if (args.mode) qs.set('mode', args.mode)
       if (args.limit) qs.set('limit', String(args.limit))
       const r = await fetch(`${VIPPS_API}/stripe/payments${qs.toString() ? `?${qs}` : ''}`, {
         headers: { 'X-API-Token': token },
