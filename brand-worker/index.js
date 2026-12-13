@@ -492,10 +492,12 @@ ${message}`;
           if (request.method === "OPTIONS") {
             return new Response(null, { status: 204, headers: CORS_READ_HEADERS });
           }
+          const isUuidPath = Boolean(cleanReqPath) && key.endsWith(cleanReqPath) && /^\/p\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanReqPath);
           return new Response(injectContactFormScript(html), {
             headers: {
               "Content-Type": "text/html; charset=utf-8",
               "Cache-Control": "no-cache",
+              ...(isUuidPath ? { "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" } : {}),
               ...CORS_READ_HEADERS
             }
           });

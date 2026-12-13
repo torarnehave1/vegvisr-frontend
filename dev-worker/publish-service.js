@@ -119,7 +119,7 @@ export async function createSubdomain(env, { subdomain, rootDomain, actor }) {
   }
 }
 
-export async function publishHtmlNode(env, { graphId, nodeId, host, path: rawPath = null, versionPill = null, actor }) {
+export async function publishHtmlNode(env, { graphId, nodeId, host, path: rawPath = null, pathMode = null, versionPill = null, actor }) {
   if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
   if (!graphId || !nodeId || !host) {
     return fail(ERR.INVALID_INPUT, 'graphId, nodeId and host are required.')
@@ -150,8 +150,9 @@ export async function publishHtmlNode(env, { graphId, nodeId, host, path: rawPat
   const slashIdx = rawHost.indexOf('/')
   const target = (slashIdx >= 0 ? rawHost.slice(0, slashIdx) : rawHost).trim().toLowerCase()
   const pathStr = String(rawPath || (slashIdx >= 0 ? rawHost.slice(slashIdx) : '')).trim()
+  const wantUuid = String(pathMode || '').trim().toLowerCase() === 'uuid' || pathStr.toLowerCase() === 'uuid' || pathStr.toLowerCase() === 'auto'
   const pagePath =
-    pathStr && pathStr !== '/'
+    !wantUuid && pathStr && pathStr !== '/'
       ? ('/' + pathStr.split(/[?#]/)[0].replace(/^\/+/, '').replace(/\/+$/, '').replace(/\/{2,}/g, '/')).toLowerCase()
       : ''
   if (pagePath && (pagePath.includes('..') || !/^\/[a-z0-9/_-]+$/.test(pagePath))) {
@@ -195,7 +196,7 @@ export async function publishHtmlNode(env, { graphId, nodeId, host, path: rawPat
         graphId,
         nodeId,
         host: target,
-        ...(pagePath ? { path: pagePath } : {}),
+        ...(wantUuid ? { pathMode: 'uuid' } : pagePath ? { path: pagePath } : {}),
         ...(typeof versionPill === 'boolean' ? { version_pill: versionPill } : {}),
       }),
     })
@@ -213,13 +214,16 @@ export async function publishHtmlNode(env, { graphId, nodeId, host, path: rawPat
 
   // verified:false means the bytes landed in a store that does not serve this host — a publish
   // that reports success but is not live. Passing it through unchanged is the point.
+  const finalPath = (typeof data.path === 'string' && data.path) || pagePath || '/'
+  const finalSiteUrl = data.url || `https://${target}${finalPath === '/' ? '' : finalPath}`
   return {
     ok: true,
     graphId,
     nodeId,
     host: target,
-    path: pagePath || '/',
-    siteUrl: `https://${target}${pagePath || ''}`,
+    path: finalPath,
+    pathMode: data.pathMode || (wantUuid ? 'uuid' : finalPath !== '/' ? 'slug' : 'root'),
+    siteUrl: finalSiteUrl,
     verified: data.verified === true,
     message: data.message || null,
     ...graphLinks(graphId, access.world),

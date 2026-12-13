@@ -6002,8 +6002,11 @@ ${result.warnings.join('\n')}` : ''),
         'Push an html-node\'s current HTML to a live website, replacing what is there. THIS PUTS ' +
         'CONTENT ON THE PUBLIC INTERNET — confirm with the user before calling it. It can republish ' +
         'to any host the node is already associated with, OR publish a new html-node onto a subdomain ' +
-        'of the caller\'s own World (e.g. after create_subdomain). Check `verified` in the result: ' +
-        'only verified:true means the page is actually live. Requires the graph:publish scope.',
+        'of the caller\'s own World (e.g. after create_subdomain). For landing pages on a subpath, ' +
+        'the user can choose either a readable slug (`path: "/lp2"`) OR an unlisted generated UUID ' +
+        'URL (`pathMode: "uuid"`, which publishes to `/p/<uuid>` with `noindex, nofollow` and ' +
+        '`no-referrer`). Check `verified` in the result: only verified:true means the page is ' +
+        'actually live. Requires the graph:publish scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph containing the html-node.'),
         nodeId: z.string().min(1).describe('The html-node (or css-node) to publish.'),
@@ -6016,7 +6019,11 @@ ${result.warnings.join('\n')}` : ''),
         path: z
           .string()
           .optional()
-          .describe('Optional subpath on the host for multiple landing pages on one subdomain, e.g. "/landingside1" or "/lp2". Omit for the root page.'),
+          .describe('Optional readable subpath on the host for multiple landing pages on one subdomain, e.g. "/landingside1" or "/lp2". Omit for the root page, or pass pathMode:"uuid" for an unlisted UUID path.'),
+        pathMode: z
+          .enum(['slug', 'uuid'])
+          .optional()
+          .describe('Choose "slug" (default, uses `path`) or "uuid" to generate an unguessable unlisted URL (/p/<uuid>) with noindex,nofollow and Referrer-Policy: no-referrer.'),
         versionPill: z
           .boolean()
           .optional()
@@ -6028,6 +6035,7 @@ ${result.warnings.join('\n')}` : ''),
         nodeId: z.string(),
         host: z.string(),
         path: z.string().optional(),
+        pathMode: z.string().optional(),
         siteUrl: z.string(),
         verified: z.boolean(),
         message: z.string().nullable(),
@@ -6038,7 +6046,7 @@ ${result.warnings.join('\n')}` : ''),
       // because, like chat, its effect leaves this system and is seen by other people.
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ graphId, nodeId, host, path, versionPill }) => {
+    async ({ graphId, nodeId, host, path, pathMode, versionPill }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'graph:publish')
       if (scopeErr) return scopeErr
@@ -6051,6 +6059,7 @@ ${result.warnings.join('\n')}` : ''),
         nodeId,
         host,
         path: path || null,
+        pathMode: pathMode || null,
         versionPill: typeof versionPill === 'boolean' ? versionPill : null,
         actor,
       })
