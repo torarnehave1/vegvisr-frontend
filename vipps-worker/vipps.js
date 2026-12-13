@@ -238,6 +238,42 @@ export async function createPayment(env, input, deps = {}) {
   }
 }
 
+/** Create or update a server-side Vipps product in D1. */
+export async function upsertProduct(env, input) {
+  if (!env.vegvisr_org) throw new VippsError('Database not configured.', 500, 'missing_config')
+  await ensureTables(env.vegvisr_org)
+  const name = String(input?.name || '').trim().slice(0, 100)
+  if (!name) throw new VippsError('name is required.', 400, 'invalid_input')
+  const amountMinor = Math.round(Number(input?.amountMinor))
+  if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+    throw new VippsError('amountMinor must be a positive integer (minor units, e.g. øre for NOK).', 400, 'invalid_input')
+  }
+  const currency = String(input?.currency || 'NOK').trim().toUpperCase()
+  const slug = name
+    .toLowerCase()
+    .replace(/[æ]/g, 'ae')
+    .replace(/[ø]/g, 'o')
+    .replace(/[å]/g, 'a')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  const id = String(input?.id || `${slug || 'vipps-product'}-${crypto.randomUUID().slice(0, 6)}`).trim()
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(id)) {
+    throw new VippsError('id must be 3–64 characters (letters, digits, hyphens, underscores).', 400, 'invalid_input')
+  }
+  const description = input?.description ? String(input.description).trim().slice(0, 400) : null
+  const worldId = input?.worldId ? String(input.worldId).trim().slice(0, 120) : null
+  await env.vegvisr_org
+    .prepare(
+      `INSERT INTO vipps_products (id, name, description, amount_minor, currency, world_id, active)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+       ON CONFLICT(id) DO UPDATE SET name = ?2, description = ?3, amount_minor = ?4, currency = ?5, world_id = ?6, active = 1`,
+    )
+    .bind(id, name, description, amountMinor, currency, worldId)
+    .run()
+  return { id, name, description, amountMinor, currency, worldId, active: true }
+}
+
 /** List active server-side Vipps products (authoritative prices live in D1). */
 export async function listProducts(env) {
   if (!env.vegvisr_org) return []

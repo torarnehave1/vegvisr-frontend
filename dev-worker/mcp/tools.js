@@ -10046,6 +10046,191 @@ export function registerWorkerTools(server, getContext, discovered) {
       },
     )
   }
+  // ── Vipps MobilePay landing-page checkout tools (vipps-worker at api.vegvisr.org/vipps/*) ──
+  const VIPPS_API = 'https://api.vegvisr.org/vipps'
+  async function vippsCallerToken(env, actor) {
+    if (!actor?.email || !env?.vegvisr_org) return null
+    const row = await env.vegvisr_org
+      .prepare('SELECT emailVerificationToken FROM config WHERE email = ? LIMIT 1')
+      .bind(actor.email)
+      .first()
+    return row?.emailVerificationToken || null
+  }
+  function vippsButtonSnippet(product) {
+    const priceLabel = `${(Number(product.amountMinor) / 100).toFixed(2).replace('.', ',')} ${product.currency || 'NOK'}`
+    return `<button type="button" data-vipps-product="${product.id}" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 24px;border:0;border-radius:999px;background:#ff5b24;color:#fff;font:700 16px/1 system-ui,-apple-system,sans-serif;cursor:pointer">Betal ${priceLabel} med Vipps</button>
+<script>
+document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const r = await fetch('${VIPPS_API}/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: '${product.id}' })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.redirectUrl) throw new Error(d.error || 'Vipps checkout failed');
+      window.location.href = d.redirectUrl;
+    } catch (e) {
+      alert(e.message || 'Kunne ikke starte Vipps-betaling');
+      btn.disabled = false;
+    }
+  });
+});
+</script>`
+  }
+
+  server.registerTool(
+    'vipps_create_product',
+    {
+      title: 'Create or update a Vipps product for a landing page',
+      description:
+        'Register a server-side Vipps MobilePay product (authoritative price stored in D1) and return a ' +
+        'ready-to-embed "Betal med Vipps" HTML/JS button snippet for any landing page html-node. ' +
+        'Pass amountNok (whole or decimal NOK, e.g. 490) OR amountMinor (øre, e.g. 49000). ' +
+        'The browser calls POST https://api.vegvisr.org/vipps/checkout with only { productId } so prices cannot be tampered with. ' +
+        'Requires the graph:write scope.',
+      inputSchema: {
+        name: z.string().min(1).max(100).describe('Product title shown in Vipps and on the landing page.'),
+        amountNok: z.number().positive().optional().describe('Price in NOK (e.g. 490 or 10.5). Converted to øre.'),
+        amountMinor: z.number().int().positive().optional().describe('Price in minor units (øre for NOK, e.g. 49000). Overrides amountNok if both given.'),
+        currency: z.string().min(3).max(3).optional().describe('3-letter currency code. Defaults to "NOK".'),
+        description: z.string().max(400).optional().describe('Short product description.'),
+        productId: z.string().min(3).max(64).optional().describe('Optional stable product ID (letters, digits, hyphens, underscores). Auto-generated if omitted.'),
+        worldId: z.string().max(120).optional().describe('Optional World domain this product belongs to, e.g. "vegr.ai".'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        product: z.object({
+          id: z.string(),
+          name: z.string(),
+          description: z.string().nullable(),
+          amountMinor: z.number(),
+          currency: z.string(),
+          worldId: z.string().nullable(),
+        }),
+        checkoutEndpoint: z.string(),
+        returnUrl: z.string(),
+        buttonSnippet: z.string(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const amountMinor = args.amountMinor != null ? Math.round(args.amountMinor) : args.amountNok != null ? Math.round(args.amountNok * 100) : 0
+      if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+        return err(gs.ERR.INVALID_INPUT, 'Provide a positive amountNok (e.g. 490) or amountMinor (øre, e.g. 49000).')
+      }
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for vipps-worker.')
+      const r = await fetch(`${VIPPS_API}/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+        body: JSON.stringify({
+          id: args.productId,
+          name: args.name,
+          description: args.description,
+          amountMinor,
+          currency: args.currency || 'NOK',
+          worldId: args.worldId,
+        }),
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok || !data?.product) {
+        return err(gs.ERR.INTERNAL_ERROR, data?.error || `vipps-worker answered HTTP ${r.status}`)
+      }
+      const snippet = vippsButtonSnippet(data.product)
+      const out = {
+        success: true,
+        product: data.product,
+        checkoutEndpoint: `${VIPPS_API}/checkout`,
+        returnUrl: `${VIPPS_API}/return`,
+        buttonSnippet: snippet,
+      }
+      return ok(
+        out,
+        `Created Vipps product "${data.product.name}" (${data.product.id}) — ${(data.product.amountMinor / 100).toFixed(2)} ${data.product.currency}.\n` +
+          `Embed this button snippet in your landing page html-node:\n\n${snippet}`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'vipps_list_products',
+    {
+      title: 'List Vipps products',
+      description: 'List active server-side Vipps MobilePay products configured in vipps-worker (with their productId, price, and current Vipps environment: test or prod). Requires the graph:read scope.',
+      inputSchema: {},
+      outputSchema: {
+        success: z.boolean(),
+        env: z.string(),
+        products: z.array(
+          z.object({
+            id: z.string(),
+            name: z.string(),
+            description: z.string().nullable(),
+            amountMinor: z.number(),
+            currency: z.string(),
+            worldId: z.string().nullable(),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      const { auth } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const r = await fetch(`${VIPPS_API}/products`)
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, data?.error || `vipps-worker answered HTTP ${r.status}`)
+      const products = Array.isArray(data.products) ? data.products : []
+      const lines = products.map((p) => `• ${p.name} (${p.id}) — ${(p.amountMinor / 100).toFixed(2)} ${p.currency}${p.worldId ? ` · ${p.worldId}` : ''}`)
+      return ok(
+        { success: true, env: String(data.env || 'test'), products },
+        `${products.length} Vipps product(s) (${data.env || 'test'}):\n${lines.join('\n')}`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'vipps_get_payment',
+    {
+      title: 'Check a Vipps payment status',
+      description: 'Fetch live payment status from Vipps MobilePay for a payment reference (and sync D1). Requires the graph:read scope.',
+      inputSchema: {
+        reference: z.string().min(1).describe('The Vipps payment reference, e.g. "vegvisr-0f9e94aa-7ef7-4e".'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for vipps-worker.')
+      const r = await fetch(`${VIPPS_API}/payments/${encodeURIComponent(args.reference)}`, {
+        headers: { 'X-API-Token': token },
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) return err(gs.ERR.INVALID_INPUT, data?.error || `vipps-worker answered HTTP ${r.status}`)
+      const captured = data?.aggregate?.capturedAmount?.value || 0
+      const authorized = data?.aggregate?.authorizedAmount?.value || 0
+      const amount = data?.amount?.value || 0
+      const currency = data?.amount?.currency || 'NOK'
+      return ok(
+        { success: true, payment: data },
+        `Vipps payment ${args.reference}: state=${data.state || 'unknown'}, amount=${amount / 100} ${currency}, authorized=${authorized / 100}, captured=${captured / 100}.`,
+      )
+    },
+  )
 }
 
 /** Names of the tools this version registers — used by the tests and the audit log. */
@@ -10205,4 +10390,7 @@ export const TOOL_NAMES = [
   'save_node_template',
   'list_agents',
   'create_agent',
+  'vipps_create_product',
+  'vipps_list_products',
+  'vipps_get_payment',
 ]

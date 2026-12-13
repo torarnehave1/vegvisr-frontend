@@ -5,6 +5,7 @@ import {
   derivePaymentState,
   createPayment,
   listProducts,
+  upsertProduct,
   createProductCheckout,
   getPayment,
   capturePayment,
@@ -179,6 +180,15 @@ export default {
       if (path === '/vipps/products' && request.method === 'GET') {
         const cfg = resolveConfig(env)
         return json({ ok: true, env: cfg.vippsEnv, products: await listProducts(env) })
+      }
+
+      if (path === '/vipps/products' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const product = await upsertProduct(env, body)
+        console.log(JSON.stringify({ event: 'vipps_product_upserted', id: product.id, amountMinor: product.amountMinor, actor: user.email }))
+        return json({ ok: true, product }, 201)
       }
 
       if (path === '/vipps/checkout' && request.method === 'POST') {
