@@ -4,6 +4,8 @@ import {
   resolveConfig,
   derivePaymentState,
   createPayment,
+  listProducts,
+  createProductCheckout,
   getPayment,
   capturePayment,
   cancelPayment,
@@ -172,6 +174,18 @@ export default {
         const res = await handleWebhook(env, request, rawBody)
         console.log(JSON.stringify({ event: 'vipps_webhook', reference: res.reference, name: res.eventName, state: res.state }))
         return json(res)
+      }
+
+      if (path === '/vipps/products' && request.method === 'GET') {
+        const cfg = resolveConfig(env)
+        return json({ ok: true, env: cfg.vippsEnv, products: await listProducts(env) })
+      }
+
+      if (path === '/vipps/checkout' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}))
+        const res = await createProductCheckout(env, body)
+        console.log(JSON.stringify({ event: 'vipps_checkout_created', productId: body.productId, reference: res.reference, amountMinor: res.amountMinor, env: res.env }))
+        return json(res, 201)
       }
 
       if (path === '/vipps/payments' && request.method === 'POST') {

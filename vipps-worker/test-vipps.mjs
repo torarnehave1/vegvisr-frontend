@@ -5,6 +5,8 @@ import {
   clearTokenCache,
   getAccessToken,
   createPayment,
+  listProducts,
+  createProductCheckout,
   getPayment,
   capturePayment,
   cancelPayment,
@@ -155,5 +157,21 @@ assert.equal(row3.psp_reference, 'psp-2')
 assert.equal(derivePaymentState({ state: 'AUTHORIZED', amount: { value: 1000 }, aggregate: { capturedAmount: { value: 1000 } } }), 'CAPTURED')
 assert.equal(safeReturnUrl('https://evil.example/steal', 'https://www.vegvisr.org/vipps/return'), 'https://www.vegvisr.org/vipps/return')
 assert.equal(safeReturnUrl('https://vegr.ai/checkout/done', 'https://www.vegvisr.org/vipps/return'), 'https://vegr.ai/checkout/done')
+
+// 7. Public server-side product checkout (price comes from D1, not browser).
+const prods = await listProducts(env)
+assert.ok(prods.some((p) => p.id === 'vipps-mt-test-10' && p.amountMinor === 1000))
+const checkoutFetch = async (url, init = {}) => {
+  if (String(url).endsWith('/epayment/v1/payments')) {
+    const b = JSON.parse(init.body)
+    assert.equal(b.amount.value, 1000, 'authoritative price from D1')
+    assert.match(b.returnUrl, /reference=/)
+    return new Response(JSON.stringify({ reference: b.reference, redirectUrl: 'https://pay-mt.vipps.no/demo' }), { status: 201 })
+  }
+  return fakeFetch(url, init)
+}
+const co = await createProductCheckout(env, { productId: 'vipps-mt-test-10', amountMinor: 1 }, { fetch: checkoutFetch, now: () => now })
+assert.equal(co.amountMinor, 1000, 'browser-supplied amountMinor ignored')
+assert.equal(co.redirectUrl, 'https://pay-mt.vipps.no/demo')
 
 console.log('test-vipps: all passed')

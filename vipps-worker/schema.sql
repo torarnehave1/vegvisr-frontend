@@ -31,3 +31,14 @@ CREATE TABLE IF NOT EXISTS vipps_webhook_events (
   payload_json   TEXT NOT NULL,
   received_at    TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS vipps_products (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  description    TEXT,
+  amount_minor   INTEGER NOT NULL,                      -- authoritative server-side price (øre)
+  currency       TEXT NOT NULL DEFAULT 'NOK',
+  world_id       TEXT,
+  active         INTEGER NOT NULL DEFAULT 1,
+  created_at     TEXT DEFAULT (datetime('now'))
+);

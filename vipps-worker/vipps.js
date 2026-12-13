@@ -36,6 +36,19 @@ export async function ensureTables(db) {
        received_at TEXT DEFAULT (datetime('now'))
      )`,
   ).run()
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS vipps_products (
+       id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT,
+       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'NOK',
+       world_id TEXT, active INTEGER NOT NULL DEFAULT 1,
+       created_at TEXT DEFAULT (datetime('now'))
+     )`,
+  ).run()
+  await db.prepare(
+    `INSERT INTO vipps_products (id, name, description, amount_minor, currency, world_id, active)
+     VALUES ('vipps-mt-test-10', 'Vegvisr Vipps Testprodukt', 'Merchant Test ePayment (10 NOK) via vipps-worker', 1000, 'NOK', 'vegr.ai', 1)
+     ON CONFLICT(id) DO NOTHING`,
+  ).run()
   readyDbs.add(db)
 }
 
@@ -223,6 +236,43 @@ export async function createPayment(env, input, deps = {}) {
     amountMinor,
     currency,
   }
+}
+
+/** List active server-side Vipps products (authoritative prices live in D1). */
+export async function listProducts(env) {
+  if (!env.vegvisr_org) return []
+  await ensureTables(env.vegvisr_org)
+  const { results } = await env.vegvisr_org
+    .prepare('SELECT id, name, description, amount_minor AS amountMinor, currency, world_id AS worldId FROM vipps_products WHERE active = 1 ORDER BY created_at DESC')
+    .all()
+  return results || []
+}
+
+/** Public checkout: looks up authoritative price by productId in D1 so the browser cannot tamper with amount. */
+export async function createProductCheckout(env, input, deps = {}) {
+  const productId = String(input?.productId || '').trim()
+  if (!productId) throw new VippsError('productId is required.', 400, 'invalid_input')
+  if (!env.vegvisr_org) throw new VippsError('Database not configured.', 500, 'missing_config')
+  await ensureTables(env.vegvisr_org)
+  const product = await env.vegvisr_org
+    .prepare('SELECT id, name, description, amount_minor, currency, world_id FROM vipps_products WHERE id = ? AND active = 1 LIMIT 1')
+    .bind(productId)
+    .first()
+  if (!product) throw new VippsError(`Unknown or inactive product "${productId}".`, 404, 'not_found')
+  return createPayment(
+    env,
+    {
+      amountMinor: product.amount_minor,
+      currency: product.currency,
+      description: product.name,
+      productId: product.id,
+      worldId: product.world_id,
+      returnUrl: input?.returnUrl,
+      customerPhoneNumber: input?.customerPhoneNumber,
+      buyerEmail: input?.buyerEmail,
+    },
+    deps,
+  )
 }
 
 /** GET /epayment/v1/payments/{reference} — poll live payment status and sync D1. */
