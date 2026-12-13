@@ -17,9 +17,18 @@ import {
   handleWebhook,
 } from './vipps.js'
 
+import {
+  listPaymentConnections,
+  saveVippsConnection,
+  saveStripeConnection,
+  testStoredConnection,
+  deletePaymentConnection,
+  resolveVippsEnvForWorld,
+} from './connections.js'
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Token',
 }
 
@@ -157,17 +166,17 @@ export default {
           })
         }
         try {
-          const [data, meta] = await Promise.all([
-            getPayment(env, ref),
-            getStoredPaymentMeta(env, ref).catch(() => null),
-          ])
+          const meta = await getStoredPaymentMeta(env, ref).catch(() => null)
+          const effEnv = meta?.worldId ? await resolveVippsEnvForWorld(env, meta.worldId) : env
+          const effCfg = resolveConfig(effEnv)
+          const data = await getPayment(effEnv, ref)
           return renderReturnPage({
             reference: data?.reference || ref,
             state: derivePaymentState(data),
             amountMinor: data?.amount?.value,
             currency: data?.amount?.currency,
             description: data?.paymentDescription,
-            envName: cfg.vippsEnv,
+            envName: effCfg.vippsEnv,
             backUrl: meta?.backUrl || (meta?.worldId ? `https://${meta.worldId}` : null),
           })
         } catch (err) {
@@ -189,6 +198,59 @@ export default {
         return json(res)
       }
 
+      // ── Per-World / per-founder payment connections (Vipps & Stripe) ──
+      if (path === '/vipps/connections' && request.method === 'GET') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const data = await listPaymentConnections(env, user)
+        const cfg = resolveConfig(env)
+        return json({
+          ok: true,
+          ...data,
+          ...(String(user.role).toLowerCase() === 'superadmin'
+            ? { platformDefault: { vipps: { configured: Boolean(cfg.clientId && cfg.msn), mode: cfg.vippsEnv, msn: cfg.msn } } }
+            : {}),
+        })
+      }
+
+      if (path === '/vipps/connections/vipps' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const connection = await saveVippsConnection(env, user, body)
+        console.log(JSON.stringify({ event: 'payment_connection_saved', provider: 'vipps', worldId: connection.worldId, mode: connection.mode, actor: user.email }))
+        return json({ ok: true, connection }, 201)
+      }
+
+      if (path === '/vipps/connections/stripe' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const connection = await saveStripeConnection(env, user, body)
+        console.log(JSON.stringify({ event: 'payment_connection_saved', provider: 'stripe', worldId: connection.worldId, mode: connection.mode, actor: user.email }))
+        return json({ ok: true, connection }, 201)
+      }
+
+      const mConnTest = /^\/vipps\/connections\/(vipps|stripe)\/test$/.exec(path)
+      if (mConnTest && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const res = await testStoredConnection(env, user, mConnTest[1], body.worldId || '')
+        return json(res)
+      }
+
+      const mConnDel = /^\/vipps\/connections\/(vipps|stripe)(?:\/disconnect)?$/.exec(path)
+      if (mConnDel && (request.method === 'DELETE' || request.method === 'POST')) {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {}
+        const worldId = body.worldId ?? url.searchParams.get('worldId') ?? ''
+        const res = await deletePaymentConnection(env, user, mConnDel[1], worldId)
+        console.log(JSON.stringify({ event: 'payment_connection_deleted', provider: mConnDel[1], worldId: res.worldId, actor: user.email }))
+        return json(res)
+      }
+
       if (path === '/vipps/products' && request.method === 'GET') {
         const cfg = resolveConfig(env)
         return json({ ok: true, env: cfg.vippsEnv, products: await listProducts(env) })
@@ -206,7 +268,7 @@ export default {
       if (path === '/vipps/checkout' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}))
         const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
-        const res = await createProductCheckout(env, { ...body, backUrl })
+        const res = await createProductCheckout(env, { ...body, backUrl }, { resolveEnv: (w) => resolveVippsEnvForWorld(env, w) })
         console.log(JSON.stringify({ event: 'vipps_checkout_created', productId: body.productId, reference: res.reference, amountMinor: res.amountMinor, env: res.env }))
         return json(res, 201)
       }
@@ -216,7 +278,8 @@ export default {
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const body = await request.json().catch(() => ({}))
         const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
-        const res = await createPayment(env, { ...body, backUrl, buyerEmail: body.buyerEmail || user.email })
+        const effEnv = body.worldId ? await resolveVippsEnvForWorld(env, body.worldId) : env
+        const res = await createPayment(effEnv, { ...body, backUrl, buyerEmail: body.buyerEmail || user.email })
         console.log(JSON.stringify({ event: 'vipps_payment_created', reference: res.reference, amountMinor: res.amountMinor, currency: res.currency, env: res.env, actor: user.email }))
         return json(res, 201)
       }
@@ -225,16 +288,22 @@ export default {
       if (mStatus && request.method === 'GET') {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
-        return json(await getPayment(env, decodeURIComponent(mStatus[1])))
+        const ref = decodeURIComponent(mStatus[1])
+        const meta = await getStoredPaymentMeta(env, ref).catch(() => null)
+        const effEnv = meta?.worldId ? await resolveVippsEnvForWorld(env, meta.worldId) : env
+        return json(await getPayment(effEnv, ref))
       }
 
       const mCapture = /^\/vipps\/payments\/([^/]+)\/capture$/.exec(path)
       if (mCapture && request.method === 'POST') {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const ref = decodeURIComponent(mCapture[1])
         const body = await request.json().catch(() => ({}))
-        const res = await capturePayment(env, decodeURIComponent(mCapture[1]), body)
-        console.log(JSON.stringify({ event: 'vipps_payment_captured', reference: decodeURIComponent(mCapture[1]), actor: user.email }))
+        const meta = await getStoredPaymentMeta(env, ref).catch(() => null)
+        const effEnv = meta?.worldId ? await resolveVippsEnvForWorld(env, meta.worldId) : env
+        const res = await capturePayment(effEnv, ref, body)
+        console.log(JSON.stringify({ event: 'vipps_payment_captured', reference: ref, actor: user.email }))
         return json(res)
       }
 
@@ -242,9 +311,12 @@ export default {
       if (mCancel && request.method === 'POST') {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const ref = decodeURIComponent(mCancel[1])
         const body = await request.json().catch(() => ({}))
-        const res = await cancelPayment(env, decodeURIComponent(mCancel[1]), body)
-        console.log(JSON.stringify({ event: 'vipps_payment_cancelled', reference: decodeURIComponent(mCancel[1]), actor: user.email }))
+        const meta = await getStoredPaymentMeta(env, ref).catch(() => null)
+        const effEnv = meta?.worldId ? await resolveVippsEnvForWorld(env, meta.worldId) : env
+        const res = await cancelPayment(effEnv, ref, body)
+        console.log(JSON.stringify({ event: 'vipps_payment_cancelled', reference: ref, actor: user.email }))
         return json(res)
       }
 

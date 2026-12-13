@@ -17,6 +17,14 @@ import {
   verifyWebhookSignature,
   handleWebhook,
 } from './vipps.js'
+import {
+  saveVippsConnection,
+  saveStripeConnection,
+  listPaymentConnections,
+  testStoredConnection,
+  deletePaymentConnection,
+  resolveVippsEnvForWorld,
+} from './connections.js'
 
 function d1() {
   const db = new DatabaseSync(':memory:')
@@ -180,5 +188,50 @@ assert.equal(co.amountMinor, 1000, 'browser-supplied amountMinor ignored')
 assert.equal(co.redirectUrl, 'https://pay-mt.vipps.no/demo')
 const meta = await getStoredPaymentMeta(env, co.reference)
 assert.equal(meta.backUrl, 'https://vipps-test.sodesign.no/lp2')
+
+// 8. Encrypted per-World payment connections (Vipps & Stripe) + per-World env resolution.
+const connFetch = async (url, init = {}) => {
+  const u = String(url)
+  if (u === 'https://apitest.vipps.no/accesstoken/get') {
+    return new Response(JSON.stringify({ access_token: 'world-tok-1', expires_in: 3600 }), { status: 200 })
+  }
+  if (u === 'https://api.stripe.com/v1/account') {
+    assert.equal(init.headers.Authorization, 'Bearer sk_test_1234567890abcdef')
+    return new Response(JSON.stringify({ id: 'acct_test1', business_profile: { name: 'SO Design' } }), { status: 200 })
+  }
+  throw new Error(`Unexpected conn fetch ${u}`)
+}
+const founderUser = { email: 'stine@sodesign.no', role: 'Admin' }
+const vConn = await saveVippsConnection(
+  env,
+  founderUser,
+  { worldId: 'sodesign.no', mode: 'test', msn: '588779', clientId: 'cid-sd', clientSecret: 'csec-sd', subscriptionKey: 'sub-sd' },
+  { fetch: connFetch, now: () => now },
+)
+assert.equal(vConn.label, 'MSN 588779')
+assert.equal(vConn.worldId, 'sodesign.no')
+
+const sConn = await saveStripeConnection(
+  env,
+  founderUser,
+  { worldId: 'sodesign.no', publishableKey: 'pk_test_1234567890abcdef', secretKey: 'sk_test_1234567890abcdef' },
+  { fetch: connFetch },
+)
+assert.equal(sConn.mode, 'test')
+assert.match(sConn.label, /SO Design/)
+
+const listed = await listPaymentConnections(env, founderUser)
+assert.equal(listed.connections.length, 2)
+assert.equal('encrypted_json' in listed.connections[0], false, 'secrets never returned in list')
+
+const resolvedEnv = await resolveVippsEnvForWorld(env, 'sodesign.no')
+assert.equal(resolvedEnv.VIPPS_MSN, '588779')
+assert.equal(resolvedEnv.VIPPS_CLIENT_ID, 'cid-sd')
+
+const retested = await testStoredConnection(env, founderUser, 'stripe', 'sodesign.no', { fetch: connFetch })
+assert.equal(retested.ok, true)
+
+await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no')
+assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 1)
 
 console.log('test-vipps: all passed')

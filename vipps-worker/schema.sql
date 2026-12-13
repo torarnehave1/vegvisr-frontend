@@ -43,3 +43,17 @@ CREATE TABLE IF NOT EXISTS vipps_products (
   active         INTEGER NOT NULL DEFAULT 1,
   created_at     TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS payment_connections (
+  id             TEXT PRIMARY KEY,                      -- `${owner_email}:${provider}:${world_id}`
+  owner_email    TEXT NOT NULL,
+  world_id       TEXT NOT NULL DEFAULT '',
+  provider       TEXT NOT NULL,                         -- 'vipps' | 'stripe'
+  mode           TEXT NOT NULL DEFAULT 'test',          -- 'test' | 'prod'
+  label          TEXT,
+  encrypted_json TEXT NOT NULL,                         -- AES-256-GCM iv:ciphertext
+  status         TEXT NOT NULL DEFAULT 'connected',
+  last_tested_at TEXT,
+  created_at     TEXT DEFAULT (datetime('now')),
+  updated_at     TEXT DEFAULT (datetime('now'))
+);

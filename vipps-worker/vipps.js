@@ -315,8 +315,9 @@ export async function createProductCheckout(env, input, deps = {}) {
     .bind(productId)
     .first()
   if (!product) throw new VippsError(`Unknown or inactive product "${productId}".`, 404, 'not_found')
+  const effEnv = deps.resolveEnv && product.world_id ? await deps.resolveEnv(product.world_id) : env
   return createPayment(
-    env,
+    effEnv,
     {
       amountMinor: product.amount_minor,
       currency: product.currency,
