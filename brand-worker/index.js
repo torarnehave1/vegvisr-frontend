@@ -384,16 +384,25 @@ ${message}`;
         return jsonResponse({ ok: false, error: "Publish token is not scoped to this hostname" }, 403);
       }
       const hostname = String(payload?.hostname || "").trim().toLowerCase();
+      const rawPath = String(payload?.path || "").trim();
+      const pagePath = (() => {
+        if (!rawPath || rawPath === "/") return "";
+        const c = ("/" + rawPath.split(/[?#]/)[0].replace(/^\/+/, "").replace(/\/+$/, "").replace(/\/{2,}/g, "/")).toLowerCase();
+        return c !== "/" && !c.includes("..") && /^\/[a-z0-9/_-]+$/.test(c) ? c : "";
+      })();
       const html = String(payload?.html || "");
       const overwrite = Boolean(payload?.overwrite);
       if (!hostname || !html) {
         return jsonResponse({ ok: false, error: "hostname and html are required" }, 400);
       }
-      const key = `html:${hostname}`;
+      if (rawPath && rawPath !== "/" && !pagePath) {
+        return jsonResponse({ ok: false, error: "Invalid path (use letters, digits, hyphens, underscores, slashes)" }, 400);
+      }
+      const key = pagePath ? `html:${hostname}${pagePath}` : `html:${hostname}`;
       const existing = await env.HTML_PAGES.get(key);
       if (existing && !overwrite) {
         return jsonResponse(
-          { ok: false, error: "Content already exists", exists: true, hostname },
+          { ok: false, error: "Content already exists", exists: true, hostname, path: pagePath || "/" },
           409
         );
       }
@@ -408,9 +417,9 @@ ${message}`;
         if (nodeMatch) nodeId = nodeMatch[1];
       }
       await env.HTML_PAGES.put(key, html, {
-        metadata: { graphId, nodeId, publishedAt: (/* @__PURE__ */ new Date()).toISOString(), publishedBy: claims.uid || null }
+        metadata: { graphId, nodeId, path: pagePath || "/", publishedAt: (/* @__PURE__ */ new Date()).toISOString(), publishedBy: claims.uid || null }
       });
-      return jsonResponse({ ok: true, hostname });
+      return jsonResponse({ ok: true, hostname, path: pagePath || "/" });
     }
     if (url.pathname === "/__html/check") {
       if (request.method === "OPTIONS") {
@@ -426,12 +435,18 @@ ${message}`;
       if (!hostname) {
         return jsonResponse({ ok: false, error: "hostname is required" }, 400);
       }
-      const { value: existing, metadata } = await env.HTML_PAGES.getWithMetadata(
-        `html:${hostname}`
-      );
+      const rawPath = String(url.searchParams.get("path") || "").trim();
+      const pagePath = rawPath && rawPath !== "/"
+        ? ("/" + rawPath.split(/[?#]/)[0].replace(/^\/+/, "").replace(/\/+$/, "").replace(/\/{2,}/g, "/")).toLowerCase()
+        : "";
+      const key = pagePath && !pagePath.includes("..") && /^\/[a-z0-9/_-]+$/.test(pagePath)
+        ? `html:${hostname}${pagePath}`
+        : `html:${hostname}`;
+      const { value: existing, metadata } = await env.HTML_PAGES.getWithMetadata(key);
       return jsonResponse({
         ok: true,
         hostname,
+        path: pagePath || "/",
         exists: Boolean(existing),
         metadata: metadata || null
       });
@@ -465,7 +480,13 @@ ${message}`;
       });
     }
     if (env.HTML_PAGES && url.pathname !== "/branding.json") {
-      for (const key of htmlKeysFor(url.hostname)) {
+      const cleanReqPath = (() => {
+        const p = url.pathname.replace(/\/+$/, "").replace(/\/{2,}/g, "/").toLowerCase();
+        return p && p !== "/" && !p.includes("..") && /^\/[a-z0-9/_-]+$/.test(p) ? p : "";
+      })();
+      const baseKeys = htmlKeysFor(url.hostname);
+      const keysToTry = cleanReqPath ? [...baseKeys.map((k) => `${k}${cleanReqPath}`), ...baseKeys] : baseKeys;
+      for (const key of keysToTry) {
         const html = await env.HTML_PAGES.get(key);
         if (html) {
           if (request.method === "OPTIONS") {

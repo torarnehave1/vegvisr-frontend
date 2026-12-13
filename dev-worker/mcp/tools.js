@@ -6011,9 +6011,12 @@ ${result.warnings.join('\n')}` : ''),
           .string()
           .min(1)
           .describe(
-            'The live host to republish, e.g. "fonemer.vegvisr.org". Must be a host this node is ' +
-              'already associated with — read it from list_published_sites or the node itself, never invent it.',
+            'The live host to publish to, e.g. "landingsside.sodesign.no" (may also include a subpath like "landingsside.sodesign.no/lp1").',
           ),
+        path: z
+          .string()
+          .optional()
+          .describe('Optional subpath on the host for multiple landing pages on one subdomain, e.g. "/landingside1" or "/lp2". Omit for the root page.'),
         versionPill: z
           .boolean()
           .optional()
@@ -6024,6 +6027,7 @@ ${result.warnings.join('\n')}` : ''),
         graphId: z.string(),
         nodeId: z.string(),
         host: z.string(),
+        path: z.string().optional(),
         siteUrl: z.string(),
         verified: z.boolean(),
         message: z.string().nullable(),
@@ -6034,7 +6038,7 @@ ${result.warnings.join('\n')}` : ''),
       // because, like chat, its effect leaves this system and is seen by other people.
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ graphId, nodeId, host, versionPill }) => {
+    async ({ graphId, nodeId, host, path, versionPill }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'graph:publish')
       if (scopeErr) return scopeErr
@@ -6046,6 +6050,7 @@ ${result.warnings.join('\n')}` : ''),
         graphId,
         nodeId,
         host,
+        path: path || null,
         versionPill: typeof versionPill === 'boolean' ? versionPill : null,
         actor,
       })
