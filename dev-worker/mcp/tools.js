@@ -5997,16 +5997,13 @@ ${result.warnings.join('\n')}` : ''),
   server.registerTool(
     'publish_html_node',
     {
-      title: 'Republish an html-node to its live site',
+      title: 'Publish or republish an html-node to a live site',
       description:
-        'Push an html-node\'s current HTML to the live website it already serves, replacing what ' +
-        'is there. THIS PUTS CONTENT ON THE PUBLIC INTERNET AND REPLACES THE EXISTING PAGE — ' +
-        'confirm with the user before calling it. It can only publish to a host the node is ' +
-        'ALREADY associated with, so it republishes an existing site and can neither create a new ' +
-        'one nor take over a different address; if you are unsure which host a node belongs to, ' +
-        'call list_published_sites rather than guessing. Check `verified` in the result: only ' +
-        'verified:true means the page is actually live. Requires the graph:publish scope, which ' +
-        'an ordinary connection does not carry.',
+        'Push an html-node\'s current HTML to a live website, replacing what is there. THIS PUTS ' +
+        'CONTENT ON THE PUBLIC INTERNET — confirm with the user before calling it. It can republish ' +
+        'to any host the node is already associated with, OR publish a new html-node onto a subdomain ' +
+        'of the caller\'s own World (e.g. after create_subdomain). Check `verified` in the result: ' +
+        'only verified:true means the page is actually live. Requires the graph:publish scope.',
       inputSchema: {
         graphId: z.string().min(1).describe('The graph containing the html-node.'),
         nodeId: z.string().min(1).describe('The html-node (or css-node) to publish.'),
@@ -6062,6 +6059,40 @@ ${result.warnings.join('\n')}` : ''),
           : `Published node ${nodeId} to ${result.siteUrl}, but the page could NOT be verified as live. ` +
             `Report it as not live. ${result.message || ''}`.trim(),
       )
+    },
+  )
+
+  server.registerTool(
+    'create_subdomain',
+    {
+      title: 'Create a subdomain under your World',
+      description:
+        'Attach a new subdomain (e.g. "vipps-test" under "sodesign.no" → vipps-test.sodesign.no) to ' +
+        'your World\'s brand proxy so you can publish an html-node to it with publish_html_node. ' +
+        'Only the founder of rootDomain (or a Superadmin) can create subdomains under it. ' +
+        'Requires the graph:publish scope.',
+      inputSchema: {
+        subdomain: z.string().min(1).max(63).describe('Subdomain label (lowercase letters, digits, hyphens), e.g. "vipps-test".'),
+        rootDomain: z.string().min(3).max(253).describe('Your World\'s root domain, e.g. "sodesign.no".'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        host: z.string(),
+        siteUrl: z.string(),
+        message: z.string(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ subdomain, rootDomain }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:publish')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await publish.createSubdomain(env, { subdomain, rootDomain, actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      return ok({ success: true, ...payload }, `${result.message}\nNext: call publish_html_node with host "${result.host}".`)
     },
   )
 
@@ -10312,6 +10343,7 @@ export const TOOL_NAMES = [
   'unpublish_seo_page',
   'unpublish_graph',
   'publish_html_node',
+  'create_subdomain',
   'register_user',
   'list_users',
   'list_contacts',

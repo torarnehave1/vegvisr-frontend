@@ -57,6 +57,68 @@ export function referencedHosts(node) {
  * plus the host guard on top. Neither is a substitute for the other — the first is about the
  * graph, the second about the live web.
  */
+async function isWorldFounderOfHost(env, actor, host) {
+  if (!actor || !host) return false
+  if (actor.isSuperadmin) return true
+  const email = String(actor.email || '').trim().toLowerCase()
+  const h = String(host).trim().toLowerCase()
+  if (!email || !h || !env?.vegvisr_org) return false
+  const row = await env.vegvisr_org
+    .prepare(
+      "SELECT domain FROM world_founders WHERE (lower(founder_email) = ?1 OR lower(account_holder_email) = ?1) AND (lower(domain) = ?2 OR ?2 LIKE '%.' || lower(domain)) LIMIT 1",
+    )
+    .bind(email, h)
+    .first()
+    .catch(() => null)
+  return Boolean(row)
+}
+
+export async function createSubdomain(env, { subdomain, rootDomain, actor }) {
+  if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  const sub = String(subdomain || '').trim().toLowerCase()
+  const root = String(rootDomain || '').trim().toLowerCase()
+  if (!sub || /[^a-z0-9-]/.test(sub)) {
+    return fail(ERR.INVALID_INPUT, "subdomain must be a bare label (a-z, 0-9, '-'), e.g. 'vipps-test'.")
+  }
+  if (!root || !root.includes('.')) {
+    return fail(ERR.INVALID_INPUT, "rootDomain must be a domain like 'sodesign.no'.")
+  }
+  if (!env.AGENT_WORKER?.fetch) {
+    return fail(ERR.INTERNAL_ERROR, 'The AGENT_WORKER service binding is not configured on this worker.')
+  }
+  const allowed = await isWorldFounderOfHost(env, actor, root)
+  if (!allowed) {
+    return fail(ERR.FORBIDDEN_GRAPH, `Only the founder of ${root} (or a Superadmin) can create subdomains under ${root}.`)
+  }
+  const token = await callerToken(env, actor)
+  if (!token) {
+    return fail(ERR.FORBIDDEN_GRAPH, 'No publish credential on your account. Sign in at vegvisr.org once, then try again.')
+  }
+  let res
+  let data
+  try {
+    res = await env.AGENT_WORKER.fetch('https://agent-worker/world/create-subdomain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+      body: JSON.stringify({ subdomain: sub, root_domain: root }),
+    })
+    data = await res.json().catch(() => ({}))
+  } catch (e) {
+    console.error('[create-subdomain] agent-worker unreachable:', e.message)
+    return fail(ERR.INTERNAL_ERROR, `Could not reach the subdomain service: ${e.message}`)
+  }
+  if (!res.ok || data?.success === false) {
+    return fail(ERR.INVALID_INPUT, data?.error || `Could not create subdomain (status ${res.status}).`)
+  }
+  const host = `${sub}.${root}`
+  return {
+    ok: true,
+    host,
+    siteUrl: `https://${host}`,
+    message: data?.message || data?.next || `Attached ${host} to ${root}.`,
+  }
+}
+
 export async function publishHtmlNode(env, { graphId, nodeId, host, versionPill = null, actor }) {
   if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
   if (!graphId || !nodeId || !host) {
@@ -95,13 +157,16 @@ export async function publishHtmlNode(env, { graphId, nodeId, host, versionPill 
     )
   }
   if (!known.length) {
-    return fail(
-      ERR.INVALID_INPUT,
-      `This node is not associated with any host yet, so there is nothing to republish. Set the ` +
-        `host up in the Agent Builder first; this connection can only republish to a host the node ` +
-        `already points at.`,
-      { requestedHost: target },
-    )
+    const canInitialPublish = await isWorldFounderOfHost(env, actor, target)
+    if (!canInitialPublish) {
+      return fail(
+        ERR.INVALID_INPUT,
+        `This node is not associated with any host yet, so there is nothing to republish. Set the ` +
+          `host up in the Agent Builder first; this connection can only publish a new node onto your ` +
+          `own World's domain or republish to a host the node already points at.`,
+        { requestedHost: target },
+      )
+    }
   }
 
   const token = await callerToken(env, actor)
