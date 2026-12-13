@@ -1,0 +1,11 @@
+{
+  "name": "vipps-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --check index.js && node --check vipps.js && node test-vipps.mjs",
+    "predeploy": "npm test",
+    "deploy": "wrangler deploy"
+  }
+}

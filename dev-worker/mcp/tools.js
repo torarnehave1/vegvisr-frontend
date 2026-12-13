@@ -3656,17 +3656,20 @@ ${result.warnings.join('\n')}` : ''),
   server.registerTool(
     'render_vemotion_for_instagram',
     {
-      title: 'Render a VEmotion composition to a reel',
+      title: 'Render a VEmotion composition to MP4 / reel',
       description:
-        'Queue a render of a saved composition to MP4, bound for the photos album of an Instagram ' +
-        'account you may post to (ig-reels-<username>). Rendering happens in the VEmotion app in a ' +
-        'browser, not on the server: give the user the returned renderUrl to open while signed in. ' +
-        'The app renders, uploads the MP4 and marks the job done. Then get_vemotion_render returns ' +
-        'the public outputUrl for preview_instagram_post (mediaType "reel"). Nothing is posted by ' +
-        'this tool. Requires the chat:write scope.',
+        'Queue a render of a saved composition to MP4. When accountId is given (from list_instagram_accounts), ' +
+        'it targets that Instagram account\'s album (ig-reels-<username>). Omit accountId when rendering for ' +
+        'Blotato or any other platform (defaults to album "vemotion-reels"). Rendering happens in the VEmotion ' +
+        'app in a browser, not on the server: give the user the returned renderUrl to open while signed in. ' +
+        'The app renders, uploads the MP4 and marks the job done. Then get_vemotion_render returns the public ' +
+        'outputUrl for preview_instagram_post (mediaType "reel") or blotato_write (blotato_create_post). ' +
+        'Nothing is posted by this tool. Requires the chat:write scope.',
       inputSchema: {
         compositionId: z.string().min(1).describe('The composition to render, from vemotion_list_compositions or vemotion_save_composition.'),
-        accountId: z.string().min(1).describe('The Instagram account it is for, from list_instagram_accounts.'),
+        accountId: z.string().min(1).optional().describe('Optional Instagram account ID from list_instagram_accounts. Omit when rendering for Blotato or another platform.'),
+        album: z.string().min(1).max(80).optional().describe('Optional photos album name when accountId is omitted (defaults to "vemotion-reels").'),
+        platform: z.string().min(1).max(20).optional().describe('Optional target platform label when accountId is omitted (defaults to "blotato").'),
       },
       outputSchema: {
         success: z.boolean(),

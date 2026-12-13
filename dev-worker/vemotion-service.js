@@ -120,26 +120,37 @@ async function callVemotion(env, token, path, init = {}) {
   return { ok: true, data }
 }
 
-/** Queue a render of a saved composition, bound for an Instagram account's album. */
-export async function queueInstagramRender(env, { actor, compositionId, accountId }) {
+/** Queue a render of a saved composition to MP4, bound for an Instagram account's album or a generic Blotato/reels album. */
+export async function queueInstagramRender(env, { actor, compositionId, accountId, album: requestedAlbum, platform }) {
   const id = String(compositionId || '').trim()
   const acct = String(accountId || '').trim()
   if (!id) return fail(ERR.INVALID_INPUT, 'compositionId is required — vemotion_list_compositions gives it.')
-  if (!acct) return fail(ERR.INVALID_INPUT, 'accountId is required — call list_instagram_accounts.')
   const t = await tokenOrFail(env, actor)
   if (t.error) return t.error
 
-  const list = await listInstagramAccounts(env, { actor })
-  if (!list.ok) return list
-  const account = list.accounts.find((a) => a.accountId === acct)
-  if (!account) return fail(ERR.FORBIDDEN_GRAPH, `Instagram account ${acct} is not one you may post to. Call list_instagram_accounts.`)
-  const album = albumForInstagram(account.username) || `ig-reels-${acct}`
+  let target
+  let album
+  let username = null
+  if (acct) {
+    const list = await listInstagramAccounts(env, { actor })
+    if (!list.ok) return list
+    const account = list.accounts.find((a) => a.accountId === acct)
+    if (!account) return fail(ERR.FORBIDDEN_GRAPH, `Instagram account ${acct} is not one you may post to. Call list_instagram_accounts, or omit accountId to render for Blotato.`)
+    username = account.username || null
+    album = albumForInstagram(account.username) || `ig-reels-${acct}`
+    target = { platform: 'instagram', accountId: acct, username, album }
+  } else {
+    const cleanAlbum = String(requestedAlbum || 'vemotion-reels').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+    album = cleanAlbum || 'vemotion-reels'
+    const cleanPlatform = String(platform || 'blotato').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '').slice(0, 20) || 'blotato'
+    target = { platform: cleanPlatform, accountId: null, username: null, album }
+  }
 
   const r = await callVemotion(env, t.token, '/vemotion/render', {
     method: 'POST',
     body: JSON.stringify({
       compositionId: id,
-      target: { platform: 'instagram', accountId: acct, username: account.username, album },
+      target,
     }),
   })
   if (!r.ok) return r
@@ -149,7 +160,7 @@ export async function queueInstagramRender(env, { actor, compositionId, accountI
     status: r.data.status || 'queued',
     renderUrl: r.data.renderUrl || `https://vemotion.vegvisr.org/?renderJob=${r.data.jobId}`,
     album,
-    username: account.username,
+    username,
   }
 }
 

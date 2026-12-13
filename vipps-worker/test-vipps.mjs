@@ -1,0 +1,159 @@
+// test-vipps.mjs — unit tests for Vipps MobilePay ePayment v1 client and HMAC-SHA256 webhook verifier.
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  clearTokenCache,
+  getAccessToken,
+  createPayment,
+  getPayment,
+  capturePayment,
+  cancelPayment,
+  derivePaymentState,
+  safeReturnUrl,
+  verifyWebhookSignature,
+  handleWebhook,
+} from './vipps.js'
+
+function d1() {
+  const db = new DatabaseSync(':memory:')
+  const prep = (sql, args) => {
+    const order = []
+    const plain = sql.replace(/\?(\d+)/g, (_, n) => { order.push(Number(n) - 1); return '?' })
+    const vals = order.length ? order.map((i) => args[i]) : args
+    return { st: db.prepare(plain), vals: vals.map((v) => (v === undefined ? null : v)) }
+  }
+  return {
+    prepare(sql) {
+      let args = []
+      const api = {
+        bind(...a) { args = a; return api },
+        async run() { const { st, vals } = prep(sql, args); st.run(...vals); return { success: true } },
+        async first() { const { st, vals } = prep(sql, args); return st.get(...vals) ?? null },
+        async all() { const { st, vals } = prep(sql, args); return { results: st.all(...vals) } },
+      }
+      return api
+    },
+  }
+}
+
+const env = {
+  VIPPS_ENV: 'test',
+  VIPPS_API_BASE: 'https://apitest.vipps.no',
+  VIPPS_CLIENT_ID: 'test-client',
+  VIPPS_CLIENT_SECRET: 'test-secret',
+  VIPPS_SUBSCRIPTION_KEY: 'test-sub-key',
+  VIPPS_MSN: '123456',
+  VIPPS_WEBHOOK_SECRET: btoa('super-secret-webhook-key'),
+  vegvisr_org: d1(),
+}
+
+let tokenCalls = 0
+let now = 1_700_000_000_000
+const fakeFetch = async (url, init = {}) => {
+  const u = String(url)
+  const method = init.method || 'GET'
+  if (u === 'https://apitest.vipps.no/accesstoken/get' && method === 'POST') {
+    tokenCalls++
+    assert.equal(init.headers.client_id, 'test-client')
+    assert.equal(init.headers['Ocp-Apim-Subscription-Key'], 'test-sub-key')
+    assert.equal(init.headers['Merchant-Serial-Number'], '123456')
+    return new Response(JSON.stringify({ access_token: `tok-${tokenCalls}`, expires_in: 3600 }), { status: 200 })
+  }
+  if (u === 'https://apitest.vipps.no/epayment/v1/payments' && method === 'POST') {
+    assert.equal(init.headers.Authorization, 'Bearer tok-1')
+    assert.ok(init.headers['Idempotency-Key'])
+    const body = JSON.parse(init.body)
+    assert.equal(body.amount.value, 49900)
+    assert.equal(body.amount.currency, 'NOK')
+    return new Response(JSON.stringify({ reference: body.reference, redirectUrl: `https://landing.vipps.no/mt/${body.reference}` }), { status: 201 })
+  }
+  if (u === 'https://apitest.vipps.no/epayment/v1/payments/order-10001' && method === 'GET') {
+    return new Response(JSON.stringify({ reference: 'order-10001', state: 'AUTHORIZED', pspReference: 'psp-1' }), { status: 200 })
+  }
+  if (u === 'https://apitest.vipps.no/epayment/v1/payments/order-10001/capture' && method === 'POST') {
+    const body = JSON.parse(init.body)
+    assert.equal(body.modificationAmount.value, 49900)
+    // Real Vipps ePayment v1 keeps state:"AUTHORIZED" and reports capture in aggregate.capturedAmount
+    return new Response(JSON.stringify({
+      reference: 'order-10001',
+      state: 'AUTHORIZED',
+      amount: { currency: 'NOK', value: 49900 },
+      aggregate: { authorizedAmount: { value: 49900 }, capturedAmount: { value: 49900 }, cancelledAmount: { value: 0 }, refundedAmount: { value: 0 } },
+    }), { status: 200 })
+  }
+  if (u === 'https://apitest.vipps.no/epayment/v1/payments/order-10001/cancel' && method === 'POST') {
+    return new Response(JSON.stringify({ reference: 'order-10001', state: 'CANCELLED' }), { status: 200 })
+  }
+  throw new Error(`Unexpected fetch ${method} ${u}`)
+}
+
+const deps = { fetch: fakeFetch, now: () => now }
+
+// 1. Access token cached across calls.
+clearTokenCache()
+assert.equal(await getAccessToken(env, deps), 'tok-1')
+assert.equal(await getAccessToken(env, deps), 'tok-1')
+assert.equal(tokenCalls, 1)
+
+// 2. Create payment + persisted in D1.
+const created = await createPayment(env, { reference: 'order-10001', amountMinor: 49900, description: 'Test order', worldId: 'vegr.ai' }, deps)
+assert.equal(created.reference, 'order-10001')
+assert.equal(created.redirectUrl, 'https://landing.vipps.no/mt/order-10001')
+const row1 = await env.vegvisr_org.prepare('SELECT * FROM vipps_payments WHERE reference = ?').bind('order-10001').first()
+assert.equal(row1.state, 'CREATED')
+assert.equal(row1.world_id, 'vegr.ai')
+
+// 3. Poll status syncs D1 to AUTHORIZED.
+const polled = await getPayment(env, 'order-10001', deps)
+assert.equal(polled.state, 'AUTHORIZED')
+const row2 = await env.vegvisr_org.prepare('SELECT state, psp_reference FROM vipps_payments WHERE reference = ?').bind('order-10001').first()
+assert.equal(row2.state, 'AUTHORIZED')
+assert.equal(row2.psp_reference, 'psp-1')
+
+// 4. Capture + Cancel sync D1.
+await capturePayment(env, 'order-10001', { amountMinor: 49900 }, deps)
+assert.equal((await env.vegvisr_org.prepare('SELECT state FROM vipps_payments WHERE reference = ?').bind('order-10001').first()).state, 'CAPTURED')
+await cancelPayment(env, 'order-10001', {}, deps)
+assert.equal((await env.vegvisr_org.prepare('SELECT state FROM vipps_payments WHERE reference = ?').bind('order-10001').first()).state, 'CANCELLED')
+
+// 5. Webhook HMAC-SHA256 verification (valid, tampered body, bad signature).
+const enc = new TextEncoder()
+const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+async function signWebhook(urlStr, date, rawBody, secretB64) {
+  const u = new URL(urlStr)
+  const contentHash = toB64(await crypto.subtle.digest('SHA-256', enc.encode(rawBody)))
+  const stringToSign = `POST\n${u.pathname}${u.search}\n${date};${u.host};${contentHash}`
+  const keyBytes = Uint8Array.from(atob(secretB64), (c) => c.charCodeAt(0))
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = toB64(await crypto.subtle.sign('HMAC', key, enc.encode(stringToSign)))
+  return new Request(urlStr, {
+    method: 'POST',
+    headers: {
+      host: u.host,
+      'x-ms-date': date,
+      'x-ms-content-sha256': contentHash,
+      authorization: `HMAC-SHA256 SignedHeaders=x-ms-date;host;x-ms-content-sha256&Signature=${sig}`,
+    },
+    body: rawBody,
+  })
+}
+
+const rawPayload = JSON.stringify({ msn: '123456', reference: 'order-10001', pspReference: 'psp-2', name: 'epayments.payment.authorized.v1', timestamp: '2026-12-12T18:00:00Z' })
+const validReq = await signWebhook('https://api.vegvisr.org/vipps/webhook', 'Sat, 12 Dec 2026 18:00:00 GMT', rawPayload, env.VIPPS_WEBHOOK_SECRET)
+assert.deepEqual(await verifyWebhookSignature(validReq, rawPayload, env.VIPPS_WEBHOOK_SECRET), { ok: true })
+assert.equal((await verifyWebhookSignature(validReq, rawPayload + ' ', env.VIPPS_WEBHOOK_SECRET)).ok, false, 'tampered body rejected')
+assert.equal((await verifyWebhookSignature(validReq, rawPayload, btoa('wrong-secret'))).ok, false, 'wrong secret rejected')
+
+const wh = await handleWebhook(env, validReq, rawPayload)
+assert.equal(wh.received, true)
+assert.equal(wh.state, 'AUTHORIZED')
+const row3 = await env.vegvisr_org.prepare('SELECT state, psp_reference FROM vipps_payments WHERE reference = ?').bind('order-10001').first()
+assert.equal(row3.state, 'AUTHORIZED')
+assert.equal(row3.psp_reference, 'psp-2')
+
+// 6. Pure helpers: derivePaymentState & safeReturnUrl.
+assert.equal(derivePaymentState({ state: 'AUTHORIZED', amount: { value: 1000 }, aggregate: { capturedAmount: { value: 1000 } } }), 'CAPTURED')
+assert.equal(safeReturnUrl('https://evil.example/steal', 'https://www.vegvisr.org/vipps/return'), 'https://www.vegvisr.org/vipps/return')
+assert.equal(safeReturnUrl('https://vegr.ai/checkout/done', 'https://www.vegvisr.org/vipps/return'), 'https://vegr.ai/checkout/done')
+
+console.log('test-vipps: all passed')
