@@ -136,8 +136,16 @@ export async function checkWorldEditors(worlds, fetchImpl = globalThis.fetch) {
     const timer = setTimeout(() => stop.abort(), 2500)
     try {
       const r = await fetchImpl(`https://editor.${w}/`, { method: 'GET', redirect: 'manual', signal: stop.signal })
-      // Any answer from the host counts, except a 404/5xx that says nothing is served there.
-      setWorldEditorState(w, r.status < 400 || r.status === 401 || r.status === 403)
+      // Any answer from the host counts, except a 404/5xx or a brand-proxy fallback to www.vegvisr.org
+      // (<title>@vegvisr.org</title>) / unpublished placeholder page, which has no /view editor route.
+      let ok = r.status < 400 || r.status === 401 || r.status === 403
+      if (ok && r.status >= 200 && r.status < 300) {
+        const body = await r.text().catch(() => '')
+        if (/<title>\s*@vegvisr\.org\s*<\/title>/i.test(body) || body.includes('Denne siden er ikke publisert ennå')) {
+          ok = false
+        }
+      }
+      setWorldEditorState(w, ok)
     } catch {
       setWorldEditorState(w, false)
     } finally {
@@ -410,8 +418,9 @@ export async function currentVersion(env, graphId, caller = null) {
  *     the other 379 hold an app name ('my-app') or 'Unknown' and identify nobody.
  *   - user_id column populated on 258.
  * So a graph whose creator is an app name has NO owner and is reachable only by a
- * Superadmin, or by anyone if it is published (read only). That is the safe reading of
- * "a user may only read or change graphs the user has access to".
+ * Superadmin (or via an explicit grant). Publishing makes a graph readable over public
+ * web/viewer routes (checkReadAccess), NOT in other users' workspaces or MCP tools.
+ * That is the safe reading of "a user may only read or change graphs the user has access to".
  *
  * This is enforced on the MCP path. The REST handlers keep their historical behaviour
  * (see the F2/F3 notes in index.js) so existing clients do not break.
@@ -456,8 +465,6 @@ export async function checkAccess(env, actor, graphId, action = 'read') {
 
   if (isOwner || userIdMatch) return { ok: true, graph: row, owner, isPublished }
 
-  if (action === 'read' && isPublished) return { ok: true, graph: row, owner, isPublished }
-
   // Granular grant on Vegvisr.org Plattform (source_world = 'vegvisr.org').
   const pGrant = await platformGrantForGraph(env, actor, graphId, meta.metaArea || '')
   if (pGrant) {
@@ -491,7 +498,12 @@ export async function checkAccess(env, actor, graphId, action = 'read') {
  */
 export async function checkReadAccess(env, caller, graphId) {
   if (!graphId) return fail(ERR.INVALID_INPUT, 'Graph ID is required.')
-  if (caller && !caller.anonymous) return checkAccess(env, caller, graphId, 'read')
+  if (caller && !caller.anonymous) {
+    const r = await checkAccess(env, caller, graphId, 'read')
+    if (r.ok || r.code !== ERR.FORBIDDEN_GRAPH) return r
+    // Public REST viewer routes still serve published graphs even when the visitor is signed in
+    // as another user.
+  }
 
   const { store, error } = await storeFor(env, { graphId, actor: caller || null })
   if (error) return error
@@ -543,7 +555,7 @@ export async function getGraph(env, id, opts = {}) {
     const owner = ownerOf(result, meta)
     const isOwner = Boolean(owner && opts.caller.email && owner === opts.caller.email)
     const userIdMatch = Boolean(result.user_id && opts.caller.userId && result.user_id === opts.caller.userId)
-    if (!isOwner && !userIdMatch && meta.publicationState !== 'published') {
+    if (!isOwner && !userIdMatch) {
       const pGrant = await platformGrantForGraph(env, opts.caller, id, meta.metaArea || '')
       if (pGrant) blockMedia = !pGrant.includeMedia
     }
@@ -1580,22 +1592,23 @@ export function graphResult(env, { graphId, title, metaArea, publicationState, v
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * The SQL fragment that limits a result set to what `actor` may see: their own graphs, plus
- * anything published. A Superadmin sees everything.
+ * The SQL fragment that limits a platform result set to what `actor` owns. A Superadmin sees
+ * everything. Explicitly shared/granted graphs (world_access_grants) are merged separately.
+ * `publication_state = 'published'` only enables public web/viewer links (checkReadAccess) and
+ * NEVER exposes a graph in other users' listings, indexes, or MCP searches.
  *
  * Applied IN THE QUERY, never by filtering rows afterwards — a client-side filter over a
  * paginated result silently drops matches and reports a wrong total. The production schema has
- * `creator_email` and `publication_state` as generated columns over the JSON, so this costs no
- * extra parsing.
+ * `creator_email` as a generated column over the JSON, so this costs no extra parsing.
  */
 function visibilityClause(actor) {
   if (actor?.isSuperadmin) return { sql: null, bindings: [] }
   if (!actor?.email) {
-    // No identity at all: published graphs only.
-    return { sql: `publication_state = 'published'`, bindings: [] }
+    // No identity at all: nothing visible in workspace listings/search.
+    return { sql: `1 = 0`, bindings: [] }
   }
   return {
-    sql: `(LOWER(COALESCE(creator_email, '')) = ? OR publication_state = 'published')`,
+    sql: `LOWER(COALESCE(creator_email, '')) = ?`,
     bindings: [actor.email],
   }
 }
