@@ -57,7 +57,7 @@ export function resolveConfig(env) {
     systemVersion: env.VIPPS_SYSTEM_VERSION || '1.0.0',
     pluginName: env.VIPPS_PLUGIN_NAME || 'vipps-worker',
     pluginVersion: env.VIPPS_PLUGIN_VERSION || '1.0.0',
-    defaultReturnUrl: env.VIPPS_DEFAULT_RETURN_URL || 'https://www.vegvisr.org/vipps/return',
+    defaultReturnUrl: env.VIPPS_DEFAULT_RETURN_URL || 'https://api.vegvisr.org/vipps/return',
   }
 }
 
@@ -175,7 +175,10 @@ export async function createPayment(env, input, deps = {}) {
     throw new VippsError('reference must be 8–50 characters (letters, digits, hyphens).', 400, 'invalid_input')
   }
   const paymentDescription = String(input?.description || 'Vegvisr payment').trim().slice(0, 100)
-  const returnUrl = safeReturnUrl(input?.returnUrl, cfg.defaultReturnUrl)
+  let returnUrl = safeReturnUrl(input?.returnUrl, cfg.defaultReturnUrl)
+  if (!/[?&]reference=/.test(returnUrl)) {
+    returnUrl += (returnUrl.includes('?') ? '&' : '?') + `reference=${encodeURIComponent(reference)}`
+  }
   const userFlow = input?.userFlow === 'PUSH_MESSAGE' ? 'PUSH_MESSAGE' : 'WEB_REDIRECT'
   const payload = {
     amount: { currency, value: amountMinor },

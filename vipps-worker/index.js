@@ -2,6 +2,7 @@
 import {
   VippsError,
   resolveConfig,
+  derivePaymentState,
   createPayment,
   getPayment,
   capturePayment,
@@ -21,6 +22,80 @@ function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json', ...CORS },
+  })
+}
+
+const esc = (s) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+
+function renderReturnPage({ reference, state, amountMinor, currency, description, envName, error }) {
+  const okStates = new Set(['AUTHORIZED', 'CAPTURED'])
+  const pendingStates = new Set(['CREATED'])
+  const isOk = okStates.has(state)
+  const isPending = pendingStates.has(state)
+  const badgeColor = isOk ? '#15803d' : isPending ? '#b45309' : '#b91c1c'
+  const badgeBg = isOk ? '#dcfce7' : isPending ? '#fef3c7' : '#fee2e2'
+  const heading = error
+    ? 'Kunne ikke hente betalingsstatus'
+    : state === 'CAPTURED'
+      ? 'Betaling fullført'
+      : state === 'AUTHORIZED'
+        ? 'Betaling godkjent'
+        : isPending
+          ? 'Venter på bekreftelse fra Vipps …'
+          : state === 'ABORTED' || state === 'CANCELLED'
+            ? 'Betaling avbrutt'
+            : `Betalingsstatus: ${state || 'Ukjent'}`
+  const amountText =
+    amountMinor != null && Number.isFinite(Number(amountMinor))
+      ? `${(Number(amountMinor) / 100).toFixed(2).replace('.', ',')} ${esc(currency || 'NOK')}`
+      : ''
+  const refreshMeta = isPending && reference ? '<meta http-equiv="refresh" content="3" />' : ''
+  const html = `<!doctype html>
+<html lang="no">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  ${refreshMeta}
+  <title>${esc(heading)} · Vegvisr Vipps</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#faf8f5;color:#1f2937;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    .card{width:100%;max-width:440px;background:#fff;border:1px solid #e5e2dc;border-radius:16px;padding:28px;box-shadow:0 8px 28px rgba(0,0,0,.05)}
+    .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${badgeColor};background:${badgeBg};margin-bottom:12px}
+    h1{margin:0 0 8px;font-size:22px;line-height:1.25}
+    p{margin:0 0 16px;color:#4b5563;line-height:1.5;font-size:15px}
+    dl{margin:16px 0 22px;padding:14px 16px;background:#faf8f5;border-radius:10px;border:1px solid #ece8e1;font-size:13px}
+    dt{color:#6b7280;margin-top:8px} dt:first-child{margin-top:0}
+    dd{margin:2px 0 0;font-weight:600;color:#111827;word-break:break-all}
+    .btn{display:inline-block;padding:10px 18px;border-radius:999px;background:#881337;color:#fff;text-decoration:none;font-weight:600;font-size:14px}
+    .btn:hover{opacity:.92}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">${esc(state || (error ? 'FEIL' : 'UKJENT'))}${envName === 'test' ? ' · TEST' : ''}</span>
+    <h1>${esc(heading)}</h1>
+    <p>${error ? esc(error) : isOk ? 'Takk! Betalingen din er registrert hos Vegvisr.' : isPending ? 'Siden oppdateres automatisk hvert 3. sekund.' : 'Du kan lukke denne siden eller prøve på nytt.'}</p>
+    ${
+      reference || amountText || description
+        ? `<dl>
+      ${description ? `<dt>Beskrivelse</dt><dd>${esc(description)}</dd>` : ''}
+      ${amountText ? `<dt>Beløp</dt><dd>${amountText}</dd>` : ''}
+      ${reference ? `<dt>Referanse</dt><dd>${esc(reference)}</dd>` : ''}
+    </dl>`
+        : ''
+    }
+    <a class="btn" href="https://vegr.ai">Tilbake til VEGR.AI</a>
+  </main>
+</body>
+</html>`
+  return new Response(html, {
+    status: error ? 400 : 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
   })
 }
 
@@ -59,6 +134,37 @@ export default {
             webhookSecret: Boolean(env.VIPPS_WEBHOOK_SECRET),
           },
         })
+      }
+
+      if (path === '/vipps/return' && request.method === 'GET') {
+        const cfg = resolveConfig(env)
+        const ref = (url.searchParams.get('reference') || '').trim()
+        if (!ref) {
+          return renderReturnPage({
+            reference: '',
+            state: 'OK',
+            envName: cfg.vippsEnv,
+            description: 'Vipps-retur mottatt (ingen referanse i lenken).',
+          })
+        }
+        try {
+          const data = await getPayment(env, ref)
+          return renderReturnPage({
+            reference: data?.reference || ref,
+            state: derivePaymentState(data),
+            amountMinor: data?.amount?.value,
+            currency: data?.amount?.currency,
+            description: data?.paymentDescription,
+            envName: cfg.vippsEnv,
+          })
+        } catch (err) {
+          return renderReturnPage({
+            reference: ref,
+            state: 'ERROR',
+            envName: cfg.vippsEnv,
+            error: err?.message || 'Kunne ikke verifisere betalingen.',
+          })
+        }
       }
 
       if (path === '/vipps/webhook' && request.method === 'POST') {
