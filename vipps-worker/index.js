@@ -3,11 +3,13 @@ import {
   VippsError,
   resolveConfig,
   derivePaymentState,
+  safeBackUrl,
   createPayment,
   listProducts,
   upsertProduct,
   createProductCheckout,
   getPayment,
+  getStoredPaymentMeta,
   capturePayment,
   cancelPayment,
   listWebhooks,
@@ -35,7 +37,7 @@ const esc = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 
-function renderReturnPage({ reference, state, amountMinor, currency, description, envName, error }) {
+function renderReturnPage({ reference, state, amountMinor, currency, description, envName, error, backUrl }) {
   const okStates = new Set(['AUTHORIZED', 'CAPTURED'])
   const pendingStates = new Set(['CREATED'])
   const isOk = okStates.has(state)
@@ -58,13 +60,17 @@ function renderReturnPage({ reference, state, amountMinor, currency, description
       ? `${(Number(amountMinor) / 100).toFixed(2).replace('.', ',')} ${esc(currency || 'NOK')}`
       : ''
   const refreshMeta = isPending && reference ? '<meta http-equiv="refresh" content="3" />' : ''
+  const validBack = safeBackUrl(backUrl)
+  const backHref = validBack || 'https://vegr.ai'
+  const backHost = validBack ? new URL(validBack).hostname.replace(/^www\./i, '') : ''
+  const backLabel = validBack ? `Tilbake til ${backHost}` : 'Tilbake til VEGR.AI'
   const html = `<!doctype html>
 <html lang="no">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   ${refreshMeta}
-  <title>${esc(heading)} · Vegvisr Vipps</title>
+  <title>${esc(heading)}</title>
   <style>
     body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#faf8f5;color:#1f2937;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
     .card{width:100%;max-width:440px;background:#fff;border:1px solid #e5e2dc;border-radius:16px;padding:28px;box-shadow:0 8px 28px rgba(0,0,0,.05)}
@@ -82,7 +88,7 @@ function renderReturnPage({ reference, state, amountMinor, currency, description
   <main class="card">
     <span class="badge">${esc(state || (error ? 'FEIL' : 'UKJENT'))}${envName === 'test' ? ' · TEST' : ''}</span>
     <h1>${esc(heading)}</h1>
-    <p>${error ? esc(error) : isOk ? 'Takk! Betalingen din er registrert hos Vegvisr.' : isPending ? 'Siden oppdateres automatisk hvert 3. sekund.' : 'Du kan lukke denne siden eller prøve på nytt.'}</p>
+    <p>${error ? esc(error) : isOk ? 'Takk! Betalingen din er registrert.' : isPending ? 'Siden oppdateres automatisk hvert 3. sekund.' : 'Du kan lukke denne siden eller prøve på nytt.'}</p>
     ${
       reference || amountText || description
         ? `<dl>
@@ -92,7 +98,7 @@ function renderReturnPage({ reference, state, amountMinor, currency, description
     </dl>`
         : ''
     }
-    <a class="btn" href="https://vegr.ai">Tilbake til VEGR.AI</a>
+    <a class="btn" href="${esc(backHref)}">${esc(backLabel)}</a>
   </main>
 </body>
 </html>`
@@ -151,7 +157,10 @@ export default {
           })
         }
         try {
-          const data = await getPayment(env, ref)
+          const [data, meta] = await Promise.all([
+            getPayment(env, ref),
+            getStoredPaymentMeta(env, ref).catch(() => null),
+          ])
           return renderReturnPage({
             reference: data?.reference || ref,
             state: derivePaymentState(data),
@@ -159,13 +168,16 @@ export default {
             currency: data?.amount?.currency,
             description: data?.paymentDescription,
             envName: cfg.vippsEnv,
+            backUrl: meta?.backUrl || (meta?.worldId ? `https://${meta.worldId}` : null),
           })
         } catch (err) {
+          const meta = await getStoredPaymentMeta(env, ref).catch(() => null)
           return renderReturnPage({
             reference: ref,
             state: 'ERROR',
             envName: cfg.vippsEnv,
             error: err?.message || 'Kunne ikke verifisere betalingen.',
+            backUrl: meta?.backUrl || (meta?.worldId ? `https://${meta.worldId}` : null),
           })
         }
       }
@@ -193,7 +205,8 @@ export default {
 
       if (path === '/vipps/checkout' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}))
-        const res = await createProductCheckout(env, body)
+        const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
+        const res = await createProductCheckout(env, { ...body, backUrl })
         console.log(JSON.stringify({ event: 'vipps_checkout_created', productId: body.productId, reference: res.reference, amountMinor: res.amountMinor, env: res.env }))
         return json(res, 201)
       }
@@ -202,7 +215,8 @@ export default {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
         const body = await request.json().catch(() => ({}))
-        const res = await createPayment(env, { ...body, buyerEmail: body.buyerEmail || user.email })
+        const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
+        const res = await createPayment(env, { ...body, backUrl, buyerEmail: body.buyerEmail || user.email })
         console.log(JSON.stringify({ event: 'vipps_payment_created', reference: res.reference, amountMinor: res.amountMinor, currency: res.currency, env: res.env, actor: user.email }))
         return json(res, 201)
       }

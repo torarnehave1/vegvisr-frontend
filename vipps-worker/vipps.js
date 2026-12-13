@@ -25,10 +25,15 @@ export async function ensureTables(db) {
        world_id TEXT, product_id TEXT, buyer_email TEXT,
        amount_minor INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'NOK',
        description TEXT, state TEXT NOT NULL DEFAULT 'CREATED',
-       redirect_url TEXT, psp_reference TEXT, raw_json TEXT,
+       redirect_url TEXT, back_url TEXT, psp_reference TEXT, raw_json TEXT,
        created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now'))
      )`,
   ).run()
+  try {
+    await db.prepare('ALTER TABLE vipps_payments ADD COLUMN back_url TEXT').run()
+  } catch {
+    // Column already exists on fresh or migrated databases.
+  }
   await db.prepare(
     `CREATE TABLE IF NOT EXISTS vipps_webhook_events (
        id TEXT PRIMARY KEY, reference TEXT, event_name TEXT, msn TEXT,
@@ -175,6 +180,19 @@ export function safeReturnUrl(raw, fallback) {
   }
 }
 
+export function safeBackUrl(raw) {
+  if (!raw || typeof raw !== 'string') return null
+  try {
+    const u = new URL(raw.trim())
+    if (u.protocol !== 'https:') return null
+    if (u.username || u.password) return null
+    if (!u.hostname || !u.hostname.includes('.')) return null
+    return u.toString().slice(0, 500)
+  } catch {
+    return null
+  }
+}
+
 /** POST /epayment/v1/payments — create a payment session and record it in D1. */
 export async function createPayment(env, input, deps = {}) {
   const cfg = resolveConfig(env)
@@ -205,13 +223,14 @@ export async function createPayment(env, input, deps = {}) {
   const idempotencyKey = String(input?.idempotencyKey || reference).slice(0, 50)
   const data = await vippsRequest(env, 'POST', '/epayment/v1/payments', { body: payload, idempotencyKey }, deps)
 
+  const backUrl = safeBackUrl(input?.backUrl)
   if (env.vegvisr_org) {
     await ensureTables(env.vegvisr_org)
     await env.vegvisr_org
       .prepare(
-        `INSERT INTO vipps_payments (reference, env, msn, world_id, product_id, buyer_email, amount_minor, currency, description, state, redirect_url, raw_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'CREATED', ?10, ?11)
-         ON CONFLICT(reference) DO UPDATE SET redirect_url = ?10, raw_json = ?11, updated_at = datetime('now')`,
+        `INSERT INTO vipps_payments (reference, env, msn, world_id, product_id, buyer_email, amount_minor, currency, description, state, redirect_url, back_url, raw_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'CREATED', ?10, ?11, ?12)
+         ON CONFLICT(reference) DO UPDATE SET redirect_url = ?10, back_url = COALESCE(?11, back_url), raw_json = ?12, updated_at = datetime('now')`,
       )
       .bind(
         reference,
@@ -224,6 +243,7 @@ export async function createPayment(env, input, deps = {}) {
         currency,
         paymentDescription,
         data?.redirectUrl || null,
+        backUrl,
         JSON.stringify(data),
       )
       .run()
@@ -304,6 +324,7 @@ export async function createProductCheckout(env, input, deps = {}) {
       productId: product.id,
       worldId: product.world_id,
       returnUrl: input?.returnUrl,
+      backUrl: input?.backUrl,
       customerPhoneNumber: input?.customerPhoneNumber,
       buyerEmail: input?.buyerEmail,
     },
@@ -324,6 +345,18 @@ export async function getPayment(env, reference, deps = {}) {
       .run()
   }
   return data
+}
+
+/** Read stored payment metadata (e.g. back_url, world_id) from D1 for the return receipt page. */
+export async function getStoredPaymentMeta(env, reference) {
+  const ref = String(reference || '').trim()
+  if (!ref || !env.vegvisr_org) return null
+  await ensureTables(env.vegvisr_org)
+  const row = await env.vegvisr_org
+    .prepare('SELECT back_url AS backUrl, world_id AS worldId FROM vipps_payments WHERE reference = ? LIMIT 1')
+    .bind(ref)
+    .first()
+  return row || null
 }
 
 /** POST /epayment/v1/payments/{reference}/capture — capture an authorized payment. */

@@ -8,10 +8,12 @@ import {
   listProducts,
   createProductCheckout,
   getPayment,
+  getStoredPaymentMeta,
   capturePayment,
   cancelPayment,
   derivePaymentState,
   safeReturnUrl,
+  safeBackUrl,
   verifyWebhookSignature,
   handleWebhook,
 } from './vipps.js'
@@ -153,10 +155,13 @@ const row3 = await env.vegvisr_org.prepare('SELECT state, psp_reference FROM vip
 assert.equal(row3.state, 'AUTHORIZED')
 assert.equal(row3.psp_reference, 'psp-2')
 
-// 6. Pure helpers: derivePaymentState & safeReturnUrl.
+// 6. Pure helpers: derivePaymentState, safeReturnUrl & safeBackUrl.
 assert.equal(derivePaymentState({ state: 'AUTHORIZED', amount: { value: 1000 }, aggregate: { capturedAmount: { value: 1000 } } }), 'CAPTURED')
 assert.equal(safeReturnUrl('https://evil.example/steal', 'https://www.vegvisr.org/vipps/return'), 'https://www.vegvisr.org/vipps/return')
 assert.equal(safeReturnUrl('https://vegr.ai/checkout/done', 'https://www.vegvisr.org/vipps/return'), 'https://vegr.ai/checkout/done')
+assert.equal(safeBackUrl('https://vipps-test.sodesign.no/lp2'), 'https://vipps-test.sodesign.no/lp2')
+assert.equal(safeBackUrl('javascript:alert(1)'), null)
+assert.equal(safeBackUrl('http://insecure.example/page'), null)
 
 // 7. Public server-side product checkout (price comes from D1, not browser).
 const prods = await listProducts(env)
@@ -170,8 +175,10 @@ const checkoutFetch = async (url, init = {}) => {
   }
   return fakeFetch(url, init)
 }
-const co = await createProductCheckout(env, { productId: 'vipps-mt-test-10', amountMinor: 1 }, { fetch: checkoutFetch, now: () => now })
+const co = await createProductCheckout(env, { productId: 'vipps-mt-test-10', amountMinor: 1, backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: checkoutFetch, now: () => now })
 assert.equal(co.amountMinor, 1000, 'browser-supplied amountMinor ignored')
 assert.equal(co.redirectUrl, 'https://pay-mt.vipps.no/demo')
+const meta = await getStoredPaymentMeta(env, co.reference)
+assert.equal(meta.backUrl, 'https://vipps-test.sodesign.no/lp2')
 
 console.log('test-vipps: all passed')

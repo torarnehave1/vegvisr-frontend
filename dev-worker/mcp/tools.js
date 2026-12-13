@@ -10047,7 +10047,7 @@ document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) 
       const r = await fetch('${VIPPS_API}/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ productId: '${product.id}' })
+        body: JSON.stringify({ productId: '${product.id}', backUrl: window.location.href })
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.redirectUrl) throw new Error(d.error || 'Vipps checkout failed');

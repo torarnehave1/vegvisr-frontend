@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS vipps_payments (
   description    TEXT,
   state          TEXT NOT NULL DEFAULT 'CREATED',       -- CREATED | AUTHORIZED | CAPTURED | ABORTED | EXPIRED | TERMINATED | CANCELLED
   redirect_url   TEXT,
+  back_url       TEXT,
   psp_reference  TEXT,
   raw_json       TEXT,
   created_at     TEXT DEFAULT (datetime('now')),
