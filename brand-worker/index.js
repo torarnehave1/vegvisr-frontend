@@ -1,3 +1,10 @@
+// ⚠️ PLATFORM-ONLY WORKER (vegvisr.org / shared zones).
+// NEVER upload this file to WORLD_TEMPLATES KV (`template:brand-proxy`)!
+// World brand-proxies (sodesign-brand-proxy, vegr-brand-proxy, etc.) use:
+//   Agent-Builder/worker/templates/brand-proxy.reference.js
+// Update that file and push it ONLY via:
+//   node Agent-Builder/worker/scripts/push-brand-proxy-template.mjs
+//
 // Recovered from the DEPLOYED worker on Cloudflare, because the local source was lost.
 // esbuild artefacts undone: inlined npm dependencies removed, imports restored below, and the
 // name-preservation wrappers stripped. Variable names may differ from the original where
