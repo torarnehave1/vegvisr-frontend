@@ -2069,6 +2069,77 @@ var index_default = {
         ).bind(groupId, targetUserId).run();
         return jsonResponse({ success: true, group_id: groupId, removed_user_id: targetUserId });
       }
+      const messagesSearchMatch = pathname.match(/^\/groups\/([^/]+)\/messages\/search$/);
+      if (messagesSearchMatch && request.method === "GET") {
+        const groupId = messagesSearchMatch[1];
+        const userId = searchParams.get("user_id");
+        const phone = searchParams.get("phone") || "";
+        const email = searchParams.get("email") || "";
+        const q = (searchParams.get("q") || "").trim();
+        const beforeRaw = searchParams.get("before");
+        const before = beforeRaw ? Number(beforeRaw) : 0;
+        const limitRaw = searchParams.get("limit");
+        let limit = limitRaw ? Number(limitRaw) : 50;
+        if (!userId) {
+          return errorResponse("user_id required");
+        }
+        if (!phone) {
+          return errorResponse("phone required");
+        }
+        if (!q) {
+          return errorResponse("q required");
+        }
+        if (Number.isNaN(before) || before < 0) {
+          return errorResponse("Invalid before value");
+        }
+        if (Number.isNaN(limit) || limit <= 0) {
+          limit = 50;
+        }
+        limit = Math.min(limit, 100);
+        const auth = await validateUser(env, userId, phone, email);
+        if (!auth.ok) {
+          return errorResponse(auth.error, auth.status);
+        }
+        const isMember = await ensureMember(env, groupId, userId);
+        if (!isMember) {
+          return errorResponse("Not a group member", 403);
+        }
+        const escaped = q.replace(/[\\%_]/g, "\\$&");
+        const pattern = `%${escaped}%`;
+        const fetchLimit = limit + 1;
+        const baseSelect = `SELECT id, group_id, user_id, body, created_at,
+                message_type, audio_url, audio_duration_ms,
+                transcript_text, transcript_lang, transcription_status,
+                media_url, media_object_key, media_content_type, media_size,
+                video_thumbnail_url, video_duration_ms,
+                sender_avatar_url, sender_name, reply_to_id,
+                forwarded_from_message_id, forwarded_from_user_id, forwarded_from_user_name
+          FROM group_messages`;
+        const beforeClause = before > 0 ? ` AND id < ?` : ``;
+        const query = `${baseSelect}
+          WHERE group_id = ?
+            AND COALESCE(message_type, 'text') NOT IN ('bot_thinking', 'bot_error')
+            AND (body LIKE ? ESCAPE '\\' OR transcript_text LIKE ? ESCAPE '\\')${beforeClause}
+          ORDER BY id DESC
+          LIMIT ?`;
+        const stmt = env.CHAT_DB.prepare(query);
+        const data = before > 0
+          ? await stmt.bind(groupId, pattern, pattern, before, fetchLimit).all()
+          : await stmt.bind(groupId, pattern, pattern, fetchLimit).all();
+        const rows = data.results || [];
+        const hasMore = rows.length > limit;
+        const results = hasMore ? rows.slice(0, limit) : rows;
+        const nextBefore = results.length > 0 ? results[results.length - 1].id : null;
+        return jsonResponse({
+          success: true,
+          query: q,
+          messages: results,
+          paging: {
+            has_more: hasMore,
+            next_before: nextBefore
+          }
+        });
+      }
       const messagesMatch = pathname.match(/^\/groups\/([^/]+)\/messages$/);
       if (messagesMatch && request.method === "GET") {
         const groupId = messagesMatch[1];
