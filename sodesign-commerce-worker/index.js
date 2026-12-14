@@ -23,6 +23,7 @@
 
 import { ADMIN_HTML } from './admin-ui.js';
 import { renderStorefrontHtml } from './storefront-ui.js';
+import { EMBED_JS } from './embed-js.js';
 
 export const SKU_TYPES = ['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA'];
 export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
@@ -149,8 +150,20 @@ function attachPrices(products, prices) {
   return products.map((prod) => ({
     ...prod,
     legacy_ids: parseJsonSafe(prod.legacy_ids),
+    recommended_skus: parseSkuArray(prod.recommended_skus),
     prices: bySku.get(prod.sku) || [],
   }));
+}
+
+function parseSkuArray(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map((s) => String(s).trim().toUpperCase()).filter((s) => SKU_RE.test(s));
+  const parsed = parseJsonSafe(raw);
+  if (Array.isArray(parsed)) return parsed.map((s) => String(s).trim().toUpperCase()).filter((s) => SKU_RE.test(s));
+  return String(raw)
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => SKU_RE.test(s));
 }
 
 function parseJsonSafe(raw) {
@@ -307,21 +320,76 @@ async function handlePublicCatalog(url, env) {
   );
 }
 
+async function loadRecommendedProducts(env, product, limit = 4) {
+  const explicit = parseSkuArray(product.recommended_skus).filter((s) => s !== product.sku);
+  const picked = [];
+  const seen = new Set([product.sku]);
+
+  if (explicit.length) {
+    const placeholders = explicit.map(() => '?').join(', ');
+    const res = await env.DB.prepare(
+      `SELECT sku, type, name, family, sales_graph_id, status FROM products WHERE status = 'active' AND sku IN (${placeholders})`
+    )
+      .bind(...explicit)
+      .all();
+    const bySku = new Map((res.results || []).map((r) => [r.sku, r]));
+    for (const s of explicit) {
+      if (bySku.has(s) && !seen.has(s) && picked.length < limit) {
+        seen.add(s);
+        picked.push(bySku.get(s));
+      }
+    }
+  }
+
+  if (picked.length < limit) {
+    const fallback = (
+      await env.DB.prepare(
+        `SELECT sku, type, name, family, sales_graph_id, status FROM products
+         WHERE status = 'active' AND sku != ?
+         ORDER BY
+           CASE WHEN family IS NOT NULL AND family = ? THEN 0 ELSE 1 END,
+           CASE WHEN type = ? THEN 0 ELSE 1 END,
+           sku ASC
+         LIMIT ?`
+      )
+        .bind(product.sku, product.family || '', product.type, limit + 4)
+        .all()
+    ).results || [];
+    for (const r of fallback) {
+      if (!seen.has(r.sku) && picked.length < limit) {
+        seen.add(r.sku);
+        picked.push(r);
+      }
+    }
+  }
+
+  if (!picked.length) return [];
+  const [prices, salesMap] = await Promise.all([
+    loadPricesForSkus(env.DB, picked.map((r) => r.sku), true),
+    loadSalesGraphsMap(env.GRAPHS_DB, picked.map((r) => r.sales_graph_id)),
+  ]);
+  return attachPrices(picked, prices).map(({ legacy_ids, recommended_skus, ...rec }) => {
+    const sc = rec.sales_graph_id ? salesMap.get(rec.sales_graph_id) : null;
+    return { ...rec, cover_image: sc?.cover_image || null, excerpt: sc?.excerpt || null };
+  });
+}
+
 async function handlePublicProduct(sku, env) {
   const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const row = await env.DB.prepare(
-    `SELECT sku, type, name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, updated_at
+    `SELECT sku, type, name, family, graph_id, sales_graph_id, recommended_skus, status, isbn, stripe_product_id, updated_at
      FROM products WHERE sku = ? AND status = 'active' LIMIT 1`
   )
     .bind(parsed.sku)
     .first();
 
   if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
-  const [prices, salesMap] = await Promise.all([
+  const [prices, salesMap, recommended] = await Promise.all([
     loadPricesForSkus(env.DB, [row.sku], true),
     loadSalesGraphsMap(env.GRAPHS_DB, [row.sales_graph_id]),
+    loadRecommendedProducts(env, row, 4),
   ]);
   const [item] = attachPrices([row], prices);
   delete item.legacy_ids;
@@ -330,6 +398,7 @@ async function handlePublicProduct(sku, env) {
   item.images = sc?.images || [];
   item.excerpt = sc?.excerpt || null;
   item.sections = sc?.sections || [];
+  item.recommended = recommended;
 
   return jsonResponse({ success: true, product: item }, 200, { 'Cache-Control': 'public, max-age=60' });
 }
@@ -366,7 +435,7 @@ async function handleAdminListProducts(url, env) {
 
   const rows = (
     await env.DB.prepare(
-      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id, p.status, p.isbn,
+      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id, p.recommended_skus, p.status, p.isbn,
               p.stripe_product_id, p.legacy_ids, p.created_at, p.updated_at,
               (SELECT COUNT(*) FROM purchases pu WHERE pu.sku = p.sku) AS purchase_count
        FROM products p
@@ -431,9 +500,13 @@ async function handleAdminCreateProduct(request, env) {
     ? (typeof d.legacy_ids === 'string' ? d.legacy_ids : JSON.stringify(d.legacy_ids))
     : null;
 
+  const recSkus = d.recommended_skus !== undefined && d.recommended_skus !== null
+    ? JSON.stringify(parseSkuArray(d.recommended_skus))
+    : null;
+
   await env.DB.prepare(
-    `INSERT INTO products (sku, type, name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, legacy_ids, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO products (sku, type, name, family, graph_id, sales_graph_id, recommended_skus, status, isbn, stripe_product_id, legacy_ids, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       parsed.sku,
@@ -442,6 +515,7 @@ async function handleAdminCreateProduct(request, env) {
       d.family ? String(d.family).trim() : null,
       d.graph_id ? String(d.graph_id).trim() : null,
       d.sales_graph_id ? String(d.sales_graph_id).trim() : null,
+      recSkus,
       status,
       d.isbn ? String(d.isbn).trim() : null,
       d.stripe_product_id ? String(d.stripe_product_id).trim() : null,
@@ -523,6 +597,11 @@ async function handleAdminUpdateProduct(sku, request, env) {
       sets.push(`${field} = ?`);
       params.push(d[field] === null || d[field] === '' ? null : String(d[field]).trim());
     }
+  }
+  if ('recommended_skus' in d) {
+    const arr = parseSkuArray(d.recommended_skus);
+    sets.push('recommended_skus = ?');
+    params.push(arr.length ? JSON.stringify(arr) : null);
   }
   if ('legacy_ids' in d) {
     sets.push('legacy_ids = ?');
@@ -971,6 +1050,18 @@ export default {
       // Internal fulfillment
       if (path === '/internal/fulfill' && method === 'POST') {
         return handleInternalFulfill(request, env);
+      }
+
+      // Embeddable commerce context script for Vegvisr graph landing pages
+      if (path === '/embed.js' && method === 'GET') {
+        return new Response(EMBED_JS, {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=120',
+          },
+        });
       }
 
       // Public Storefront UI (served at / and /p/:sku)

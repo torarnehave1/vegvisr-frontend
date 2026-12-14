@@ -7,7 +7,7 @@ function createD1Mock() {
   sqlite.exec(`
     CREATE TABLE products (
       sku TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, family TEXT, graph_id TEXT,
-      sales_graph_id TEXT, status TEXT NOT NULL DEFAULT 'draft', isbn TEXT, stripe_product_id TEXT, legacy_ids TEXT,
+      sales_graph_id TEXT, recommended_skus TEXT, status TEXT NOT NULL DEFAULT 'draft', isbn TEXT, stripe_product_id TEXT, legacy_ids TEXT,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     CREATE TABLE product_prices (
@@ -119,6 +119,12 @@ const env = makeEnv(db);
   assert.equal(detailRes.status, 200);
   const detailHtml = await detailRes.text();
   assert.match(detailHtml, /"SOD-OPP-0001"/);
+
+  const embedRes = await worker.fetch(new Request('https://commerce.sodesign.no/embed.js'), env);
+  assert.equal(embedRes.status, 200);
+  assert.match(embedRes.headers.get('Content-Type') || '', /javascript/);
+  const embedJs = await embedRes.text();
+  assert.match(embedJs, /sodesign-buy/);
 }
 
 // 2. Auth checks on /admin/*

@@ -415,6 +415,14 @@ export const ADMIN_HTML = `<!doctype html>
         <input id="m-isbn" type="text" placeholder="">
       </div>
     </div>
+    <div class="field">
+      <label for="m-recommended">Anbefalte produkter (kommaseparerte SKU-er, valgfritt — fyller automatisk fra samme familie hvis tom)</label>
+      <input id="m-recommended" type="text" placeholder="f.eks. SOD-OPP-0002, SOD-OPP-0003" class="mono">
+    </div>
+    <div id="embed-box" class="field hidden">
+      <label for="m-embed">Embed-kode for landingsside (Vegvisr html-node med handlekurv + anbefalte)</label>
+      <textarea id="m-embed" rows="2" readonly class="mono" style="background:#f8fafc"></textarea>
+    </div>
 
     <div id="prices-section" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
       <strong style="display:block;margin-bottom:8px">Priser (product_prices)</strong>
@@ -632,6 +640,8 @@ export const ADMIN_HTML = `<!doctype html>
     document.getElementById('m-graph').value = '';
     document.getElementById('m-stripe').value = '';
     document.getElementById('m-isbn').value = '';
+    document.getElementById('m-recommended').value = '';
+    document.getElementById('embed-box').classList.add('hidden');
     syncEditorLinks();
     document.getElementById('btn-archive-prod').classList.add('hidden');
     document.getElementById('prices-section').classList.add('hidden');
@@ -654,6 +664,9 @@ export const ADMIN_HTML = `<!doctype html>
       document.getElementById('m-graph').value = p.graph_id || '';
       document.getElementById('m-stripe').value = p.stripe_product_id || '';
       document.getElementById('m-isbn').value = p.isbn || '';
+      document.getElementById('m-recommended').value = Array.isArray(p.recommended_skus) ? p.recommended_skus.join(', ') : '';
+      document.getElementById('m-embed').value = '<sodesign-buy sku="' + p.sku + '" show-recommended></sodesign-buy>\n<script src="https://commerce.sodesign.no/embed.js" defer></script>';
+      document.getElementById('embed-box').classList.remove('hidden');
       syncEditorLinks();
       document.getElementById('btn-archive-prod').classList.remove('hidden');
       document.getElementById('prices-section').classList.remove('hidden');
@@ -670,7 +683,8 @@ export const ADMIN_HTML = `<!doctype html>
       sales_graph_id: document.getElementById('m-sales-graph').value.trim() || null,
       graph_id: document.getElementById('m-graph').value.trim() || null,
       stripe_product_id: document.getElementById('m-stripe').value.trim() || null,
-      isbn: document.getElementById('m-isbn').value.trim() || null
+      isbn: document.getElementById('m-isbn').value.trim() || null,
+      recommended_skus: document.getElementById('m-recommended').value.trim() || null
     };
     try {
       if (state.editingSku) {

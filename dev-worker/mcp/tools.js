@@ -10514,7 +10514,11 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const r = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
       if (!r.ok) return err(r.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
       const p = r.data.product
-      return ok({ success: true, product: p }, `${p.sku} — ${p.name} [${p.status}] · purchases: ${p.purchase_count ?? 0} · active grants: ${p.active_grants ?? 0} · prices: ${(p.prices || []).length}`)
+      const embedSnippet = `<sodesign-buy sku="${p.sku}" show-recommended></sodesign-buy>\n<script src="${access.origin}/embed.js" defer></script>`
+      return ok(
+        { success: true, product: p, embedSnippet },
+        `${p.sku} — ${p.name} [${p.status}] · purchases: ${p.purchase_count ?? 0} · active grants: ${p.active_grants ?? 0} · prices: ${(p.prices || []).length}\n\nLanding page embed:\n\`\`\`html\n${embedSnippet}\n\`\`\``,
+      )
     },
   )
 
@@ -10530,6 +10534,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         family: z.string().max(120).nullable().optional().describe('Product family name.'),
         graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr paid deliverable graph ID (unlocked on Min side).'),
         sales_graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr public sales presentation graph ID (images + description shown in webstore).'),
+        recommended_skus: z.union([z.array(z.string()), z.string()]).nullable().optional().describe('Recommended cross-sell SKUs (array or comma-separated string, e.g. ["SOD-OPP-0002","SOD-OPP-0003"]).'),
         status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
         isbn: z.string().max(64).nullable().optional().describe('Optional ISBN.'),
         stripe_product_id: z.string().max(120).nullable().optional().describe('Linked Stripe product ID (prod_...).'),
@@ -10565,7 +10570,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         })
       } else if (existing.ok) {
         const patch = {}
-        for (const k of ['name', 'family', 'graph_id', 'sales_graph_id', 'status', 'isbn', 'stripe_product_id', 'legacy_ids']) {
+        for (const k of ['name', 'family', 'graph_id', 'sales_graph_id', 'recommended_skus', 'status', 'isbn', 'stripe_product_id', 'legacy_ids']) {
           if (args[k] !== undefined) patch[k] = args[k]
         }
         if (Object.keys(patch).length > 0) {

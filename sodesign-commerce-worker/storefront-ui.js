@@ -693,6 +693,7 @@ export function renderStorefrontHtml(initialSku = null) {
       var prices = p.prices || [];
       var images = p.images || (p.cover_image ? [p.cover_image] : []);
       var sections = p.sections || [];
+      var recommended = p.recommended || [];
       var selectedIdx = 0;
       var activeImgIdx = 0;
 
@@ -743,7 +744,52 @@ export function renderStorefrontHtml(initialSku = null) {
             : '') +
         '</div>';
 
-        root.innerHTML = '<div class="detail-layout">' + mediaCol + infoCol + '</div>';
+        var recSection = recommended.length
+          ? '<section style="margin-top:34px">' +
+              '<h2 style="font-family:\'Alegreya\',serif;font-size:26px;margin:0 0 14px">Andre anbefalte produkter</h2>' +
+              '<div class="grid">' +
+                recommended.map(function (rc, rIdx) {
+                  var rpr = (rc.prices || [])[0];
+                  var rPaid = rpr && rpr.amount_minor > 0;
+                  return '<article class="card">' +
+                    '<a href="/p/' + encodeURIComponent(rc.sku) + '">' +
+                      (rc.cover_image
+                        ? '<img class="card-img" src="' + esc(rc.cover_image) + '" alt="' + esc(rc.name) + '" loading="lazy">'
+                        : '<div class="card-img-placeholder">' + esc(rc.name) + '</div>') +
+                    '</a>' +
+                    '<div class="card-body">' +
+                      '<div><div class="card-top"><span class="type-tag">' + esc(TYPE_LABELS[rc.type] || rc.type) + '</span><span class="sku">' + esc(rc.sku) + '</span></div>' +
+                      '<h2><a href="/p/' + encodeURIComponent(rc.sku) + '" style="color:var(--ink)">' + esc(rc.name) + '</a></h2></div>' +
+                      '<div class="card-foot"><span class="price">' + esc(fmtPrice(rpr)) + '</span>' +
+                      '<div style="display:flex;gap:6px">' +
+                        (rPaid ? '<button class="btn primary sm" data-add-rec="' + rIdx + '" type="button">+ Kurv</button>' : '') +
+                        '<a class="btn sm" href="/p/' + encodeURIComponent(rc.sku) + '">Se</a>' +
+                      '</div></div>' +
+                    '</div>' +
+                  '</article>';
+                }).join('') +
+              '</div>' +
+            '</section>'
+          : '';
+
+        root.innerHTML = '<div class="detail-layout">' + mediaCol + infoCol + '</div>' + recSection;
+
+        root.querySelectorAll('[data-add-rec]').forEach(function (rb) {
+          rb.addEventListener('click', function () {
+            var rc = recommended[Number(rb.getAttribute('data-add-rec'))];
+            var rpr = (rc.prices || [])[0];
+            if (!rpr) return;
+            addToCart({
+              sku: rc.sku,
+              name: rc.name,
+              priceLabel: rpr.label,
+              amount_minor: rpr.amount_minor,
+              currency: rpr.currency,
+              stripe_price_id: rpr.stripe_price_id,
+              cover_image: rc.cover_image || null
+            });
+          });
+        });
 
         root.querySelectorAll('[data-thumb]').forEach(function (im) {
           im.addEventListener('click', function () {
