@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sodesign-commerce-worker",
+  "main": "index.js",
+  "account_id": "b68bda52e04081f0cbc04df338a44019",
+  "workers_dev": false,
+  "compatibility_date": "2026-12-14",
+  "routes": [
+    {
+      "pattern": "commerce.sodesign.no/*",
+      "zone_id": "ca44da5d3c49e805d7636a7c7f9875ae"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "world-commerce-sodesign",
+      "database_id": "fb7cba57-4c92-4024-bfc6-8f22092c8541"
+    }
+  ],
+  "vars": {
+    "WORLD_DOMAIN": "sodesign.no",
+    "SKU_PREFIX": "SOD",
+    "ADMIN_EMAILS": "stineoksvolddesign@gmail.com,post@sodesign.no,torarnehave@gmail.com",
+    "DASHBOARD_BASE": "https://dashboard.vegvisr.org"
+  }
+}

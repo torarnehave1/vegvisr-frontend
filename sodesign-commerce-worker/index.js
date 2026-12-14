@@ -1,0 +1,835 @@
+// sodesign-commerce-worker — Direct D1 commerce API for sodesign.no
+// Deployed in Stine Oksvold Design's Cloudflare account (b68bda52e04081f0cbc04df338a44019)
+// with direct env.DB binding to world-commerce-sodesign (fb7cba57-4c92-4024-bfc6-8f22092c8541).
+//
+// Routes:
+//   GET  /health
+//   GET  /public/catalog?type=&family=&q=
+//   GET  /public/products/:sku
+//   GET  /admin/products?type=&status=&family=&q=
+//   GET  /admin/products/:sku
+//   POST /admin/products
+//   PATCH /admin/products/:sku
+//   POST /admin/products/:sku/archive
+//   PUT  /admin/products/:sku/prices/:label
+//   DELETE /admin/products/:sku/prices/:label
+//   GET  /admin/orders?email=&sku=&status=&limit=
+//   GET  /admin/purchases?email=&sku=&source=&limit=
+//   GET  /admin/grants?email=&product_ref=&active_only=
+//   POST /admin/grants
+//   POST /admin/grants/:id/revoke
+//   GET  /admin/memberships?email=&status=&limit=
+//   POST /internal/fulfill
+
+export const SKU_TYPES = ['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA'];
+export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
+export const BILLINGS = ['once', 'monthly', 'halfyear', 'yearly'];
+const SKU_RE = /^([A-Z]{2,6})-([A-Z]{3})-(\d{4})$/;
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Actor-Email, X-Commerce-Service-Key',
+};
+
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    },
+  });
+}
+
+export function parseSku(sku, expectedPrefix = null) {
+  const m = SKU_RE.exec(String(sku || '').trim());
+  if (!m) return null;
+  if (!SKU_TYPES.includes(m[2])) return null;
+  if (expectedPrefix && m[1] !== expectedPrefix) return null;
+  return { sku: m[0], prefix: m[1], type: m[2], number: m[3] };
+}
+
+function timingSafeEqual(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (!sa || !sb || sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getAllowedAdmins(env) {
+  return String(env.ADMIN_EMAILS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function hasValidServiceKey(request, env) {
+  const expected = String(env.COMMERCE_SERVICE_KEY || '').trim();
+  if (!expected) return false;
+  const provided = request.headers.get('X-Commerce-Service-Key') || '';
+  return timingSafeEqual(provided, expected);
+}
+
+async function requireAdmin(request, env) {
+  // Path 1: Service-to-service (MCP dev-worker, vipps-worker)
+  if (hasValidServiceKey(request, env)) {
+    const actor = String(request.headers.get('X-Actor-Email') || 'service').trim().toLowerCase();
+    return { ok: true, actor, mode: 'service' };
+  }
+
+  // Path 2: Browser session via vegvisr-auth (Authorization: Bearer <emailVerificationToken> + X-Actor-Email)
+  const authHeader = request.headers.get('Authorization') || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const email = String(request.headers.get('X-Actor-Email') || '').trim().toLowerCase();
+
+  if (!token || !email) {
+    return { ok: false, status: 401, error: 'Authentication required (Bearer token + X-Actor-Email, or service key)' };
+  }
+
+  const allowed = getAllowedAdmins(env);
+  if (!allowed.includes(email)) {
+    return { ok: false, status: 403, error: 'Forbidden: caller is not an admin for this World' };
+  }
+
+  const dashboardBase = String(env.DASHBOARD_BASE || 'https://dashboard.vegvisr.org').replace(/\/+$/, '');
+  const fetcher = env._verifyFetch || fetch;
+  try {
+    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`);
+    if (!res.ok) {
+      return { ok: false, status: 401, error: 'Unable to verify session token' };
+    }
+    const userData = await res.json();
+    if (!userData?.emailVerificationToken || !timingSafeEqual(token, userData.emailVerificationToken)) {
+      return { ok: false, status: 401, error: 'Invalid session token' };
+    }
+    return { ok: true, actor: email, mode: 'session' };
+  } catch (err) {
+    return { ok: false, status: 502, error: `Auth verification failed: ${err.message}` };
+  }
+}
+
+async function readJson(request) {
+  try {
+    return { ok: true, data: await request.json() };
+  } catch {
+    return { ok: false, error: 'Invalid JSON body' };
+  }
+}
+
+function clampLimit(val, fallback = 50, max = 200) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.floor(n), max);
+}
+
+function attachPrices(products, prices) {
+  const bySku = new Map();
+  for (const p of prices) {
+    if (!bySku.has(p.sku)) bySku.set(p.sku, []);
+    bySku.get(p.sku).push({
+      label: p.label,
+      amount_minor: p.amount_minor,
+      currency: p.currency,
+      billing: p.billing,
+      stripe_price_id: p.stripe_price_id ?? null,
+      legacy_kajabi_offer: p.legacy_kajabi_offer ?? null,
+      active: Boolean(p.active),
+    });
+  }
+  return products.map((prod) => ({
+    ...prod,
+    legacy_ids: parseJsonSafe(prod.legacy_ids),
+    prices: bySku.get(prod.sku) || [],
+  }));
+}
+
+function parseJsonSafe(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+async function loadPricesForSkus(db, skus, activeOnly = false) {
+  if (!skus.length) return [];
+  const placeholders = skus.map(() => '?').join(', ');
+  const activeClause = activeOnly ? ' AND active = 1' : '';
+  const res = await db
+    .prepare(`SELECT sku, label, amount_minor, currency, billing, stripe_price_id, legacy_kajabi_offer, active FROM product_prices WHERE sku IN (${placeholders})${activeClause} ORDER BY amount_minor ASC, label ASC`)
+    .bind(...skus)
+    .all();
+  return res.results || [];
+}
+
+// ---- Public handlers -----------------------------------------------------------------------------
+
+async function handlePublicCatalog(url, env) {
+  const type = (url.searchParams.get('type') || '').trim().toUpperCase();
+  const family = (url.searchParams.get('family') || '').trim();
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+
+  const where = ["status = 'active'"];
+  const params = [];
+  if (type) {
+    if (!SKU_TYPES.includes(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
+    where.push('type = ?');
+    params.push(type);
+  }
+  if (family) {
+    where.push('LOWER(family) = LOWER(?)');
+    params.push(family);
+  }
+  if (q) {
+    where.push('(LOWER(name) LIKE ? OR LOWER(sku) LIKE ? OR LOWER(COALESCE(family, \'\')) LIKE ?)');
+    const like = `%${q}%`;
+    params.push(like, like, like);
+  }
+
+  const rows = (
+    await env.DB.prepare(
+      `SELECT sku, type, name, family, graph_id, status, isbn, stripe_product_id, updated_at
+       FROM products WHERE ${where.join(' AND ')} ORDER BY sku ASC`
+    )
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  const prices = await loadPricesForSkus(env.DB, rows.map((r) => r.sku), true);
+  const items = attachPrices(rows, prices).map(({ legacy_ids, ...pub }) => pub);
+
+  return jsonResponse(
+    { success: true, world: env.WORLD_DOMAIN || 'sodesign.no', count: items.length, products: items },
+    200,
+    { 'Cache-Control': 'public, max-age=60' }
+  );
+}
+
+async function handlePublicProduct(sku, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const row = await env.DB.prepare(
+    `SELECT sku, type, name, family, graph_id, status, isbn, stripe_product_id, updated_at
+     FROM products WHERE sku = ? AND status = 'active' LIMIT 1`
+  )
+    .bind(parsed.sku)
+    .first();
+
+  if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+  const prices = await loadPricesForSkus(env.DB, [row.sku], true);
+  const [item] = attachPrices([row], prices);
+  delete item.legacy_ids;
+
+  return jsonResponse({ success: true, product: item }, 200, { 'Cache-Control': 'public, max-age=60' });
+}
+
+// ---- Admin product & price CRUD ------------------------------------------------------------------
+
+async function handleAdminListProducts(url, env) {
+  const type = (url.searchParams.get('type') || '').trim().toUpperCase();
+  const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+  const family = (url.searchParams.get('family') || '').trim();
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (type) {
+    if (!SKU_TYPES.includes(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
+    where.push('p.type = ?');
+    params.push(type);
+  }
+  if (status) {
+    if (!STATUSES.includes(status)) return jsonResponse({ success: false, error: `Invalid status: ${status}` }, 400);
+    where.push('p.status = ?');
+    params.push(status);
+  }
+  if (family) {
+    where.push('LOWER(p.family) = LOWER(?)');
+    params.push(family);
+  }
+  if (q) {
+    where.push("(LOWER(p.name) LIKE ? OR LOWER(p.sku) LIKE ? OR LOWER(COALESCE(p.family, '')) LIKE ?)");
+    const like = `%${q}%`;
+    params.push(like, like, like);
+  }
+
+  const rows = (
+    await env.DB.prepare(
+      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.status, p.isbn,
+              p.stripe_product_id, p.legacy_ids, p.created_at, p.updated_at,
+              (SELECT COUNT(*) FROM purchases pu WHERE pu.sku = p.sku) AS purchase_count
+       FROM products p
+       WHERE ${where.join(' AND ')}
+       ORDER BY p.sku ASC`
+    )
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  const prices = await loadPricesForSkus(env.DB, rows.map((r) => r.sku), false);
+  const items = attachPrices(rows, prices);
+
+  return jsonResponse({ success: true, count: items.length, products: items });
+}
+
+async function handleAdminGetProduct(sku, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const row = await env.DB.prepare(
+    `SELECT p.*,
+            (SELECT COUNT(*) FROM purchases pu WHERE pu.sku = p.sku) AS purchase_count,
+            (SELECT COUNT(*) FROM grants g WHERE g.product_ref = p.sku AND g.revoked_at IS NULL) AS active_grants
+     FROM products p WHERE p.sku = ? LIMIT 1`
+  )
+    .bind(parsed.sku)
+    .first();
+
+  if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+  const prices = await loadPricesForSkus(env.DB, [row.sku], false);
+  const [item] = attachPrices([row], prices);
+  return jsonResponse({ success: true, product: item });
+}
+
+async function handleAdminCreateProduct(request, env) {
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+
+  const prefix = env.SKU_PREFIX || 'SOD';
+  const parsed = parseSku(d.sku, prefix);
+  if (!parsed) {
+    return jsonResponse({ success: false, error: `Invalid SKU: must match ${prefix}-(${SKU_TYPES.join('|')})-NNNN` }, 400);
+  }
+
+  const name = String(d.name || '').trim();
+  if (!name) return jsonResponse({ success: false, error: 'name is required' }, 400);
+
+  const status = d.status ? String(d.status).trim().toLowerCase() : 'draft';
+  if (!STATUSES.includes(status)) {
+    return jsonResponse({ success: false, error: `Invalid status: must be one of ${STATUSES.join(', ')}` }, 400);
+  }
+
+  const existing = await env.DB.prepare('SELECT sku FROM products WHERE sku = ?').bind(parsed.sku).first();
+  if (existing) {
+    return jsonResponse({ success: false, error: `SKU ${parsed.sku} already exists` }, 409);
+  }
+
+  const now = new Date().toISOString();
+  const legacyIds = d.legacy_ids !== undefined && d.legacy_ids !== null
+    ? (typeof d.legacy_ids === 'string' ? d.legacy_ids : JSON.stringify(d.legacy_ids))
+    : null;
+
+  await env.DB.prepare(
+    `INSERT INTO products (sku, type, name, family, graph_id, status, isbn, stripe_product_id, legacy_ids, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      parsed.sku,
+      parsed.type,
+      name,
+      d.family ? String(d.family).trim() : null,
+      d.graph_id ? String(d.graph_id).trim() : null,
+      status,
+      d.isbn ? String(d.isbn).trim() : null,
+      d.stripe_product_id ? String(d.stripe_product_id).trim() : null,
+      legacyIds,
+      now,
+      now
+    )
+    .run();
+
+  if (Array.isArray(d.prices)) {
+    for (const pr of d.prices) {
+      const label = String(pr.label || 'Standard').trim();
+      const amount = Number(pr.amount_minor);
+      const billing = String(pr.billing || 'once').trim().toLowerCase();
+      if (!label || !Number.isInteger(amount) || amount < 0 || !BILLINGS.includes(billing)) {
+        return jsonResponse({ success: false, error: `Invalid price entry for label "${label}"` }, 400);
+      }
+      await env.DB.prepare(
+        `INSERT INTO product_prices (sku, label, amount_minor, currency, billing, stripe_price_id, legacy_kajabi_offer, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(sku, label) DO UPDATE SET
+           amount_minor = excluded.amount_minor,
+           currency = excluded.currency,
+           billing = excluded.billing,
+           stripe_price_id = excluded.stripe_price_id,
+           legacy_kajabi_offer = excluded.legacy_kajabi_offer,
+           active = excluded.active,
+           updated_at = excluded.updated_at`
+      )
+        .bind(
+          parsed.sku,
+          label,
+          amount,
+          String(pr.currency || 'nok').trim().toLowerCase(),
+          billing,
+          pr.stripe_price_id ? String(pr.stripe_price_id).trim() : null,
+          pr.legacy_kajabi_offer ? String(pr.legacy_kajabi_offer).trim() : null,
+          pr.active === false ? 0 : 1,
+          now,
+          now
+        )
+        .run();
+    }
+  }
+
+  return handleAdminGetProduct(parsed.sku, env);
+}
+
+async function handleAdminUpdateProduct(sku, request, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const existing = await env.DB.prepare('SELECT * FROM products WHERE sku = ?').bind(parsed.sku).first();
+  if (!existing) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+
+  const sets = [];
+  const params = [];
+
+  if ('name' in d) {
+    const name = String(d.name || '').trim();
+    if (!name) return jsonResponse({ success: false, error: 'name cannot be empty' }, 400);
+    sets.push('name = ?');
+    params.push(name);
+  }
+  if ('status' in d) {
+    const status = String(d.status || '').trim().toLowerCase();
+    if (!STATUSES.includes(status)) {
+      return jsonResponse({ success: false, error: `Invalid status: must be one of ${STATUSES.join(', ')}` }, 400);
+    }
+    sets.push('status = ?');
+    params.push(status);
+  }
+  for (const field of ['family', 'graph_id', 'isbn', 'stripe_product_id']) {
+    if (field in d) {
+      sets.push(`${field} = ?`);
+      params.push(d[field] === null || d[field] === '' ? null : String(d[field]).trim());
+    }
+  }
+  if ('legacy_ids' in d) {
+    sets.push('legacy_ids = ?');
+    params.push(
+      d.legacy_ids === null || d.legacy_ids === ''
+        ? null
+        : typeof d.legacy_ids === 'string'
+        ? d.legacy_ids
+        : JSON.stringify(d.legacy_ids)
+    );
+  }
+
+  if (!sets.length) {
+    return jsonResponse({ success: false, error: 'No updatable fields provided' }, 400);
+  }
+
+  sets.push('updated_at = ?');
+  params.push(new Date().toISOString(), parsed.sku);
+
+  await env.DB.prepare(`UPDATE products SET ${sets.join(', ')} WHERE sku = ?`).bind(...params).run();
+  return handleAdminGetProduct(parsed.sku, env);
+}
+
+async function handleAdminArchiveProduct(sku, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const existing = await env.DB.prepare('SELECT sku FROM products WHERE sku = ?').bind(parsed.sku).first();
+  if (!existing) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+
+  const now = new Date().toISOString();
+  await env.DB.prepare("UPDATE products SET status = 'ended', updated_at = ? WHERE sku = ?").bind(now, parsed.sku).run();
+  return handleAdminGetProduct(parsed.sku, env);
+}
+
+async function handleAdminUpsertPrice(sku, labelRaw, request, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+  const label = decodeURIComponent(labelRaw || '').trim();
+  if (!label) return jsonResponse({ success: false, error: 'price label is required' }, 400);
+
+  const existing = await env.DB.prepare('SELECT sku FROM products WHERE sku = ?').bind(parsed.sku).first();
+  if (!existing) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+
+  const amount = Number(d.amount_minor);
+  if (!Number.isInteger(amount) || amount < 0) {
+    return jsonResponse({ success: false, error: 'amount_minor must be a non-negative integer (øre)' }, 400);
+  }
+  const billing = String(d.billing || 'once').trim().toLowerCase();
+  if (!BILLINGS.includes(billing)) {
+    return jsonResponse({ success: false, error: `Invalid billing: must be one of ${BILLINGS.join(', ')}` }, 400);
+  }
+  const currency = String(d.currency || 'nok').trim().toLowerCase();
+  const active = d.active === false || d.active === 0 ? 0 : 1;
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO product_prices (sku, label, amount_minor, currency, billing, stripe_price_id, legacy_kajabi_offer, active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(sku, label) DO UPDATE SET
+       amount_minor = excluded.amount_minor,
+       currency = excluded.currency,
+       billing = excluded.billing,
+       stripe_price_id = COALESCE(excluded.stripe_price_id, product_prices.stripe_price_id),
+       legacy_kajabi_offer = COALESCE(excluded.legacy_kajabi_offer, product_prices.legacy_kajabi_offer),
+       active = excluded.active,
+       updated_at = excluded.updated_at`
+  )
+    .bind(
+      parsed.sku,
+      label,
+      amount,
+      currency,
+      billing,
+      d.stripe_price_id ? String(d.stripe_price_id).trim() : null,
+      d.legacy_kajabi_offer ? String(d.legacy_kajabi_offer).trim() : null,
+      active,
+      now,
+      now
+    )
+    .run();
+
+  return handleAdminGetProduct(parsed.sku, env);
+}
+
+async function handleAdminDeactivatePrice(sku, labelRaw, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+  const label = decodeURIComponent(labelRaw || '').trim();
+  if (!label) return jsonResponse({ success: false, error: 'price label is required' }, 400);
+
+  const now = new Date().toISOString();
+  const res = await env.DB.prepare(
+    'UPDATE product_prices SET active = 0, updated_at = ? WHERE sku = ? AND label = ?'
+  )
+    .bind(now, parsed.sku, label)
+    .run();
+
+  if (!res.meta?.changes) {
+    return jsonResponse({ success: false, error: 'Price label not found for SKU' }, 404);
+  }
+  return handleAdminGetProduct(parsed.sku, env);
+}
+
+// ---- Admin orders, purchases, grants, memberships ------------------------------------------------
+
+async function handleAdminListOrders(url, env) {
+  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+  const sku = (url.searchParams.get('sku') || '').trim();
+  const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+  const limit = clampLimit(url.searchParams.get('limit'), 50, 200);
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (email) { where.push('LOWER(email) = ?'); params.push(email); }
+  if (sku) { where.push('product_ref = ?'); params.push(sku); }
+  if (status) { where.push('LOWER(status) = ?'); params.push(status); }
+  params.push(limit);
+
+  const rows = (
+    await env.DB.prepare(`SELECT * FROM orders WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  return jsonResponse({ success: true, count: rows.length, orders: rows });
+}
+
+async function handleAdminListPurchases(url, env) {
+  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+  const sku = (url.searchParams.get('sku') || '').trim();
+  const source = (url.searchParams.get('source') || '').trim().toLowerCase();
+  const limit = clampLimit(url.searchParams.get('limit'), 50, 200);
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (email) { where.push('LOWER(email) = ?'); params.push(email); }
+  if (sku) { where.push('sku = ?'); params.push(sku); }
+  if (source) { where.push('LOWER(source) = ?'); params.push(source); }
+  params.push(limit);
+
+  const rows = (
+    await env.DB.prepare(`SELECT * FROM purchases WHERE ${where.join(' AND ')} ORDER BY COALESCE(purchased_at, imported_at) DESC LIMIT ?`)
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  return jsonResponse({ success: true, count: rows.length, purchases: rows });
+}
+
+async function handleAdminListGrants(url, env) {
+  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+  const ref = (url.searchParams.get('product_ref') || '').trim();
+  const activeOnly = url.searchParams.get('active_only') === '1' || url.searchParams.get('active_only') === 'true';
+  const limit = clampLimit(url.searchParams.get('limit'), 100, 500);
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (email) { where.push('LOWER(email) = ?'); params.push(email); }
+  if (ref) { where.push('product_ref = ?'); params.push(ref); }
+  if (activeOnly) { where.push('revoked_at IS NULL'); }
+  params.push(limit);
+
+  const rows = (
+    await env.DB.prepare(`SELECT * FROM grants WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  return jsonResponse({ success: true, count: rows.length, grants: rows });
+}
+
+async function handleAdminCreateGrant(request, env, actor) {
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+
+  const email = String(d.email || '').trim().toLowerCase();
+  const productRef = String(d.product_ref || '').trim();
+  const kind = String(d.kind || 'product').trim().toLowerCase();
+  if (!email || !productRef) {
+    return jsonResponse({ success: false, error: 'email and product_ref are required' }, 400);
+  }
+
+  // If product_ref looks like a SKU, verify it exists in products.
+  if (SKU_RE.test(productRef)) {
+    const prod = await env.DB.prepare('SELECT sku FROM products WHERE sku = ?').bind(productRef).first();
+    if (!prod) return jsonResponse({ success: false, error: `Unknown SKU: ${productRef}` }, 404);
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const source = String(d.source || 'manual').trim().toLowerCase();
+  const sourceRef = d.source_ref ? String(d.source_ref).trim() : id;
+  const startsAt = d.starts_at ? String(d.starts_at).trim() : now;
+  const endsAt = d.ends_at ? String(d.ends_at).trim() : null;
+
+  await env.DB.prepare(
+    `INSERT INTO grants (id, email, product_ref, kind, source, source_ref, starts_at, ends_at, revoked_at, created_at, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+  )
+    .bind(id, email, productRef, kind, source, sourceRef, startsAt, endsAt, now, actor)
+    .run();
+
+  const created = await env.DB.prepare('SELECT * FROM grants WHERE id = ?').bind(id).first();
+  return jsonResponse({ success: true, grant: created }, 201);
+}
+
+async function handleAdminRevokeGrant(id, env) {
+  const now = new Date().toISOString();
+  const res = await env.DB.prepare('UPDATE grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    .bind(now, id)
+    .run();
+  if (!res.meta?.changes) {
+    return jsonResponse({ success: false, error: 'Active grant not found' }, 404);
+  }
+  const grant = await env.DB.prepare('SELECT * FROM grants WHERE id = ?').bind(id).first();
+  return jsonResponse({ success: true, grant });
+}
+
+async function handleAdminListMemberships(url, env) {
+  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+  const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+  const limit = clampLimit(url.searchParams.get('limit'), 50, 200);
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (email) { where.push('LOWER(email) = ?'); params.push(email); }
+  if (status) { where.push('LOWER(status) = ?'); params.push(status); }
+  params.push(limit);
+
+  const rows = (
+    await env.DB.prepare(`SELECT * FROM memberships WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  return jsonResponse({ success: true, count: rows.length, memberships: rows });
+}
+
+// ---- Internal webhook fulfillment (vipps-worker -> commerce-worker) ------------------------------
+
+async function handleInternalFulfill(request, env) {
+  if (!hasValidServiceKey(request, env)) {
+    return jsonResponse({ success: false, error: 'Service key required' }, 401);
+  }
+
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+
+  const email = String(d.email || '').trim().toLowerCase();
+  const parsed = parseSku(d.sku, env.SKU_PREFIX || 'SOD');
+  const provider = String(d.provider || '').trim().toLowerCase();
+  const providerRef = String(d.provider_ref || '').trim();
+
+  if (!email || !parsed || !provider || !providerRef) {
+    return jsonResponse({ success: false, error: 'email, valid sku, provider, and provider_ref are required' }, 400);
+  }
+
+  const product = await env.DB.prepare('SELECT sku, type, name FROM products WHERE sku = ?').bind(parsed.sku).first();
+  if (!product) return jsonResponse({ success: false, error: `Unknown SKU: ${parsed.sku}` }, 404);
+
+  const now = new Date().toISOString();
+  const amountMinor = Number.isInteger(Number(d.amount_minor)) ? Number(d.amount_minor) : null;
+  const currency = String(d.currency || 'nok').trim().toLowerCase();
+  const orderId = crypto.randomUUID();
+  const purchaseId = `${provider}:${providerRef}:${parsed.sku}`;
+  const grantId = crypto.randomUUID();
+
+  // Idempotent order insert
+  await env.DB.prepare(
+    `INSERT INTO orders (id, email, product_ref, amount, currency, provider, provider_ref, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?)
+     ON CONFLICT(provider, provider_ref) DO NOTHING`
+  )
+    .bind(orderId, email, parsed.sku, amountMinor, currency, provider, providerRef, now, now)
+    .run();
+
+  // Idempotent purchase insert
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO purchases (id, sku, email, source, ref, purchased_at, amount_minor, currency, status, imported_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
+  )
+    .bind(purchaseId, parsed.sku, email, provider, providerRef, now, amountMinor, currency, now)
+    .run();
+
+  // Idempotent grant insert
+  const kind = product.type === 'KUR' ? 'course' : product.type === 'MED' ? 'membership' : 'product';
+  await env.DB.prepare(
+    `INSERT INTO grants (id, email, product_ref, kind, source, source_ref, starts_at, ends_at, revoked_at, created_at, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'fulfill')
+     ON CONFLICT(email, product_ref, source, source_ref) DO NOTHING`
+  )
+    .bind(grantId, email, parsed.sku, kind, provider, providerRef, now, d.ends_at || null, now)
+    .run();
+
+  if (product.type === 'MED') {
+    await env.DB.prepare(
+      `INSERT INTO memberships (id, email, plan, status, provider, provider_ref, current_period_end, created_at, updated_at)
+       VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)
+       ON CONFLICT(provider, provider_ref) DO UPDATE SET
+         status = 'active',
+         current_period_end = COALESCE(excluded.current_period_end, memberships.current_period_end),
+         updated_at = excluded.updated_at`
+    )
+      .bind(crypto.randomUUID(), email, parsed.sku, provider, providerRef, d.ends_at || null, now, now)
+      .run();
+  }
+
+  return jsonResponse({ success: true, fulfilled: { email, sku: parsed.sku, provider, provider_ref: providerRef } });
+}
+
+// ---- Main fetch router ---------------------------------------------------------------------------
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method;
+
+    try {
+      // Health
+      if (path === '/health' && method === 'GET') {
+        const countRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM products').first();
+        return jsonResponse({
+          success: true,
+          worker: 'sodesign-commerce-worker',
+          world: env.WORLD_DOMAIN || 'sodesign.no',
+          products: countRow?.n ?? 0,
+        });
+      }
+
+      // Public catalog
+      if (path === '/public/catalog' && method === 'GET') {
+        return handlePublicCatalog(url, env);
+      }
+      const pubProdMatch = /^\/public\/products\/([^/]+)$/.exec(path);
+      if (pubProdMatch && method === 'GET') {
+        return handlePublicProduct(decodeURIComponent(pubProdMatch[1]), env);
+      }
+
+      // Internal fulfillment
+      if (path === '/internal/fulfill' && method === 'POST') {
+        return handleInternalFulfill(request, env);
+      }
+
+      // Admin routes (World owner + System owner only)
+      if (path.startsWith('/admin/')) {
+        const auth = await requireAdmin(request, env);
+        if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+
+        if (path === '/admin/products' && method === 'GET') {
+          return handleAdminListProducts(url, env);
+        }
+        if (path === '/admin/products' && method === 'POST') {
+          return handleAdminCreateProduct(request, env);
+        }
+        const archiveMatch = /^\/admin\/products\/([^/]+)\/archive$/.exec(path);
+        if (archiveMatch && method === 'POST') {
+          return handleAdminArchiveProduct(decodeURIComponent(archiveMatch[1]), env);
+        }
+        const priceMatch = /^\/admin\/products\/([^/]+)\/prices\/([^/]+)$/.exec(path);
+        if (priceMatch && method === 'PUT') {
+          return handleAdminUpsertPrice(decodeURIComponent(priceMatch[1]), priceMatch[2], request, env);
+        }
+        if (priceMatch && method === 'DELETE') {
+          return handleAdminDeactivatePrice(decodeURIComponent(priceMatch[1]), priceMatch[2], env);
+        }
+        const adminProdMatch = /^\/admin\/products\/([^/]+)$/.exec(path);
+        if (adminProdMatch && method === 'GET') {
+          return handleAdminGetProduct(decodeURIComponent(adminProdMatch[1]), env);
+        }
+        if (adminProdMatch && method === 'PATCH') {
+          return handleAdminUpdateProduct(decodeURIComponent(adminProdMatch[1]), request, env);
+        }
+
+        if (path === '/admin/orders' && method === 'GET') {
+          return handleAdminListOrders(url, env);
+        }
+        if (path === '/admin/purchases' && method === 'GET') {
+          return handleAdminListPurchases(url, env);
+        }
+        if (path === '/admin/grants' && method === 'GET') {
+          return handleAdminListGrants(url, env);
+        }
+        if (path === '/admin/grants' && method === 'POST') {
+          return handleAdminCreateGrant(request, env, auth.actor);
+        }
+        const revokeMatch = /^\/admin\/grants\/([^/]+)\/revoke$/.exec(path);
+        if (revokeMatch && method === 'POST') {
+          return handleAdminRevokeGrant(decodeURIComponent(revokeMatch[1]), env);
+        }
+        if (path === '/admin/memberships' && method === 'GET') {
+          return handleAdminListMemberships(url, env);
+        }
+      }
+
+      return jsonResponse({ success: false, error: 'Not found' }, 404);
+    } catch (err) {
+      return jsonResponse({ success: false, error: err?.message || 'Internal error' }, 500);
+    }
+  },
+};
