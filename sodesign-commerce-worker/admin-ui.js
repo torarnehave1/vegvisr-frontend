@@ -674,7 +674,7 @@ export const ADMIN_HTML = `<!doctype html>
       document.getElementById('m-stripe').value = p.stripe_product_id || '';
       document.getElementById('m-isbn').value = p.isbn || '';
       document.getElementById('m-recommended').value = Array.isArray(p.recommended_skus) ? p.recommended_skus.join(', ') : '';
-      document.getElementById('m-embed').value = '<sodesign-buy sku="' + p.sku + '" show-recommended></sodesign-buy>\n<script src="https://commerce.sodesign.no/embed.js" defer></script>';
+      document.getElementById('m-embed').value = '<sodesign-buy sku="' + p.sku + '" show-recommended></sodesign-buy>' + String.fromCharCode(10) + '<scr' + 'ipt src="https://commerce.sodesign.no/embed.js" defer></scr' + 'ipt>';
       document.getElementById('embed-box').classList.remove('hidden');
       syncEditorLinks();
       document.getElementById('btn-archive-prod').classList.remove('hidden');

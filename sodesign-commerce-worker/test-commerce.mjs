@@ -120,11 +120,21 @@ const env = makeEnv(db);
   const detailHtml = await detailRes.text();
   assert.match(detailHtml, /"SOD-OPP-0001"/);
 
+  // Verify every inline <script> in /admin, /, and /p/:sku parses as valid JS
+  for (const [name, doc] of [['admin', html], ['store', storeHtml], ['detail', detailHtml]]) {
+    const scripts = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(scripts.length >= 1, `${name} should have inline script`);
+    for (const m of scripts) {
+      new Function(m[1]);
+    }
+  }
+
   const embedRes = await worker.fetch(new Request('https://commerce.sodesign.no/embed.js'), env);
   assert.equal(embedRes.status, 200);
   assert.match(embedRes.headers.get('Content-Type') || '', /javascript/);
   const embedJs = await embedRes.text();
   assert.match(embedJs, /sodesign-buy/);
+  new Function(embedJs);
 }
 
 // 2. Auth checks on /admin/*

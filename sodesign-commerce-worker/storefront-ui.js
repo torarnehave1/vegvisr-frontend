@@ -746,7 +746,7 @@ export function renderStorefrontHtml(initialSku = null) {
 
         var recSection = recommended.length
           ? '<section style="margin-top:34px">' +
-              '<h2 style="font-family:\'Alegreya\',serif;font-size:26px;margin:0 0 14px">Andre anbefalte produkter</h2>' +
+              '<h2 style="font-family:Alegreya,Georgia,serif;font-size:26px;margin:0 0 14px">Andre anbefalte produkter</h2>' +
               '<div class="grid">' +
                 recommended.map(function (rc, rIdx) {
                   var rpr = (rc.prices || [])[0];
