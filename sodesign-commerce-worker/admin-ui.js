@@ -229,9 +229,8 @@ export const ADMIN_HTML = `<!doctype html>
     <span>Stine Oksvold Design</span>
     <span class="badge">Butikk Admin</span>
   </div>
-  <div class="user-bar">
-    <span id="actor-label">Ikke innlogget</span>
-    <button id="logout-btn" type="button" class="hidden">Logg ut</button>
+  <div class="user-bar" style="padding-right:220px">
+    <span id="actor-label"></span>
   </div>
 </header>
 
@@ -461,7 +460,8 @@ export const ADMIN_HTML = `<!doctype html>
         var raw = localStorage.getItem(k);
         if (!raw) continue;
         var u = JSON.parse(raw);
-        if (u && u.email && u.emailVerificationToken) return u;
+        var tok = u && (u.token || u.emailVerificationToken);
+        if (u && u.email && tok) return { email: u.email, token: tok };
       } catch (_) {}
     }
     return null;
@@ -485,7 +485,7 @@ export const ADMIN_HTML = `<!doctype html>
     if (!u) throw new Error('Ikke innlogget');
     var headers = Object.assign({
       'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + u.emailVerificationToken,
+      'Authorization': 'Bearer ' + u.token,
       'X-Actor-Email': u.email
     }, (opts && opts.headers) || {});
     var res = await fetch(path, Object.assign({}, opts || {}, { headers: headers }));
@@ -783,17 +783,11 @@ export const ADMIN_HTML = `<!doctype html>
   document.getElementById('f-type').addEventListener('change', loadProducts);
   document.getElementById('f-status').addEventListener('change', loadProducts);
   document.getElementById('f-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadProducts(); });
-  document.getElementById('logout-btn').addEventListener('click', function () {
-    localStorage.removeItem('vegvisr_user');
-    localStorage.removeItem('user');
-    location.reload();
-  });
-
   function boot() {
     var u = readUser();
     if (!u) return false;
+    showBanner('', '');
     document.getElementById('actor-label').textContent = u.email;
-    document.getElementById('logout-btn').classList.remove('hidden');
     loadProducts();
     return true;
   }

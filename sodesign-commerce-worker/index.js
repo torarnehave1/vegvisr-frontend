@@ -754,6 +754,33 @@ export default {
     const method = request.method;
 
     try {
+      // Branding JSON for <vegvisr-auth brand="auto">
+      if (path === '/branding.json' && method === 'GET') {
+        return jsonResponse(
+          {
+            brand: {
+              name: 'Stine Oksvold Design',
+              logoUrl: 'https://vegvisr.imgix.net/1790371018515-1.png?w=320&auto=format',
+              slogan: 'Butikk Admin',
+            },
+            theme: {
+              editor: {
+                fontsCssUrl: 'https://fonts.googleapis.com/css2?family=Alegreya:ital,wght@0,500;0,700;1,400&family=Alegreya+Sans:wght@400;500;700&display=swap',
+                fontSans: "'Alegreya Sans', sans-serif",
+                fontDisplay: 'Alegreya, serif',
+                accent: '#a3386b',
+                ink: '#2b3445',
+                surface: '#eadce2',
+                scheme: 'light',
+                lang: 'no',
+              },
+            },
+          },
+          200,
+          { 'Cache-Control': 'public, max-age=300' }
+        );
+      }
+
       // Health
       if (path === '/health' && method === 'GET') {
         const countRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM products').first();
