@@ -10397,6 +10397,391 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       return ok({ success: true, mode: data.mode, worldId: data.worldId, payments: list }, `Stripe (${data.mode || 'test'}):\n${summary}`)
     },
   )
+
+  // ── World Commerce CRUD (direct D1 worker, e.g. https://commerce.sodesign.no) ──
+  const WORLD_COMMERCE_ORIGINS = {
+    'sodesign.no': 'https://commerce.sodesign.no',
+  }
+
+  async function resolveCommerceAccess(env, actor, worldInput) {
+    const world = String(worldInput || 'sodesign.no').trim().toLowerCase()
+    const origin = WORLD_COMMERCE_ORIGINS[world]
+    if (!origin) {
+      return { ok: false, error: err(gs.ERR.INVALID_INPUT, `No dedicated commerce worker configured for world "${world}".`) }
+    }
+    const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+    if (!key) {
+      return { ok: false, error: err(gs.ERR.INTERNAL_ERROR, 'COMMERCE_SERVICE_KEY secret is not configured on this worker.') }
+    }
+    const email = String(actor?.email || '').trim().toLowerCase()
+    let allowed = Boolean(actor?.isSuperadmin) || email === 'torarnehave@gmail.com'
+    if (!allowed && email && env?.vegvisr_org) {
+      const wf = await env.vegvisr_org
+        .prepare('SELECT founder_email, account_holder_email FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+        .bind(world)
+        .first()
+        .catch(() => null)
+      if (wf) {
+        const owners = [wf.founder_email, wf.account_holder_email].filter(Boolean).map((e) => String(e).trim().toLowerCase())
+        if (owners.includes(email)) allowed = true
+      }
+      if (!allowed && world === 'sodesign.no' && (email === 'stineoksvolddesign@gmail.com' || email === 'post@sodesign.no')) {
+        allowed = true
+      }
+    }
+    if (!allowed) {
+      return { ok: false, error: err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or the system owner may access commerce CRUD.`) }
+    }
+    return { ok: true, world, origin, key, actorEmail: email || 'system' }
+  }
+
+  async function commerceFetch(ctx, path, init = {}) {
+    const res = await fetch(`${ctx.origin}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Commerce-Service-Key': ctx.key,
+        'X-Actor-Email': ctx.actorEmail,
+        ...(init.headers || {}),
+      },
+    })
+    const data = await res.json().catch(() => ({}))
+    return { ok: res.ok && data?.success !== false, status: res.status, data }
+  }
+
+  server.registerTool(
+    'world_products_list',
+    {
+      title: 'List products in a World commerce database',
+      description:
+        'List products, prices, status, graph links, Stripe IDs, and purchase counts from a World commerce D1 database (e.g. world-commerce-sodesign). World owner or system owner only. Requires graph:read.',
+      inputSchema: {
+        world: z.string().max(120).optional().describe('World domain, e.g. "sodesign.no" (default).'),
+        type: z.enum(['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA']).optional().describe('Filter by SKU product type.'),
+        status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Filter by product status.'),
+        family: z.string().max(120).optional().describe('Filter by product family.'),
+        q: z.string().max(120).optional().describe('Search by name, SKU, or family.'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const qs = new URLSearchParams()
+      if (args.type) qs.set('type', args.type)
+      if (args.status) qs.set('status', args.status)
+      if (args.family) qs.set('family', args.family)
+      if (args.q) qs.set('q', args.q)
+      const qStr = qs.toString() ? `?${qs.toString()}` : ''
+      const r = await commerceFetch(access, `/admin/products${qStr}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.data?.error || `Commerce API error (HTTP ${r.status})`)
+      const list = r.data.products || []
+      const preview = list.slice(0, 30).map((p) => {
+        const priceStr = (p.prices || []).map((pr) => `${(pr.amount_minor / 100).toFixed(0)} ${pr.currency.toUpperCase()}${pr.active ? '' : ' (inactive)'}`).join(', ') || 'no price'
+        return `• ${p.sku} — ${p.name} [${p.status}] · ${priceStr}${p.graph_id ? ` · graph:${p.graph_id}` : ''}${p.stripe_product_id ? ` · stripe:${p.stripe_product_id}` : ''}`
+      }).join('\n')
+      return ok(
+        { success: true, world: access.world, count: list.length, products: list },
+        `${access.world} products (${list.length} matched${list.length > 30 ? ', showing first 30' : ''}):\n${preview || '(none)'}`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'world_products_get',
+    {
+      title: 'Get a single product from a World commerce database',
+      description: 'Fetch full details for one SKU including prices, purchase count, and active grants. World owner or system owner only. Requires graph:read.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const r = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
+      if (!r.ok) return err(r.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+      const p = r.data.product
+      return ok({ success: true, product: p }, `${p.sku} — ${p.name} [${p.status}] · purchases: ${p.purchase_count ?? 0} · active grants: ${p.active_grants ?? 0} · prices: ${(p.prices || []).length}`)
+    },
+  )
+
+  server.registerTool(
+    'world_products_upsert',
+    {
+      title: 'Create or update a product in a World commerce database',
+      description:
+        'Create a new SKU or update an existing product (name, family, graph_id, status, isbn, stripe_product_id, legacy_ids, optional prices) in the World commerce D1 database. World owner or system owner only. Requires graph:write.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
+        name: z.string().min(1).max(200).optional().describe('Product display name (required when creating a new SKU).'),
+        family: z.string().max(120).nullable().optional().describe('Product family name.'),
+        graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr graph ID.'),
+        status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
+        isbn: z.string().max(64).nullable().optional().describe('Optional ISBN.'),
+        stripe_product_id: z.string().max(120).nullable().optional().describe('Linked Stripe product ID (prod_...).'),
+        legacy_ids: z.union([z.string(), z.record(z.any())]).nullable().optional().describe('Legacy IDs JSON object or string.'),
+        prices: z.array(z.object({
+          label: z.string().min(1).max(80),
+          amount_minor: z.number().int().min(0),
+          currency: z.string().min(3).max(3).optional(),
+          billing: z.enum(['once', 'monthly', 'halfyear', 'yearly']).optional(),
+          stripe_price_id: z.string().max(120).nullable().optional(),
+          active: z.boolean().optional(),
+        })).optional().describe('Optional prices to upsert for this SKU.'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+
+      const existing = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
+      let r
+      if (existing.status === 404) {
+        if (!args.name) return err(gs.ERR.INVALID_INPUT, `SKU ${args.sku} does not exist yet — provide "name" to create it.`)
+        r = await commerceFetch(access, '/admin/products', {
+          method: 'POST',
+          body: JSON.stringify(args),
+        })
+      } else if (existing.ok) {
+        const patch = {}
+        for (const k of ['name', 'family', 'graph_id', 'status', 'isbn', 'stripe_product_id', 'legacy_ids']) {
+          if (args[k] !== undefined) patch[k] = args[k]
+        }
+        if (Object.keys(patch).length > 0) {
+          r = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(patch),
+          })
+          if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+        } else {
+          r = existing
+        }
+        if (Array.isArray(args.prices)) {
+          for (const pr of args.prices) {
+            r = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}/prices/${encodeURIComponent(pr.label)}`, {
+              method: 'PUT',
+              body: JSON.stringify(pr),
+            })
+            if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `Price update failed (HTTP ${r.status})`)
+          }
+        }
+      } else {
+        return err(gs.ERR.INTERNAL_ERROR, existing.data?.error || `HTTP ${existing.status}`)
+      }
+      if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+      const p = r.data.product
+      return ok({ success: true, product: p }, `Saved ${p.sku} (${p.name}) [${p.status}] with ${(p.prices || []).length} price(s).`)
+    },
+  )
+
+  server.registerTool(
+    'world_product_price_set',
+    {
+      title: 'Set or deactivate a product price',
+      description: 'Create/update a price row for a SKU, or set deactivate=true to soft-deactivate it (active=0). World owner or system owner only. Requires graph:write.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
+        label: z.string().min(1).max(80).describe('Price label, e.g. "Standard" or "Kampanje".'),
+        amount_minor: z.number().int().min(0).optional().describe('Amount in minor units (øre, e.g. 7500 for 75 NOK). Required unless deactivate=true.'),
+        currency: z.string().min(3).max(3).optional().describe('Currency code, default "nok".'),
+        billing: z.enum(['once', 'monthly', 'halfyear', 'yearly']).optional().describe('Billing cadence, default "once".'),
+        stripe_price_id: z.string().max(120).nullable().optional().describe('Linked Stripe price ID (price_...).'),
+        active: z.boolean().optional().describe('Whether the price is active (default true).'),
+        deactivate: z.boolean().optional().describe('Set true to soft-deactivate this price label (DELETE /prices/:label).'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const path = `/admin/products/${encodeURIComponent(args.sku)}/prices/${encodeURIComponent(args.label)}`
+      const r = args.deactivate
+        ? await commerceFetch(access, path, { method: 'DELETE' })
+        : await commerceFetch(access, path, {
+            method: 'PUT',
+            body: JSON.stringify({
+              amount_minor: args.amount_minor,
+              currency: args.currency || 'nok',
+              billing: args.billing || 'once',
+              stripe_price_id: args.stripe_price_id,
+              active: args.active !== false,
+            }),
+          })
+      if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+      return ok({ success: true, product: r.data.product }, `${args.deactivate ? 'Deactivated' : 'Updated'} price "${args.label}" on ${args.sku}.`)
+    },
+  )
+
+  server.registerTool(
+    'world_products_archive',
+    {
+      title: 'Archive a product (set status=ended)',
+      description: 'Mark a SKU as ended (status="ended"). SKUs are never hard-deleted or reused. World owner or system owner only. Requires graph:write.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU to archive.'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const r = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}/archive`, { method: 'POST' })
+      if (!r.ok) return err(r.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+      return ok({ success: true, product: r.data.product }, `Archived ${args.sku} (status = ended).`)
+    },
+  )
+
+  server.registerTool(
+    'world_orders_list',
+    {
+      title: 'List live orders in a World commerce database',
+      description: 'List orders from the World commerce D1 database (filter by email, sku, status). World owner or system owner only. Requires graph:read.',
+      inputSchema: {
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+        email: z.string().max(200).optional().describe('Filter by customer email.'),
+        sku: z.string().max(64).optional().describe('Filter by product SKU.'),
+        status: z.string().max(40).optional().describe('Filter by order status.'),
+        limit: z.number().int().min(1).max(200).optional().describe('Max rows (default 50).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const qs = new URLSearchParams()
+      if (args.email) qs.set('email', args.email)
+      if (args.sku) qs.set('sku', args.sku)
+      if (args.status) qs.set('status', args.status)
+      if (args.limit) qs.set('limit', String(args.limit))
+      const qStr = qs.toString() ? `?${qs.toString()}` : ''
+      const r = await commerceFetch(access, `/admin/orders${qStr}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.data?.error || `HTTP ${r.status}`)
+      return ok({ success: true, world: access.world, count: r.data.count, orders: r.data.orders }, `${access.world} orders: ${r.data.count} found.`)
+    },
+  )
+
+  server.registerTool(
+    'world_purchases_search',
+    {
+      title: 'Search customer purchases in a World commerce database',
+      description: 'Search historical and live purchases by customer email, SKU, or source (kajabi_stripe, edpay, stripe, vipps, etc.). World owner or system owner only. Requires graph:read.',
+      inputSchema: {
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+        email: z.string().max(200).optional().describe('Filter by customer email.'),
+        sku: z.string().max(64).optional().describe('Filter by product SKU.'),
+        source: z.string().max(64).optional().describe('Filter by purchase source.'),
+        limit: z.number().int().min(1).max(200).optional().describe('Max rows (default 50).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const qs = new URLSearchParams()
+      if (args.email) qs.set('email', args.email)
+      if (args.sku) qs.set('sku', args.sku)
+      if (args.source) qs.set('source', args.source)
+      if (args.limit) qs.set('limit', String(args.limit))
+      const qStr = qs.toString() ? `?${qs.toString()}` : ''
+      const r = await commerceFetch(access, `/admin/purchases${qStr}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.data?.error || `HTTP ${r.status}`)
+      return ok({ success: true, world: access.world, count: r.data.count, purchases: r.data.purchases }, `${access.world} purchases: ${r.data.count} matched.`)
+    },
+  )
+
+  server.registerTool(
+    'world_commerce_grants',
+    {
+      title: 'List, create, or revoke customer product grants in a World',
+      description:
+        'Manage customer access grants in the World commerce D1 database (action: "list", "create", or "revoke"). Grants by SKU automatically unlock the product graph on Min side. World owner or system owner only.',
+      inputSchema: {
+        action: z.enum(['list', 'create', 'revoke']).describe('Operation to perform.'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+        email: z.string().max(200).optional().describe('Customer email (required for create; optional filter for list).'),
+        product_ref: z.string().max(120).optional().describe('SKU (e.g. "SOD-KUR-0004") or graph_id (required for create; optional filter for list).'),
+        kind: z.enum(['product', 'course', 'membership']).optional().describe('Grant kind for create (default "product").'),
+        grant_id: z.string().max(120).optional().describe('Grant ID (required for revoke).'),
+        active_only: z.boolean().optional().describe('For list: return only non-revoked grants.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, args.action === 'list' ? 'graph:read' : 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+
+      if (args.action === 'list') {
+        const qs = new URLSearchParams()
+        if (args.email) qs.set('email', args.email)
+        if (args.product_ref) qs.set('product_ref', args.product_ref)
+        if (args.active_only) qs.set('active_only', '1')
+        const qStr = qs.toString() ? `?${qs.toString()}` : ''
+        const r = await commerceFetch(access, `/admin/grants${qStr}`)
+        if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.data?.error || `HTTP ${r.status}`)
+        return ok({ success: true, count: r.data.count, grants: r.data.grants }, `${access.world} grants: ${r.data.count} found.`)
+      }
+      if (args.action === 'create') {
+        if (!args.email || !args.product_ref) return err(gs.ERR.INVALID_INPUT, 'email and product_ref are required for create.')
+        const r = await commerceFetch(access, '/admin/grants', {
+          method: 'POST',
+          body: JSON.stringify({ email: args.email, product_ref: args.product_ref, kind: args.kind || 'product' }),
+        })
+        if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+        return ok({ success: true, grant: r.data.grant }, `Granted ${args.product_ref} to ${args.email} (id: ${r.data.grant.id}).`)
+      }
+      if (!args.grant_id) return err(gs.ERR.INVALID_INPUT, 'grant_id is required for revoke.')
+      const r = await commerceFetch(access, `/admin/grants/${encodeURIComponent(args.grant_id)}/revoke`, { method: 'POST' })
+      if (!r.ok) return err(r.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
+      return ok({ success: true, grant: r.data.grant }, `Revoked grant ${args.grant_id}.`)
+    },
+  )
 }
 
 /** A zod shape from a validated manifest's fields. */
@@ -10621,4 +11006,12 @@ export const TOOL_NAMES = [
   'stripe_create_product',
   'stripe_list_products',
   'stripe_list_payments',
+  'world_products_list',
+  'world_products_get',
+  'world_products_upsert',
+  'world_product_price_set',
+  'world_products_archive',
+  'world_orders_list',
+  'world_purchases_search',
+  'world_commerce_grants',
 ]
