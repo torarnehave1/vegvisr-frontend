@@ -241,6 +241,8 @@ export function renderStorefrontHtml(initialSku = null) {
   .btn:hover { background: #f8fafc; text-decoration: none; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn.primary:hover { background: var(--accent-dark); }
+  .btn.vipps { background: #ff5b24; border-color: #ff5b24; color: #fff; }
+  .btn.vipps:hover { background: #e64b17; }
   .btn.sm { padding: 7px 12px; font-size: 13px; }
   .btn:disabled { opacity: .55; cursor: not-allowed; }
 
@@ -409,7 +411,10 @@ export function renderStorefrontHtml(initialSku = null) {
         <span id="cart-total">0 kr</span>
       </div>
       <p id="cart-err" style="color:#b91c1c;font-size:13.5px;margin:0 0 8px" class="hidden"></p>
-      <button id="cart-checkout-btn" class="btn primary" style="width:100%" type="button">Gå til betaling (Stripe)</button>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button id="cart-vipps-btn" class="btn vipps" style="width:100%" type="button">Betal med Vipps</button>
+        <button id="cart-checkout-btn" class="btn primary" style="width:100%" type="button">Betal med kort (Stripe)</button>
+      </div>
     </div>
   </div>
 </div>
@@ -486,7 +491,9 @@ export function renderStorefrontHtml(initialSku = null) {
     var totalMinor = items.reduce(function (acc, it) { return acc + (Number(it.amount_minor) || 0); }, 0);
     document.getElementById('cart-total').textContent = (totalMinor / 100).toFixed(0) + ' kr';
     var checkoutBtn = document.getElementById('cart-checkout-btn');
+    var vippsBtn = document.getElementById('cart-vipps-btn');
     checkoutBtn.disabled = items.length === 0;
+    vippsBtn.disabled = items.length === 0;
     if (!items.length) {
       body.innerHTML = '<p class="lead">Handlekurven er tom.</p>';
       return;
@@ -505,6 +512,35 @@ export function renderStorefrontHtml(initialSku = null) {
     body.querySelectorAll('[data-rm-cart]').forEach(function (b) {
       b.addEventListener('click', function () { removeFromCart(Number(b.getAttribute('data-rm-cart'))); });
     });
+  }
+
+  async function checkoutCartVipps() {
+    var items = readCart();
+    if (!items.length) return;
+    var errEl = document.getElementById('cart-err');
+    errEl.classList.add('hidden');
+    var btn = document.getElementById('cart-vipps-btn');
+    btn.disabled = true;
+    btn.textContent = 'Starter Vipps…';
+    try {
+      var res = await fetch(VIPPS_API + '/commerce-checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          worldId: WORLD,
+          backUrl: location.origin + '/',
+          items: items.map(function (it) { return { sku: it.sku, priceLabel: it.priceLabel }; })
+        })
+      });
+      var out = await res.json().catch(function () { return {}; });
+      if (!res.ok || !out.redirectUrl) throw new Error(out.error || 'Kunne ikke starte Vipps-betaling');
+      location.href = out.redirectUrl;
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = 'Betal med Vipps';
+    }
   }
 
   async function checkoutCart() {
@@ -599,7 +635,7 @@ export function renderStorefrontHtml(initialSku = null) {
       }
       grid.innerHTML = state.products.map(function (p, idx) {
         var firstPrice = (p.prices || [])[0];
-        var canCart = firstPrice && firstPrice.amount_minor > 0 && firstPrice.stripe_price_id;
+        var canCart = firstPrice && firstPrice.amount_minor > 0;
         return '<article class="card">' +
           '<a href="/p/' + encodeURIComponent(p.sku) + '">' +
             (p.cover_image
@@ -663,7 +699,8 @@ export function renderStorefrontHtml(initialSku = null) {
       function render() {
         var sel = prices[selectedIdx] || null;
         var isFree = sel && sel.amount_minor === 0;
-        var canStripe = sel && sel.stripe_price_id && !isFree;
+        var isPaid = sel && sel.amount_minor > 0;
+        var canStripe = isPaid && sel.stripe_price_id;
         var mediaCol = images.length
           ? '<div class="detail-card">' +
               '<img id="hero-img" class="hero-img" src="' + esc(images[activeImgIdx]) + '" alt="' + esc(p.name) + '">' +
@@ -690,10 +727,13 @@ export function renderStorefrontHtml(initialSku = null) {
           '<div class="actions">' +
             (isFree
               ? '<a class="btn primary" href="https://minside.sodesign.no/">Gratis – åpne på Min side</a>'
-              : canStripe
+              : isPaid
                 ? '<button id="btn-add-cart-detail" class="btn primary" type="button">Legg i handlekurv</button>' +
-                  '<button id="btn-stripe" class="btn" type="button">Kjøp nå (' + esc(fmtPrice(sel)) + ')</button>'
-                : '<button class="btn" type="button" disabled>Kortbetaling ikke koblet (synk til Stripe i /admin)</button>') +
+                  '<button id="btn-vipps" class="btn vipps" type="button">Betal ' + esc(fmtPrice(sel)) + ' med Vipps</button>' +
+                  (canStripe
+                    ? '<button id="btn-stripe" class="btn" type="button">Betal med kort (Stripe)</button>'
+                    : '')
+                : '<button class="btn" type="button" disabled>Ikke priset ennå</button>') +
           '</div>' +
           '<p id="checkout-err" style="color:#b91c1c;margin-top:10px" class="hidden"></p>' +
           (sections.length
@@ -731,6 +771,35 @@ export function renderStorefrontHtml(initialSku = null) {
               stripe_price_id: sel.stripe_price_id,
               cover_image: p.cover_image || null
             });
+          });
+        }
+
+        var btnVipps = document.getElementById('btn-vipps');
+        if (btnVipps && sel) {
+          btnVipps.addEventListener('click', async function () {
+            btnVipps.disabled = true;
+            btnVipps.textContent = 'Starter Vipps…';
+            var errEl = document.getElementById('checkout-err');
+            errEl.classList.add('hidden');
+            try {
+              var res = await fetch(VIPPS_API + '/commerce-checkout', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  worldId: WORLD,
+                  backUrl: location.origin + '/p/' + encodeURIComponent(p.sku),
+                  items: [{ sku: p.sku, priceLabel: sel.label }]
+                })
+              });
+              var out = await res.json().catch(function () { return {}; });
+              if (!res.ok || !out.redirectUrl) throw new Error(out.error || 'Kunne ikke starte Vipps-betaling');
+              location.href = out.redirectUrl;
+            } catch (e) {
+              errEl.textContent = e.message;
+              errEl.classList.remove('hidden');
+              btnVipps.disabled = false;
+              btnVipps.textContent = 'Betal ' + fmtPrice(sel) + ' med Vipps';
+            }
           });
         }
 
@@ -774,6 +843,7 @@ export function renderStorefrontHtml(initialSku = null) {
   document.getElementById('open-cart-btn').addEventListener('click', openCart);
   document.getElementById('close-cart-btn').addEventListener('click', closeCart);
   document.getElementById('cart-drawer').addEventListener('click', function (e) { if (e.target === this) closeCart(); });
+  document.getElementById('cart-vipps-btn').addEventListener('click', checkoutCartVipps);
   document.getElementById('cart-checkout-btn').addEventListener('click', checkoutCart);
 
   document.getElementById('type-pills').addEventListener('click', function (e) {

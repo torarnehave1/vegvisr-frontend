@@ -348,13 +348,13 @@ export async function getPayment(env, reference, deps = {}) {
   return data
 }
 
-/** Read stored payment metadata (e.g. back_url, world_id) from D1 for the return receipt page. */
+/** Read stored payment metadata (e.g. back_url, world_id, product_id, buyer_email) from D1. */
 export async function getStoredPaymentMeta(env, reference) {
   const ref = String(reference || '').trim()
   if (!ref || !env.vegvisr_org) return null
   await ensureTables(env.vegvisr_org)
   const row = await env.vegvisr_org
-    .prepare('SELECT back_url AS backUrl, world_id AS worldId FROM vipps_payments WHERE reference = ? LIMIT 1')
+    .prepare('SELECT back_url AS backUrl, world_id AS worldId, product_id AS productId, buyer_email AS buyerEmail, amount_minor AS amountMinor, currency FROM vipps_payments WHERE reference = ? LIMIT 1')
     .bind(ref)
     .first()
   return row || null

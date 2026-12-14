@@ -31,6 +31,7 @@ import {
   createStripeCheckoutSession,
   verifyAndFulfillStripeSession,
   fulfillWorldCommerce,
+  WORLD_COMMERCE_ORIGINS,
   listStripePayments,
 } from './stripe.js'
 
@@ -206,17 +207,20 @@ export default {
         if ((res.state === 'AUTHORIZED' || res.state === 'CAPTURED') && res.reference) {
           try {
             const meta = await getStoredPaymentMeta(env, res.reference).catch(() => null)
-            if (meta?.worldId && meta?.sku && meta?.buyerEmail) {
-              const f = await fulfillWorldCommerce(env, {
-                worldId: meta.worldId,
-                email: meta.buyerEmail,
-                sku: meta.sku,
-                provider: 'vipps',
-                providerRef: res.reference,
-                amountMinor: meta.amountMinor ?? null,
-                currency: meta.currency || 'nok',
-              })
-              console.log(JSON.stringify({ event: 'vipps_commerce_fulfill', reference: res.reference, ...f }))
+            const skus = String(meta?.productId || '').split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
+            if (meta?.worldId && skus.length > 0 && meta?.buyerEmail) {
+              for (const sku of skus) {
+                const f = await fulfillWorldCommerce(env, {
+                  worldId: meta.worldId,
+                  email: meta.buyerEmail,
+                  sku,
+                  provider: 'vipps',
+                  providerRef: skus.length > 1 ? `${res.reference}:${sku}` : res.reference,
+                  amountMinor: skus.length === 1 ? (meta.amountMinor ?? null) : null,
+                  currency: meta.currency || 'nok',
+                })
+                console.log(JSON.stringify({ event: 'vipps_commerce_fulfill', reference: res.reference, sku, ...f }))
+              }
             }
           } catch (err) {
             console.error(JSON.stringify({ event: 'vipps_commerce_fulfill_error', reference: res.reference, error: err?.message }))
@@ -342,6 +346,58 @@ export default {
         const res = await createProductCheckout(env, { ...body, backUrl }, { resolveEnv: (w) => resolveVippsEnvForWorld(env, w) })
         console.log(JSON.stringify({ event: 'vipps_checkout_created', productId: body.productId, reference: res.reference, amountMinor: res.amountMinor, env: res.env }))
         return json(res, 201)
+      }
+
+      if (path === '/vipps/commerce-checkout' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}))
+        const worldId = String(body.worldId || '').trim().toLowerCase()
+        const origin = WORLD_COMMERCE_ORIGINS[worldId]
+        if (!origin) return json({ error: `No commerce worker configured for world "${worldId}"` }, 400)
+        const rawItems = Array.isArray(body.items) && body.items.length
+          ? body.items
+          : body.sku ? [{ sku: body.sku, priceLabel: body.priceLabel }] : []
+        if (!rawItems.length) return json({ error: 'items (with sku) is required' }, 400)
+
+        let totalMinor = 0
+        const skus = []
+        const names = []
+        let currency = 'NOK'
+        for (const it of rawItems) {
+          const sku = String(it?.sku || '').trim()
+          if (!sku) return json({ error: 'Each item must include sku' }, 400)
+          const prRes = await fetch(`${origin}/public/products/${encodeURIComponent(sku)}`)
+          const prData = await prRes.json().catch(() => ({}))
+          if (!prRes.ok || !prData?.product) {
+            return json({ error: `Product "${sku}" is not active or not found` }, 404)
+          }
+          const prod = prData.product
+          const prices = prod.prices || []
+          const chosen = it.priceLabel
+            ? prices.find((p) => p.label.toLowerCase() === String(it.priceLabel).trim().toLowerCase())
+            : prices[0]
+          if (!chosen || !Number.isInteger(chosen.amount_minor) || chosen.amount_minor <= 0) {
+            return json({ error: `No positive active price found for ${sku}` }, 400)
+          }
+          totalMinor += chosen.amount_minor
+          skus.push(prod.sku)
+          names.push(prod.name)
+          currency = String(chosen.currency || 'NOK').toUpperCase()
+        }
+
+        const description = names.length === 1 ? names[0] : `${names.length} varer fra ${worldId}`
+        const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || `https://${worldId}/`
+        const effEnv = await resolveVippsEnvForWorld(env, worldId)
+        const res = await createPayment(effEnv, {
+          amountMinor: totalMinor,
+          currency,
+          description: description.slice(0, 100),
+          productId: skus.join(','),
+          worldId,
+          backUrl,
+          buyerEmail: body.buyerEmail ? String(body.buyerEmail).trim().toLowerCase() : undefined,
+        })
+        console.log(JSON.stringify({ event: 'vipps_commerce_checkout_created', worldId, skus, reference: res.reference, amountMinor: totalMinor }))
+        return json({ ok: true, ...res, skus }, 201)
       }
 
       if (path === '/vipps/payments' && request.method === 'POST') {
