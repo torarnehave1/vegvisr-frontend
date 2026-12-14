@@ -532,6 +532,74 @@ async function handleAdminDeactivatePrice(sku, labelRaw, env) {
   return handleAdminGetProduct(parsed.sku, env);
 }
 
+async function handleAdminSyncStripe(sku, request, env) {
+  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const authHeader = request.headers.get('Authorization') || '';
+  const callerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!callerToken) {
+    return jsonResponse({ success: false, error: 'Browser session Bearer token required to call Stripe connection' }, 401);
+  }
+
+  const body = await readJson(request);
+  const d = body.ok && body.data ? body.data : {};
+
+  const row = await env.DB.prepare('SELECT * FROM products WHERE sku = ? LIMIT 1').bind(parsed.sku).first();
+  if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+
+  const prices = await loadPricesForSkus(env.DB, [row.sku], true);
+  const targetPrice = d.priceLabel
+    ? prices.find((p) => p.label.toLowerCase() === String(d.priceLabel).trim().toLowerCase())
+    : prices[0];
+  if (!targetPrice || !Number.isInteger(targetPrice.amount_minor) || targetPrice.amount_minor <= 0) {
+    return jsonResponse({ success: false, error: `No positive active price found for ${parsed.sku}` }, 400);
+  }
+
+  const vippsApi = String(env.VIPPS_API_BASE || 'https://api.vegvisr.org/vipps').replace(/\/+$/, '');
+  const fetcher = env._stripeFetch || fetch;
+  const stripeRes = await fetcher(`${vippsApi}/stripe/products`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Token': callerToken,
+    },
+    body: JSON.stringify({
+      name: row.name,
+      sku: row.sku,
+      description: d.description || `${row.name} (${row.sku})`,
+      amountMinor: targetPrice.amount_minor,
+      currency: String(targetPrice.currency || 'nok').toUpperCase(),
+      worldId: env.WORLD_DOMAIN || 'sodesign.no',
+      ...(d.mode ? { mode: d.mode } : {}),
+    }),
+  });
+  const stripeData = await stripeRes.json().catch(() => ({}));
+  if (!stripeRes.ok || !stripeData?.product?.id || !stripeData?.product?.priceId) {
+    return jsonResponse({ success: false, error: stripeData?.error || `Stripe sync failed (HTTP ${stripeRes.status})` }, stripeRes.status || 502);
+  }
+
+  const sp = stripeData.product;
+  const now = new Date().toISOString();
+  await env.DB.prepare('UPDATE products SET stripe_product_id = ?, updated_at = ? WHERE sku = ?')
+    .bind(sp.id, now, row.sku)
+    .run();
+  await env.DB.prepare('UPDATE product_prices SET stripe_price_id = ?, updated_at = ? WHERE sku = ? AND label = ?')
+    .bind(sp.priceId, now, row.sku, targetPrice.label)
+    .run();
+
+  const updatedRes = await handleAdminGetProduct(row.sku, env);
+  const updatedJson = await updatedRes.json();
+  return jsonResponse({
+    success: true,
+    mode: sp.mode || d.mode || 'test',
+    stripe_product_id: sp.id,
+    stripe_price_id: sp.priceId,
+    price_label: targetPrice.label,
+    product: updatedJson.product,
+  });
+}
+
 // ---- Admin orders, purchases, grants, memberships ------------------------------------------------
 
 async function handleAdminListOrders(url, env) {
@@ -852,6 +920,10 @@ export default {
         const archiveMatch = /^\/admin\/products\/([^/]+)\/archive$/.exec(path);
         if (archiveMatch && method === 'POST') {
           return handleAdminArchiveProduct(decodeURIComponent(archiveMatch[1]), env);
+        }
+        const syncStripeMatch = /^\/admin\/products\/([^/]+)\/sync-stripe$/.exec(path);
+        if (syncStripeMatch && method === 'POST') {
+          return handleAdminSyncStripe(decodeURIComponent(syncStripeMatch[1]), request, env);
         }
         const priceMatch = /^\/admin\/products\/([^/]+)\/prices\/([^/]+)$/.exec(path);
         if (priceMatch && method === 'PUT') {

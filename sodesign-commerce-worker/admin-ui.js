@@ -437,7 +437,15 @@ export const ADMIN_HTML = `<!doctype html>
           <input id="pr-stripe-id" type="text" placeholder="price_…" class="mono">
         </div>
       </div>
-      <button id="btn-save-price" class="btn sm" type="button">Lagre pris</button>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px">
+        <button id="btn-save-price" class="btn sm" type="button">Lagre pris</button>
+        <span style="flex:1"></span>
+        <select id="sync-stripe-mode" style="padding:5px 8px;font-size:13px">
+          <option value="test">Stripe: test</option>
+          <option value="prod">Stripe: prod (live)</option>
+        </select>
+        <button id="btn-sync-stripe" class="btn sm primary" type="button">Synk til Stripe</button>
+      </div>
     </div>
 
     <div class="modal-actions">
@@ -668,6 +676,29 @@ export const ADMIN_HTML = `<!doctype html>
     } catch (e) { showBanner(e.message, 'err'); }
   }
 
+  async function syncToStripe() {
+    if (!state.editingSku) return;
+    var btn = document.getElementById('btn-sync-stripe');
+    var mode = document.getElementById('sync-stripe-mode').value;
+    btn.disabled = true;
+    btn.textContent = 'Synker…';
+    try {
+      var res = await api('/admin/products/' + encodeURIComponent(state.editingSku) + '/sync-stripe', {
+        method: 'POST',
+        body: JSON.stringify({ mode: mode })
+      });
+      document.getElementById('m-stripe').value = res.stripe_product_id || '';
+      renderModalPrices((res.product && res.product.prices) || []);
+      loadProducts();
+      showBanner('Synket ' + state.editingSku + ' til Stripe (' + res.mode + '): ' + res.stripe_product_id + ' / ' + res.stripe_price_id, 'ok');
+    } catch (e) {
+      showBanner('Stripe-synk feilet: ' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Synk til Stripe';
+    }
+  }
+
   async function archiveProduct() {
     if (!state.editingSku) return;
     if (!confirm('Sette ' + state.editingSku + ' til status "ended"? (SKU slettes aldri.)')) return;
@@ -775,6 +806,7 @@ export const ADMIN_HTML = `<!doctype html>
   document.getElementById('btn-close-modal').addEventListener('click', function () { document.getElementById('prod-modal').classList.add('hidden'); });
   document.getElementById('btn-save-prod').addEventListener('click', saveProduct);
   document.getElementById('btn-save-price').addEventListener('click', savePrice);
+  document.getElementById('btn-sync-stripe').addEventListener('click', syncToStripe);
   document.getElementById('btn-archive-prod').addEventListener('click', archiveProduct);
   document.getElementById('btn-search-purchases').addEventListener('click', loadPurchasesAndOrders);
   document.getElementById('btn-load-grants').addEventListener('click', loadGrants);

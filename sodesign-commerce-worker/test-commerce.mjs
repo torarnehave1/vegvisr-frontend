@@ -220,6 +220,32 @@ const svcHeaders = {
   assert.equal(pubAfterDeactivate.status, 200);
   assert.equal(pubAfterDeactivate.body.product.prices.length, 1);
   assert.equal(pubAfterDeactivate.body.product.prices[0].label, 'Standard');
+
+  // One-click Stripe sync
+  const envWithStripe = {
+    ...env,
+    _stripeFetch: async (url, init) => {
+      assert.equal(url, 'https://api.vegvisr.org/vipps/stripe/products');
+      assert.equal(init.headers['X-API-Token'], 'valid-token-ta');
+      const b = JSON.parse(init.body);
+      assert.equal(b.sku, 'SOD-OPP-0001');
+      assert.equal(b.amountMinor, 7500);
+      return new Response(JSON.stringify({ ok: true, product: { id: 'prod_sync_1', priceId: 'price_sync_1', mode: 'test' } }), { status: 201 });
+    },
+  };
+  const synced = await call(envWithStripe, '/admin/products/SOD-OPP-0001/sync-stripe', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-ta',
+      'X-Actor-Email': 'torarnehave@gmail.com',
+    },
+    body: JSON.stringify({ mode: 'test' }),
+  });
+  assert.equal(synced.status, 200);
+  assert.equal(synced.body.stripe_product_id, 'prod_sync_1');
+  assert.equal(synced.body.stripe_price_id, 'price_sync_1');
+  assert.equal(synced.body.product.prices.find((p) => p.label === 'Standard').stripe_price_id, 'price_sync_1');
 }
 
 // 5. Internal fulfillment (idempotent) + admin orders/purchases/grants
