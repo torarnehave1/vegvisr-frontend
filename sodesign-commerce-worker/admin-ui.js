@@ -137,6 +137,10 @@ export const ADMIN_HTML = `<!doctype html>
   }
   input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
   .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
     border: 1px solid var(--line);
     background: #fff;
     color: var(--ink);
@@ -465,6 +469,7 @@ export const ADMIN_HTML = `<!doctype html>
 
     <div class="modal-actions">
       <button id="btn-archive-prod" class="btn danger" type="button">Arkiver (ended)</button>
+      <a id="btn-open-store" class="btn hidden" href="#" target="_blank" rel="noopener">Åpne i butikk ↗</a>
       <span style="flex:1"></span>
       <button id="btn-close-modal" class="btn" type="button">Lukk</button>
       <button id="btn-save-prod" class="btn primary" type="button">Lagre produkt</button>
@@ -569,7 +574,10 @@ export const ADMIN_HTML = `<!doctype html>
           '<td>' + pricesHtml + '</td>' +
           '<td>' + linksHtml + '</td>' +
           '<td>' + (p.purchase_count || 0) + '</td>' +
-          '<td><button class="btn sm" data-edit="' + esc(p.sku) + '" type="button">Rediger</button></td>' +
+          '<td><div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<a class="btn sm" href="/p/' + encodeURIComponent(p.sku) + '" target="_blank" rel="noopener">Butikk ↗</a>' +
+            '<button class="btn sm" data-edit="' + esc(p.sku) + '" type="button">Rediger</button>' +
+          '</div></td>' +
         '</tr>';
       }).join('');
       tbody.querySelectorAll('[data-edit]').forEach(function (btn) {
@@ -644,6 +652,7 @@ export const ADMIN_HTML = `<!doctype html>
     document.getElementById('embed-box').classList.add('hidden');
     syncEditorLinks();
     document.getElementById('btn-archive-prod').classList.add('hidden');
+    document.getElementById('btn-open-store').classList.add('hidden');
     document.getElementById('prices-section').classList.add('hidden');
     document.getElementById('prod-modal').classList.remove('hidden');
   }
@@ -669,6 +678,9 @@ export const ADMIN_HTML = `<!doctype html>
       document.getElementById('embed-box').classList.remove('hidden');
       syncEditorLinks();
       document.getElementById('btn-archive-prod').classList.remove('hidden');
+      var storeLink = document.getElementById('btn-open-store');
+      storeLink.href = '/p/' + encodeURIComponent(p.sku);
+      storeLink.classList.remove('hidden');
       document.getElementById('prices-section').classList.remove('hidden');
       renderModalPrices(p.prices || []);
       document.getElementById('prod-modal').classList.remove('hidden');
