@@ -94,12 +94,19 @@ async function call(env, path, opts = {}) {
 const db = createD1Mock();
 const env = makeEnv(db);
 
-// 1. Health check
+// 1. Health check & Admin UI HTML
 {
   const r = await call(env, '/health');
   assert.equal(r.status, 200);
   assert.equal(r.body.success, true);
   assert.equal(r.body.products, 0);
+
+  const adminRes = await worker.fetch(new Request('https://commerce.sodesign.no/admin'), env);
+  assert.equal(adminRes.status, 200);
+  assert.match(adminRes.headers.get('Content-Type') || '', /text\/html/);
+  const html = await adminRes.text();
+  assert.match(html, /<vegvisr-auth require-auth/);
+  assert.match(html, /Butikk Admin/);
 }
 
 // 2. Auth checks on /admin/*

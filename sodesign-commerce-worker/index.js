@@ -21,6 +21,8 @@
 //   GET  /admin/memberships?email=&status=&limit=
 //   POST /internal/fulfill
 
+import { ADMIN_HTML } from './admin-ui.js';
+
 export const SKU_TYPES = ['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA'];
 export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
 export const BILLINGS = ['once', 'monthly', 'halfyear', 'yearly'];
@@ -774,6 +776,17 @@ export default {
       // Internal fulfillment
       if (path === '/internal/fulfill' && method === 'POST') {
         return handleInternalFulfill(request, env);
+      }
+
+      // Owner Admin UI (served at /admin)
+      if (path === '/admin' && method === 'GET') {
+        return new Response(ADMIN_HTML, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
       }
 
       // Admin routes (World owner + System owner only)
