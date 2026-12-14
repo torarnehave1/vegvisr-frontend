@@ -112,6 +112,7 @@ export async function createStripeProduct(env, user, input, deps = {}) {
   }
   const currency = String(input?.currency || 'NOK').trim().toUpperCase()
   const description = input?.description ? String(input.description).trim().slice(0, 400) : ''
+  const sku = input?.sku ? String(input.sku).trim().slice(0, 64) : ''
   const conn = await resolveStripeConnection(env, { worldId: input?.worldId, ownerEmail: user?.email, mode: input?.mode })
   const prod = await stripeRequest(
     conn.secretKey,
@@ -121,6 +122,7 @@ export async function createStripeProduct(env, user, input, deps = {}) {
       name,
       ...(description ? { description } : {}),
       ...(conn.worldId ? { 'metadata[world_id]': conn.worldId } : {}),
+      ...(sku ? { 'metadata[sku]': sku } : {}),
     },
     deps,
   )
@@ -132,12 +134,15 @@ export async function createStripeProduct(env, user, input, deps = {}) {
       product: prod.id,
       unit_amount: amountMinor,
       currency: currency.toLowerCase(),
+      ...(conn.worldId ? { 'metadata[world_id]': conn.worldId } : {}),
+      ...(sku ? { 'metadata[sku]': sku } : {}),
     },
     deps,
   )
   return {
     id: prod.id,
     priceId: price.id,
+    sku: prod.metadata?.sku || sku || null,
     name: prod.name || name,
     description: prod.description || description || null,
     amountMinor: price.unit_amount ?? amountMinor,
@@ -162,6 +167,7 @@ export async function listStripeProducts(env, user, { worldId = '', mode = '', l
     .map((p) => ({
       id: p.product.id,
       priceId: p.id,
+      sku: p.metadata?.sku || p.product.metadata?.sku || null,
       name: p.product.name || '(untitled)',
       description: p.product.description || null,
       amountMinor: p.unit_amount,

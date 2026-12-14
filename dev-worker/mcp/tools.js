@@ -10124,6 +10124,7 @@ document.querySelectorAll('[data-vipps-product="${product.id}"]').forEach((btn) 
           id: args.productId,
           name: args.name,
           description: args.description,
+          ...(args.sku ? { sku: args.sku } : {}),
           amountMinor,
           currency: args.currency || 'NOK',
           worldId: args.worldId,
@@ -10269,6 +10270,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         amountMinor: z.number().int().positive().optional().describe('Price in minor units (e.g. 17500 øre). Overrides amountNok if both given.'),
         currency: z.string().min(3).max(3).optional().describe('3-letter currency code. Defaults to "NOK".'),
         description: z.string().max(400).optional().describe('Short product description.'),
+        sku: z.string().max(64).optional().describe('Internal product SKU / varenummer, e.g. "SOD-OPP-0001". Stored in Stripe metadata[sku] on both product and price.'),
         worldId: z.string().max(120).optional().describe('World domain whose connected Stripe account to use, e.g. "sodesign.no".'),
         mode: z.enum(['test', 'prod']).optional().describe('Which Stripe connection to use: "test" (default when both exist) or "prod" (live).'),
       },
@@ -10292,6 +10294,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         body: JSON.stringify({
           name: args.name,
           description: args.description,
+          ...(args.sku ? { sku: args.sku } : {}),
           amountMinor,
           currency: args.currency || 'NOK',
           worldId: args.worldId,
@@ -10311,7 +10314,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       }
       return ok(
         out,
-        `Created Stripe product "${data.product.name}" (productId: ${data.product.id}, priceId: ${data.product.priceId}, mode: ${data.product.mode}) — ${(data.product.amountMinor / 100).toFixed(2)} ${data.product.currency}.\n\nEmbed this button snippet inside your landing page html-node:\n\n\`\`\`html\n${snippet}\n\`\`\``,
+        `Created Stripe product "${data.product.name}"${data.product.sku ? ` [SKU: ${data.product.sku}]` : ''} (productId: ${data.product.id}, priceId: ${data.product.priceId}, mode: ${data.product.mode}) — ${(data.product.amountMinor / 100).toFixed(2)} ${data.product.currency}.\n\nEmbed this button snippet inside your landing page html-node:\n\n\`\`\`html\n${snippet}\n\`\`\``,
       )
     },
   )
@@ -10347,7 +10350,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       if (!r.ok) return err(gs.ERR.INVALID_INPUT, data?.error || `Stripe request failed (HTTP ${r.status})`)
       const list = data.products || []
       const summary = list.length
-        ? list.map((p) => `• ${p.name} — ${(p.amountMinor / 100).toFixed(2)} ${p.currency} (priceId: ${p.priceId})`).join('\n')
+        ? list.map((p) => `• ${p.sku ? `[${p.sku}] ` : ''}${p.name} — ${(p.amountMinor / 100).toFixed(2)} ${p.currency} (priceId: ${p.priceId})`).join('\n')
         : 'No active Stripe products found.'
       return ok({ success: true, mode: data.mode, worldId: data.worldId, products: list }, `Stripe (${data.mode || 'test'}):\n${summary}`)
     },

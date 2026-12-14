@@ -259,13 +259,15 @@ const stripeApiFetch = async (url, init = {}) => {
   const u = String(url)
   assert.equal(init.headers.Authorization, 'Bearer sk_test_1234567890abcdef')
   if (u === 'https://api.stripe.com/v1/products' && init.method === 'POST') {
-    return new Response(JSON.stringify({ id: 'prod_sd1', name: 'Småstrikk til jul', description: 'Oppskrift' }), { status: 200 })
+    assert.match(String(init.body), /metadata%5Bsku%5D=SOD-HEF-0006/)
+    return new Response(JSON.stringify({ id: 'prod_sd1', name: 'Småstrikk til jul', description: 'Oppskrift', metadata: { world_id: 'sodesign.no', sku: 'SOD-HEF-0006' } }), { status: 200 })
   }
   if (u === 'https://api.stripe.com/v1/prices' && init.method === 'POST') {
-    return new Response(JSON.stringify({ id: 'price_sd1', unit_amount: 17500, currency: 'nok' }), { status: 200 })
+    assert.match(String(init.body), /metadata%5Bsku%5D=SOD-HEF-0006/)
+    return new Response(JSON.stringify({ id: 'price_sd1', unit_amount: 17500, currency: 'nok', metadata: { world_id: 'sodesign.no', sku: 'SOD-HEF-0006' } }), { status: 200 })
   }
   if (u.startsWith('https://api.stripe.com/v1/prices?') && init.method === 'GET') {
-    return new Response(JSON.stringify({ data: [{ id: 'price_sd1', unit_amount: 17500, currency: 'nok', product: { id: 'prod_sd1', name: 'Småstrikk til jul', active: true, metadata: { world_id: 'sodesign.no' } } }] }), { status: 200 })
+    return new Response(JSON.stringify({ data: [{ id: 'price_sd1', unit_amount: 17500, currency: 'nok', metadata: { sku: 'SOD-HEF-0006' }, product: { id: 'prod_sd1', name: 'Småstrikk til jul', active: true, metadata: { world_id: 'sodesign.no', sku: 'SOD-HEF-0006' } } }] }), { status: 200 })
   }
   if (u === 'https://api.stripe.com/v1/checkout/sessions' && init.method === 'POST') {
     assert.match(String(init.body), /price_sd1/)
@@ -277,10 +279,12 @@ const stripeApiFetch = async (url, init = {}) => {
   }
   throw new Error(`Unexpected Stripe fetch ${init.method} ${u}`)
 }
-const sp = await createStripeProduct(env, founderUser, { name: 'Småstrikk til jul', amountMinor: 17500, worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
+const sp = await createStripeProduct(env, founderUser, { name: 'Småstrikk til jul', sku: 'SOD-HEF-0006', amountMinor: 17500, worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(sp.priceId, 'price_sd1')
+assert.equal(sp.sku, 'SOD-HEF-0006')
 const spList = await listStripeProducts(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(spList.products.length, 1)
+assert.equal(spList.products[0].sku, 'SOD-HEF-0006')
 const sc = await createStripeCheckoutSession(env, { priceId: 'price_sd1', worldId: 'sodesign.no', backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: stripeApiFetch })
 assert.equal(sc.url, 'https://checkout.stripe.com/c/pay/cs_test_123')
 const spays = await listStripePayments(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
