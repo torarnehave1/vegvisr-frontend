@@ -29,6 +29,7 @@ import {
   createStripeProduct,
   listStripeProducts,
   createStripeCheckoutSession,
+  verifyAndFulfillStripeSession,
   listStripePayments,
 } from './stripe.js'
 
@@ -257,6 +258,14 @@ assert.equal((await listPaymentConnections(env, founderUser)).connections.length
 // 9. Per-World Stripe products, checkout session, and payments listing.
 const stripeApiFetch = async (url, init = {}) => {
   const u = String(url)
+  if (u === 'https://commerce.sodesign.no/internal/fulfill' && init.method === 'POST') {
+    assert.equal(init.headers['X-Commerce-Service-Key'], 'svc-test-key')
+    const b = JSON.parse(init.body)
+    assert.equal(b.sku, 'SOD-HEF-0006')
+    assert.equal(b.email, 'buyer@example.com')
+    assert.equal(b.provider, 'stripe')
+    return new Response(JSON.stringify({ success: true, fulfilled: b }), { status: 200 })
+  }
   assert.equal(init.headers.Authorization, 'Bearer sk_test_1234567890abcdef')
   if (u === 'https://api.stripe.com/v1/products' && init.method === 'POST') {
     assert.match(String(init.body), /metadata%5Bsku%5D=SOD-HEF-0006/)
@@ -272,7 +281,19 @@ const stripeApiFetch = async (url, init = {}) => {
   if (u === 'https://api.stripe.com/v1/checkout/sessions' && init.method === 'POST') {
     assert.match(String(init.body), /price_sd1/)
     assert.match(String(init.body), /vipps-test\.sodesign\.no/)
+    assert.match(String(init.body), /metadata%5Bsku%5D=SOD-HEF-0006/)
     return new Response(JSON.stringify({ id: 'cs_test_123', url: 'https://checkout.stripe.com/c/pay/cs_test_123' }), { status: 200 })
+  }
+  if (u.startsWith('https://api.stripe.com/v1/checkout/sessions/cs_test_123?') && init.method === 'GET') {
+    return new Response(JSON.stringify({
+      id: 'cs_test_123',
+      status: 'complete',
+      payment_status: 'paid',
+      amount_total: 17500,
+      currency: 'nok',
+      customer_details: { email: 'buyer@example.com' },
+      metadata: { world_id: 'sodesign.no', sku: 'SOD-HEF-0006' },
+    }), { status: 200 })
   }
   if (u.startsWith('https://api.stripe.com/v1/checkout/sessions?') && init.method === 'GET') {
     return new Response(JSON.stringify({ data: [{ id: 'cs_test_123', status: 'complete', payment_status: 'paid', amount_total: 17500, currency: 'nok', customer_details: { email: 'buyer@example.com' }, created: 1797180000 }] }), { status: 200 })
@@ -285,8 +306,12 @@ assert.equal(sp.sku, 'SOD-HEF-0006')
 const spList = await listStripeProducts(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(spList.products.length, 1)
 assert.equal(spList.products[0].sku, 'SOD-HEF-0006')
-const sc = await createStripeCheckoutSession(env, { priceId: 'price_sd1', worldId: 'sodesign.no', backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: stripeApiFetch })
+const sc = await createStripeCheckoutSession(env, { priceId: 'price_sd1', sku: 'SOD-HEF-0006', worldId: 'sodesign.no', backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: stripeApiFetch })
 assert.equal(sc.url, 'https://checkout.stripe.com/c/pay/cs_test_123')
+const sv = await verifyAndFulfillStripeSession({ ...env, COMMERCE_SERVICE_KEY: 'svc-test-key' }, { sessionId: 'cs_test_123', worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
+assert.equal(sv.paid, true)
+assert.equal(sv.sku, 'SOD-HEF-0006')
+assert.equal(sv.fulfillment?.fulfilled, true)
 const spays = await listStripePayments(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(spays.payments[0].paymentStatus, 'paid')
 

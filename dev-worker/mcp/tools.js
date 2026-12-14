@@ -10782,6 +10782,92 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       return ok({ success: true, grant: r.data.grant }, `Revoked grant ${args.grant_id}.`)
     },
   )
+
+  server.registerTool(
+    'world_products_sync_stripe',
+    {
+      title: 'Sync a World product SKU to Stripe and write Stripe IDs back to D1',
+      description:
+        'Reads a SKU and its active price from the World commerce D1 database, creates the Stripe Product + Price with metadata[sku] in the World\'s connected Stripe account, and saves stripe_product_id and stripe_price_id back to D1. World owner or system owner only. Requires graph:write.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
+        priceLabel: z.string().max(80).optional().describe('Specific price label to sync (defaults to first active price).'),
+        mode: z.enum(['test', 'prod']).optional().describe('Stripe connection mode: "test" (default) or "prod" (live).'),
+        description: z.string().max(400).optional().describe('Optional Stripe product description.'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+
+      const prodRes = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
+      if (!prodRes.ok) return err(prodRes.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INTERNAL_ERROR, prodRes.data?.error || `HTTP ${prodRes.status}`)
+      const product = prodRes.data.product
+      const prices = (product.prices || []).filter((p) => p.active)
+      const price = args.priceLabel
+        ? prices.find((p) => p.label.toLowerCase() === args.priceLabel.trim().toLowerCase())
+        : prices[0]
+      if (!price || !Number.isInteger(price.amount_minor) || price.amount_minor <= 0) {
+        return err(gs.ERR.INVALID_INPUT, `No positive active price found for ${args.sku}${args.priceLabel ? ` (label "${args.priceLabel}")` : ''}.`)
+      }
+
+      const token = await vippsCallerToken(env, actor)
+      if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for Stripe.')
+      const stripeRes = await fetch(`${VIPPS_API}/stripe/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+        body: JSON.stringify({
+          name: product.name,
+          sku: product.sku,
+          description: args.description || `${product.name} (${product.sku})`,
+          amountMinor: price.amount_minor,
+          currency: String(price.currency || 'nok').toUpperCase(),
+          worldId: access.world,
+          ...(args.mode ? { mode: args.mode } : {}),
+        }),
+      })
+      const stripeData = await stripeRes.json().catch(() => ({}))
+      if (!stripeRes.ok || !stripeData?.product) {
+        return err(gs.ERR.INTERNAL_ERROR, stripeData?.error || `Stripe product creation failed (HTTP ${stripeRes.status})`)
+      }
+      const sp = stripeData.product
+
+      await commerceFetch(access, `/admin/products/${encodeURIComponent(product.sku)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stripe_product_id: sp.id }),
+      })
+      const updated = await commerceFetch(access, `/admin/products/${encodeURIComponent(product.sku)}/prices/${encodeURIComponent(price.label)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          amount_minor: price.amount_minor,
+          currency: price.currency,
+          billing: price.billing,
+          stripe_price_id: sp.priceId,
+          active: true,
+        }),
+      })
+
+      return ok(
+        {
+          success: true,
+          sku: product.sku,
+          mode: sp.mode,
+          stripe_product_id: sp.id,
+          stripe_price_id: sp.priceId,
+          price_label: price.label,
+          product: updated.data?.product || product,
+        },
+        `Synced ${product.sku} (${product.name}) to Stripe (${sp.mode}): product ${sp.id}, price ${sp.priceId} (${(price.amount_minor / 100).toFixed(2)} ${String(price.currency).toUpperCase()}) saved to world-commerce-${access.world}.`,
+      )
+    },
+  )
 }
 
 /** A zod shape from a validated manifest's fields. */
@@ -11014,4 +11100,5 @@ export const TOOL_NAMES = [
   'world_orders_list',
   'world_purchases_search',
   'world_commerce_grants',
+  'world_products_sync_stripe',
 ]

@@ -184,6 +184,42 @@ function appendQueryParam(urlStr, key, val) {
   return u.toString()
 }
 
+export const WORLD_COMMERCE_ORIGINS = {
+  'sodesign.no': 'https://commerce.sodesign.no',
+}
+
+export async function fulfillWorldCommerce(env, { worldId, email, sku, provider, providerRef, amountMinor, currency = 'nok' }, deps = {}) {
+  const world = normWorld(worldId)
+  const origin = WORLD_COMMERCE_ORIGINS[world]
+  if (!origin) return { skipped: true, reason: `no commerce worker for ${world || '(none)'}` }
+  const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+  if (!key) return { skipped: true, reason: 'COMMERCE_SERVICE_KEY not configured' }
+  if (!email || !sku || !provider || !providerRef) {
+    return { skipped: true, reason: 'missing email, sku, provider, or providerRef' }
+  }
+  const fetchFn = deps.fetch || fetch
+  const res = await fetchFn(`${origin}/internal/fulfill`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Commerce-Service-Key': key,
+    },
+    body: JSON.stringify({
+      email: String(email).trim().toLowerCase(),
+      sku: String(sku).trim(),
+      provider: String(provider).trim().toLowerCase(),
+      provider_ref: String(providerRef).trim(),
+      amount_minor: Number.isInteger(Number(amountMinor)) ? Number(amountMinor) : null,
+      currency: String(currency || 'nok').trim().toLowerCase(),
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || data?.success === false) {
+    throw new VippsError(data?.error || `Commerce fulfill failed (HTTP ${res.status})`, res.status || 502, 'commerce_fulfill_failed')
+  }
+  return { fulfilled: true, world, ...(data.fulfilled || {}) }
+}
+
 export async function createStripeCheckoutSession(env, input, deps = {}) {
   const priceId = String(input?.priceId || '').trim()
   if (!priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId)) {
@@ -195,6 +231,8 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
   const baseBack = safeBackUrl(input?.backUrl) || `https://${worldId}/`
   const successUrl = appendQueryParam(baseBack, 'stripe', 'success') + '&session_id={CHECKOUT_SESSION_ID}'
   const cancelUrl = appendQueryParam(baseBack, 'stripe', 'cancelled')
+  const sku = String(input?.sku || '').trim()
+  const priceLabel = String(input?.priceLabel || '').trim()
   const session = await stripeRequest(
     conn.secretKey,
     'POST',
@@ -205,6 +243,9 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
       'line_items[0][quantity]': 1,
       success_url: successUrl,
       cancel_url: cancelUrl,
+      'metadata[world_id]': conn.worldId,
+      ...(sku ? { 'metadata[sku]': sku } : {}),
+      ...(priceLabel ? { 'metadata[price_label]': priceLabel } : {}),
       ...(input?.customerEmail ? { customer_email: String(input.customerEmail).trim() } : {}),
     },
     deps,
@@ -214,6 +255,61 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
     url: session.url,
     mode: conn.mode,
     worldId: conn.worldId,
+    sku: sku || null,
+  }
+}
+
+export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
+  const sessionId = String(input?.sessionId || '').trim()
+  if (!sessionId || !/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
+    throw new VippsError('Valid Stripe sessionId (cs_…) is required.', 400, 'invalid_input')
+  }
+  const worldId = normWorld(input?.worldId)
+  if (!worldId) throw new VippsError('worldId is required.', 400, 'invalid_input')
+  const conn = await resolveStripeConnection(env, { worldId, mode: input?.mode })
+  const session = await stripeRequest(
+    conn.secretKey,
+    'GET',
+    `/checkout/sessions/${encodeURIComponent(sessionId)}`,
+    { 'expand[0]': 'line_items.data.price.product' },
+    deps,
+  )
+  const paid = session.payment_status === 'paid'
+  const email = session.customer_details?.email || session.customer_email || null
+  const firstItem = session.line_items?.data?.[0]
+  const sku =
+    session.metadata?.sku ||
+    firstItem?.price?.metadata?.sku ||
+    firstItem?.price?.product?.metadata?.sku ||
+    null
+  let fulfillment = null
+  if (paid && email && sku) {
+    fulfillment = await fulfillWorldCommerce(
+      env,
+      {
+        worldId: session.metadata?.world_id || conn.worldId,
+        email,
+        sku,
+        provider: 'stripe',
+        providerRef: session.id,
+        amountMinor: session.amount_total ?? null,
+        currency: session.currency || 'nok',
+      },
+      deps,
+    )
+  }
+  return {
+    sessionId: session.id,
+    status: session.status || 'unknown',
+    paymentStatus: session.payment_status || 'unpaid',
+    paid,
+    email,
+    sku,
+    amountTotal: session.amount_total ?? null,
+    currency: session.currency ? String(session.currency).toUpperCase() : null,
+    mode: conn.mode,
+    worldId: conn.worldId,
+    fulfillment,
   }
 }
 

@@ -29,6 +29,8 @@ import {
   createStripeProduct,
   listStripeProducts,
   createStripeCheckoutSession,
+  verifyAndFulfillStripeSession,
+  fulfillWorldCommerce,
   listStripePayments,
 } from './stripe.js'
 
@@ -201,6 +203,25 @@ export default {
         const rawBody = await request.text()
         const res = await handleWebhook(env, request, rawBody)
         console.log(JSON.stringify({ event: 'vipps_webhook', reference: res.reference, name: res.eventName, state: res.state }))
+        if ((res.state === 'AUTHORIZED' || res.state === 'CAPTURED') && res.reference) {
+          try {
+            const meta = await getStoredPaymentMeta(env, res.reference).catch(() => null)
+            if (meta?.worldId && meta?.sku && meta?.buyerEmail) {
+              const f = await fulfillWorldCommerce(env, {
+                worldId: meta.worldId,
+                email: meta.buyerEmail,
+                sku: meta.sku,
+                provider: 'vipps',
+                providerRef: res.reference,
+                amountMinor: meta.amountMinor ?? null,
+                currency: meta.currency || 'nok',
+              })
+              console.log(JSON.stringify({ event: 'vipps_commerce_fulfill', reference: res.reference, ...f }))
+            }
+          } catch (err) {
+            console.error(JSON.stringify({ event: 'vipps_commerce_fulfill_error', reference: res.reference, error: err?.message }))
+          }
+        }
         return json(res)
       }
 
@@ -281,8 +302,15 @@ export default {
         const body = await request.json().catch(() => ({}))
         const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || ''
         const session = await createStripeCheckoutSession(env, { ...body, backUrl })
-        console.log(JSON.stringify({ event: 'stripe_checkout_created', sessionId: session.sessionId, worldId: session.worldId, mode: session.mode }))
+        console.log(JSON.stringify({ event: 'stripe_checkout_created', sessionId: session.sessionId, worldId: session.worldId, mode: session.mode, sku: session.sku }))
         return json({ ok: true, ...session }, 201)
+      }
+
+      if (path === '/vipps/stripe/verify' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}))
+        const result = await verifyAndFulfillStripeSession(env, body)
+        console.log(JSON.stringify({ event: 'stripe_session_verified', sessionId: result.sessionId, paid: result.paid, sku: result.sku, fulfilled: Boolean(result.fulfillment?.fulfilled) }))
+        return json({ ok: true, ...result })
       }
 
       if (path === '/vipps/stripe/payments' && request.method === 'GET') {
