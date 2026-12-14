@@ -22,6 +22,7 @@
 //   POST /internal/fulfill
 
 import { ADMIN_HTML } from './admin-ui.js';
+import { renderStorefrontHtml } from './storefront-ui.js';
 
 export const SKU_TYPES = ['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA'];
 export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
@@ -776,6 +777,27 @@ export default {
       // Internal fulfillment
       if (path === '/internal/fulfill' && method === 'POST') {
         return handleInternalFulfill(request, env);
+      }
+
+      // Public Storefront UI (served at / and /p/:sku)
+      if (path === '/' && method === 'GET') {
+        return new Response(renderStorefrontHtml(null), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+          },
+        });
+      }
+      const storefrontProdMatch = /^\/p\/([^/]+)$/.exec(path);
+      if (storefrontProdMatch && method === 'GET') {
+        return new Response(renderStorefrontHtml(decodeURIComponent(storefrontProdMatch[1])), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+          },
+        });
       }
 
       // Owner Admin UI (served at /admin)

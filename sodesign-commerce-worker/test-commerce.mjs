@@ -107,6 +107,18 @@ const env = makeEnv(db);
   const html = await adminRes.text();
   assert.match(html, /<vegvisr-auth require-auth/);
   assert.match(html, /Butikk Admin/);
+
+  const storeRes = await worker.fetch(new Request('https://commerce.sodesign.no/'), env);
+  assert.equal(storeRes.status, 200);
+  assert.match(storeRes.headers.get('Content-Type') || '', /text\/html/);
+  const storeHtml = await storeRes.text();
+  assert.match(storeHtml, /Nettbutikk – Stine Oksvold Design/);
+  assert.match(storeHtml, /\/public\/catalog/);
+
+  const detailRes = await worker.fetch(new Request('https://commerce.sodesign.no/p/SOD-OPP-0001'), env);
+  assert.equal(detailRes.status, 200);
+  const detailHtml = await detailRes.text();
+  assert.match(detailHtml, /"SOD-OPP-0001"/);
 }
 
 // 2. Auth checks on /admin/*
