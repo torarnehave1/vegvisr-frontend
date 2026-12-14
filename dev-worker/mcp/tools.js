@@ -10528,7 +10528,8 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
         name: z.string().min(1).max(200).optional().describe('Product display name (required when creating a new SKU).'),
         family: z.string().max(120).nullable().optional().describe('Product family name.'),
-        graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr graph ID.'),
+        graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr paid deliverable graph ID (unlocked on Min side).'),
+        sales_graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr public sales presentation graph ID (images + description shown in webstore).'),
         status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
         isbn: z.string().max(64).nullable().optional().describe('Optional ISBN.'),
         stripe_product_id: z.string().max(120).nullable().optional().describe('Linked Stripe product ID (prod_...).'),
@@ -10564,7 +10565,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         })
       } else if (existing.ok) {
         const patch = {}
-        for (const k of ['name', 'family', 'graph_id', 'status', 'isbn', 'stripe_product_id', 'legacy_ids']) {
+        for (const k of ['name', 'family', 'graph_id', 'sales_graph_id', 'status', 'isbn', 'stripe_product_id', 'legacy_ids']) {
           if (args[k] !== undefined) patch[k] = args[k]
         }
         if (Object.keys(patch).length > 0) {

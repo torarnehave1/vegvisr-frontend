@@ -7,7 +7,7 @@ function createD1Mock() {
   sqlite.exec(`
     CREATE TABLE products (
       sku TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, family TEXT, graph_id TEXT,
-      status TEXT NOT NULL DEFAULT 'draft', isbn TEXT, stripe_product_id TEXT, legacy_ids TEXT,
+      sales_graph_id TEXT, status TEXT NOT NULL DEFAULT 'draft', isbn TEXT, stripe_product_id TEXT, legacy_ids TEXT,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     CREATE TABLE product_prices (
@@ -189,11 +189,12 @@ const svcHeaders = {
   const patched = await call(env, '/admin/products/SOD-OPP-0001', {
     method: 'PATCH',
     headers: svcHeaders,
-    body: JSON.stringify({ status: 'active', stripe_product_id: 'prod_VoI9RLhasN8aFO' }),
+    body: JSON.stringify({ status: 'active', stripe_product_id: 'prod_VoI9RLhasN8aFO', sales_graph_id: 'g-sales-1' }),
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.product.status, 'active');
   assert.equal(patched.body.product.stripe_product_id, 'prod_VoI9RLhasN8aFO');
+  assert.equal(patched.body.product.sales_graph_id, 'g-sales-1');
 
   const putPrice = await call(env, '/admin/products/SOD-OPP-0001/prices/Kampanje', {
     method: 'PUT',

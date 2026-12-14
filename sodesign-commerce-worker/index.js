@@ -174,6 +174,86 @@ async function loadPricesForSkus(db, skus, activeOnly = false) {
   return res.results || [];
 }
 
+function extractImageUrlsFromText(text) {
+  const urls = [];
+  const mdRe = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+  let m;
+  while ((m = mdRe.exec(String(text || ''))) !== null) urls.push(m[1]);
+  return urls;
+}
+
+function stripMarkdownToExcerpt(text, maxLen = 170) {
+  const plain = String(text || '')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[#>*_`~|-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return null;
+  return plain.length > maxLen ? plain.slice(0, maxLen - 1).trimEnd() + '…' : plain;
+}
+
+export function extractSalesContent(graphRow) {
+  if (!graphRow) return null;
+  const parsed = parseJsonSafe(graphRow.data) || {};
+  const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+  const images = [];
+  const seenImg = new Set();
+  const addImg = (u) => {
+    const clean = String(u || '').trim();
+    if (/^https?:\/\//i.test(clean) && !seenImg.has(clean)) {
+      seenImg.add(clean);
+      images.push(clean);
+    }
+  };
+  const sections = [];
+  for (const n of nodes) {
+    if (!n || n.visible === false) continue;
+    const t = String(n.type || 'fulltext').toLowerCase();
+    if (['image', 'markdown-image', 'portfolio-image'].includes(t)) {
+      if (n.path) addImg(n.path);
+      for (const u of extractImageUrlsFromText(n.info)) addImg(u);
+      continue;
+    }
+    if (['fulltext', 'info'].includes(t) && n.info) {
+      for (const u of extractImageUrlsFromText(n.info)) addImg(u);
+      sections.push({
+        id: n.id || null,
+        label: n.label || '',
+        info: String(n.info),
+      });
+    }
+  }
+  const excerpt = sections.length
+    ? stripMarkdownToExcerpt(sections[0].info)
+    : stripMarkdownToExcerpt(graphRow.description);
+  return {
+    sales_graph_title: graphRow.title || null,
+    cover_image: images[0] || null,
+    images,
+    excerpt,
+    sections,
+  };
+}
+
+async function loadSalesGraphsMap(graphsDb, graphIds) {
+  const map = new Map();
+  if (!graphsDb) return map;
+  const ids = [...new Set(graphIds.filter(Boolean))];
+  if (!ids.length) return map;
+  const placeholders = ids.map(() => '?').join(', ');
+  try {
+    const res = await graphsDb
+      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .all();
+    for (const row of res.results || []) {
+      map.set(row.id, extractSalesContent(row));
+    }
+  } catch (_) {}
+  return map;
+}
+
 // ---- Public handlers -----------------------------------------------------------------------------
 
 async function handlePublicCatalog(url, env) {
@@ -200,15 +280,25 @@ async function handlePublicCatalog(url, env) {
 
   const rows = (
     await env.DB.prepare(
-      `SELECT sku, type, name, family, graph_id, status, isbn, stripe_product_id, updated_at
+      `SELECT sku, type, name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, updated_at
        FROM products WHERE ${where.join(' AND ')} ORDER BY sku ASC`
     )
       .bind(...params)
       .all()
   ).results || [];
 
-  const prices = await loadPricesForSkus(env.DB, rows.map((r) => r.sku), true);
-  const items = attachPrices(rows, prices).map(({ legacy_ids, ...pub }) => pub);
+  const [prices, salesMap] = await Promise.all([
+    loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
+    loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id)),
+  ]);
+  const items = attachPrices(rows, prices).map(({ legacy_ids, ...pub }) => {
+    const sc = pub.sales_graph_id ? salesMap.get(pub.sales_graph_id) : null;
+    return {
+      ...pub,
+      cover_image: sc?.cover_image || null,
+      excerpt: sc?.excerpt || null,
+    };
+  });
 
   return jsonResponse(
     { success: true, world: env.WORLD_DOMAIN || 'sodesign.no', count: items.length, products: items },
@@ -222,16 +312,24 @@ async function handlePublicProduct(sku, env) {
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const row = await env.DB.prepare(
-    `SELECT sku, type, name, family, graph_id, status, isbn, stripe_product_id, updated_at
+    `SELECT sku, type, name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, updated_at
      FROM products WHERE sku = ? AND status = 'active' LIMIT 1`
   )
     .bind(parsed.sku)
     .first();
 
   if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
-  const prices = await loadPricesForSkus(env.DB, [row.sku], true);
+  const [prices, salesMap] = await Promise.all([
+    loadPricesForSkus(env.DB, [row.sku], true),
+    loadSalesGraphsMap(env.GRAPHS_DB, [row.sales_graph_id]),
+  ]);
   const [item] = attachPrices([row], prices);
   delete item.legacy_ids;
+  const sc = item.sales_graph_id ? salesMap.get(item.sales_graph_id) : null;
+  item.cover_image = sc?.cover_image || null;
+  item.images = sc?.images || [];
+  item.excerpt = sc?.excerpt || null;
+  item.sections = sc?.sections || [];
 
   return jsonResponse({ success: true, product: item }, 200, { 'Cache-Control': 'public, max-age=60' });
 }
@@ -268,7 +366,7 @@ async function handleAdminListProducts(url, env) {
 
   const rows = (
     await env.DB.prepare(
-      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.status, p.isbn,
+      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id, p.status, p.isbn,
               p.stripe_product_id, p.legacy_ids, p.created_at, p.updated_at,
               (SELECT COUNT(*) FROM purchases pu WHERE pu.sku = p.sku) AS purchase_count
        FROM products p
@@ -334,8 +432,8 @@ async function handleAdminCreateProduct(request, env) {
     : null;
 
   await env.DB.prepare(
-    `INSERT INTO products (sku, type, name, family, graph_id, status, isbn, stripe_product_id, legacy_ids, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO products (sku, type, name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, legacy_ids, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       parsed.sku,
@@ -343,6 +441,7 @@ async function handleAdminCreateProduct(request, env) {
       name,
       d.family ? String(d.family).trim() : null,
       d.graph_id ? String(d.graph_id).trim() : null,
+      d.sales_graph_id ? String(d.sales_graph_id).trim() : null,
       status,
       d.isbn ? String(d.isbn).trim() : null,
       d.stripe_product_id ? String(d.stripe_product_id).trim() : null,
@@ -419,7 +518,7 @@ async function handleAdminUpdateProduct(sku, request, env) {
     sets.push('status = ?');
     params.push(status);
   }
-  for (const field of ['family', 'graph_id', 'isbn', 'stripe_product_id']) {
+  for (const field of ['family', 'graph_id', 'sales_graph_id', 'isbn', 'stripe_product_id']) {
     if (field in d) {
       sets.push(`${field} = ?`);
       params.push(d[field] === null || d[field] === '' ? null : String(d[field]).trim());
@@ -958,6 +1057,15 @@ export default {
         }
         if (path === '/admin/memberships' && method === 'GET') {
           return handleAdminListMemberships(url, env);
+        }
+        if (path === '/admin/graphs' && method === 'GET') {
+          if (!env.GRAPHS_DB) return jsonResponse({ success: true, count: 0, graphs: [] });
+          const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+          const res = q
+            ? await env.GRAPHS_DB.prepare('SELECT id, title, updated_at FROM knowledge_graphs WHERE LOWER(title) LIKE ? OR LOWER(id) LIKE ? ORDER BY updated_at DESC LIMIT 100').bind(`%${q}%`, `%${q}%`).all()
+            : await env.GRAPHS_DB.prepare('SELECT id, title, updated_at FROM knowledge_graphs ORDER BY updated_at DESC LIMIT 200').all();
+          const graphs = res.results || [];
+          return jsonResponse({ success: true, count: graphs.length, graphs });
         }
       }
 

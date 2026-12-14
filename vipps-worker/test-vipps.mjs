@@ -308,6 +308,20 @@ assert.equal(spList.products.length, 1)
 assert.equal(spList.products[0].sku, 'SOD-HEF-0006')
 const sc = await createStripeCheckoutSession(env, { priceId: 'price_sd1', sku: 'SOD-HEF-0006', worldId: 'sodesign.no', backUrl: 'https://vipps-test.sodesign.no/lp2' }, { fetch: stripeApiFetch })
 assert.equal(sc.url, 'https://checkout.stripe.com/c/pay/cs_test_123')
+const scMulti = await createStripeCheckoutSession(env, {
+  worldId: 'sodesign.no',
+  backUrl: 'https://vipps-test.sodesign.no/lp2',
+  items: [
+    { priceId: 'price_sd1', sku: 'SOD-HEF-0006', quantity: 1 },
+    { priceId: 'price_sd2', sku: 'SOD-OPP-0001', quantity: 1 },
+  ],
+}, { fetch: async (u, init) => {
+  assert.match(String(init.body), /line_items%5B0%5D%5Bprice%5D=price_sd1/)
+  assert.match(String(init.body), /line_items%5B1%5D%5Bprice%5D=price_sd2/)
+  assert.match(String(init.body), /metadata%5Bskus%5D=SOD-HEF-0006%2CSOD-OPP-0001/)
+  return new Response(JSON.stringify({ id: 'cs_multi_1', url: 'https://checkout.stripe.com/c/pay/cs_multi_1' }), { status: 200 })
+} })
+assert.deepEqual(scMulti.skus, ['SOD-HEF-0006', 'SOD-OPP-0001'])
 const sv = await verifyAndFulfillStripeSession({ ...env, COMMERCE_SERVICE_KEY: 'svc-test-key' }, { sessionId: 'cs_test_123', worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(sv.paid, true)
 assert.equal(sv.sku, 'SOD-HEF-0006')

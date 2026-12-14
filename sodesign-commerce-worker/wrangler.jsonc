@@ -19,6 +19,11 @@
       "binding": "DB",
       "database_name": "world-commerce-sodesign",
       "database_id": "fb7cba57-4c92-4024-bfc6-8f22092c8541"
+    },
+    {
+      "binding": "GRAPHS_DB",
+      "database_name": "world-graphs-sodesign",
+      "database_id": "c5da7734-3263-4fff-8bfc-047a6396f296"
     }
   ],
   "vars": {

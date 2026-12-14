@@ -1,8 +1,10 @@
 // Responsive live storefront for sodesign-commerce-worker
 // Served at GET / (catalog) and GET /p/:sku (product detail).
-// Reads GET /public/catalog and GET /public/products/:sku, starts Stripe Checkout via
-// POST https://api.vegvisr.org/vipps/stripe/checkout, and verifies/fulfills returns via
-// POST https://api.vegvisr.org/vipps/stripe/verify.
+// Features:
+//   - Live catalog & product pages enriched with cover image, gallery, and markdown content from
+//     world-graphs-sodesign (products.sales_graph_id) — editable in Vegvisr Editor & via MCP.
+//   - Persistent shopping cart (Handlekurv) in localStorage with multi-item Stripe Checkout.
+//   - Automatic return verification (?stripe=success&session_id=...) fulfilling all purchased SKUs.
 
 export function renderStorefrontHtml(initialSku = null) {
   const safeInitialSku = initialSku ? JSON.stringify(String(initialSku)) : 'null';
@@ -20,6 +22,8 @@ export function renderStorefrontHtml(initialSku = null) {
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Alegreya:ital,wght@0,500;0,700;1,400&family=Alegreya+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
 <style>
   :root {
     --bg: #fbf7f5;
@@ -76,13 +80,34 @@ export function renderStorefrontHtml(initialSku = null) {
   }
   .brand:hover { text-decoration: none; }
   .brand img { width: 38px; height: 38px; border-radius: 8px; }
-  .nav-links { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 15px; font-weight: 500; }
+  .nav-links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 15px; font-weight: 500; }
   .nav-links a { color: var(--ink); }
   .nav-links a.cta {
     background: var(--accent-soft);
     color: var(--accent-dark);
     padding: 6px 14px;
     border-radius: 999px;
+    font-weight: 700;
+  }
+  .cart-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font: 700 14px/1 'Alegreya Sans', sans-serif;
+    cursor: pointer;
+  }
+  .cart-btn:hover { background: var(--accent-dark); }
+  .cart-badge {
+    background: #fff;
+    color: var(--accent-dark);
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 12px;
     font-weight: 700;
   }
 
@@ -148,21 +173,40 @@ export function renderStorefrontHtml(initialSku = null) {
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
-    gap: 16px;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 18px;
   }
   .card {
     background: var(--card);
     border: 1px solid var(--line);
     border-radius: var(--radius);
-    padding: 18px;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 12px;
     transition: transform .12s ease, box-shadow .12s ease;
   }
   .card:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(43,52,69,.07); }
+  .card-img {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+    display: block;
+    background: #f3eae6;
+  }
+  .card-img-placeholder {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    background: linear-gradient(135deg, #f7e8ef 0%, #f3eae6 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    font-family: 'Alegreya', serif;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .card-body { padding: 16px; display: flex; flex-direction: column; flex: 1; justify-content: space-between; gap: 10px; }
   .card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .type-tag {
     font-size: 11px;
@@ -176,38 +220,63 @@ export function renderStorefrontHtml(initialSku = null) {
   }
   .sku { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
   .card h2 { font-family: 'Alegreya', Georgia, serif; font-size: 21px; line-height: 1.2; margin: 6px 0 4px; }
-  .family { font-size: 13.5px; color: var(--muted); margin: 0; }
-  .card-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid #f3ece8; }
+  .excerpt { font-size: 14px; color: var(--muted); margin: 4px 0 0; }
+  .card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid #f3ece8; flex-wrap: wrap; }
   .price { font-family: 'Alegreya', Georgia, serif; font-size: 20px; font-weight: 700; }
 
   .btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 6px;
     border: 1px solid var(--line);
     background: #fff;
     color: var(--ink);
-    padding: 10px 18px;
+    padding: 9px 15px;
     border-radius: 999px;
-    font: 700 15px/1 'Alegreya Sans', sans-serif;
+    font: 700 14px/1 'Alegreya Sans', sans-serif;
     cursor: pointer;
     text-decoration: none;
   }
   .btn:hover { background: #f8fafc; text-decoration: none; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn.primary:hover { background: var(--accent-dark); }
+  .btn.sm { padding: 7px 12px; font-size: 13px; }
   .btn:disabled { opacity: .55; cursor: not-allowed; }
 
   /* Product detail */
+  .detail-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+  }
+  @media (max-width: 820px) { .detail-layout { grid-template-columns: 1fr; } }
   .detail-card {
     background: #fff;
     border: 1px solid var(--line);
     border-radius: 18px;
     padding: 24px;
-    max-width: 720px;
   }
-  .price-options { display: flex; flex-direction: column; gap: 8px; margin: 18px 0; }
+  .hero-img {
+    width: 100%;
+    border-radius: 14px;
+    object-fit: cover;
+    max-height: 520px;
+    display: block;
+    background: #f3eae6;
+  }
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .thumbs img {
+    width: 72px;
+    height: 72px;
+    object-fit: cover;
+    border-radius: 8px;
+    border: 2px solid transparent;
+    cursor: pointer;
+  }
+  .thumbs img.active { border-color: var(--accent); }
+  .price-options { display: flex; flex-direction: column; gap: 8px; margin: 16px 0; }
   .price-opt {
     display: flex;
     align-items: center;
@@ -219,7 +288,53 @@ export function renderStorefrontHtml(initialSku = null) {
     cursor: pointer;
   }
   .price-opt.selected { border-color: var(--accent); background: var(--accent-soft); }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  .md-content { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+  .md-content h2, .md-content h3 { font-family: 'Alegreya', serif; margin: 16px 0 8px; }
+  .md-content img { max-width: 100%; border-radius: 10px; }
+
+  /* Cart Drawer */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, .48);
+    z-index: 60;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .drawer {
+    background: #fff;
+    width: min(420px, 100vw);
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    box-shadow: -8px 0 32px rgba(0,0,0,.18);
+  }
+  .drawer-head {
+    padding: 16px 18px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .drawer-head h2 { font-family: 'Alegreya', serif; margin: 0; font-size: 22px; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px; }
+  .cart-item {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    padding: 10px 0;
+    border-bottom: 1px solid #f3ece8;
+  }
+  .cart-item img { width: 52px; height: 52px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #f3eae6; }
+  .cart-item-info { flex: 1; min-width: 0; }
+  .cart-item-info strong { display: block; }
+  .drawer-foot {
+    padding: 16px 18px;
+    border-top: 1px solid var(--line);
+    background: #fdfbfa;
+  }
+  .total-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; font-size: 18px; font-weight: 700; }
 
   footer {
     border-top: 1px solid var(--line);
@@ -241,6 +356,7 @@ export function renderStorefrontHtml(initialSku = null) {
       <a href="/">Nettbutikk</a>
       <a class="cta" href="https://minside.sodesign.no/">Min side</a>
       <a href="/admin" style="color:var(--muted);font-size:13.5px">Admin</a>
+      <button id="open-cart-btn" class="cart-btn" type="button">Handlekurv <span id="cart-count" class="cart-badge">0</span></button>
     </div>
   </nav>
 </header>
@@ -275,9 +391,28 @@ export function renderStorefrontHtml(initialSku = null) {
   <!-- PRODUCT DETAIL VIEW -->
   <section id="view-detail" class="hidden">
     <p style="margin:0 0 14px"><a href="/">← Tilbake til nettbutikken</a></p>
-    <div id="detail-root" class="detail-card">Laster produkt…</div>
+    <div id="detail-root">Laster produkt…</div>
   </section>
 </main>
+
+<!-- CART DRAWER -->
+<div id="cart-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Handlekurv">
+  <div class="drawer">
+    <div class="drawer-head">
+      <h2>Handlekurv</h2>
+      <button id="close-cart-btn" class="btn sm" type="button">Lukk</button>
+    </div>
+    <div id="cart-items" class="drawer-body"></div>
+    <div class="drawer-foot">
+      <div class="total-row">
+        <span>Totalt</span>
+        <span id="cart-total">0 kr</span>
+      </div>
+      <p id="cart-err" style="color:#b91c1c;font-size:13.5px;margin:0 0 8px" class="hidden"></p>
+      <button id="cart-checkout-btn" class="btn primary" style="width:100%" type="button">Gå til betaling (Stripe)</button>
+    </div>
+  </div>
+</div>
 
 <footer>
   Stine Oksvold Design · Spørsmål? <a href="mailto:post@sodesign.no">post@sodesign.no</a>
@@ -288,6 +423,7 @@ export function renderStorefrontHtml(initialSku = null) {
   var INITIAL_SKU = ${safeInitialSku};
   var VIPPS_API = 'https://api.vegvisr.org/vipps';
   var WORLD = 'sodesign.no';
+  var CART_KEY = 'sodesign_cart_v1';
   var TYPE_LABELS = { OPP: 'Oppskrift', HEF: 'Hefte', KUR: 'Kurs', SAM: 'Samstrikk', MED: 'Medlemskap', GRA: 'Gratis' };
   var BILLING_LABELS = { once: 'engangskjøp', monthly: 'per mnd', halfyear: 'per halvår', yearly: 'per år' };
 
@@ -297,6 +433,13 @@ export function renderStorefrontHtml(initialSku = null) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
       return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
     });
+  }
+
+  function renderMd(md) {
+    if (window.marked && window.DOMPurify) {
+      return DOMPurify.sanitize(marked.parse(String(md || '')));
+    }
+    return '<p>' + esc(md) + '</p>';
   }
 
   function fmtPrice(pr) {
@@ -313,12 +456,100 @@ export function renderStorefrontHtml(initialSku = null) {
     el.innerHTML = html;
   }
 
+  // ---- Cart helpers ----
+  function readCart() {
+    try { return JSON.parse(localStorage.getItem(CART_KEY) || '[]'); } catch (_) { return []; }
+  }
+  function saveCart(items) {
+    localStorage.setItem(CART_KEY, JSON.stringify(items));
+    renderCart();
+  }
+  function addToCart(item) {
+    var items = readCart();
+    var exists = items.some(function (x) { return x.sku === item.sku && x.priceLabel === item.priceLabel; });
+    if (!exists) items.push(item);
+    saveCart(items);
+    openCart();
+  }
+  function removeFromCart(idx) {
+    var items = readCart();
+    items.splice(idx, 1);
+    saveCart(items);
+  }
+  function openCart() { document.getElementById('cart-drawer').classList.remove('hidden'); renderCart(); }
+  function closeCart() { document.getElementById('cart-drawer').classList.add('hidden'); }
+
+  function renderCart() {
+    var items = readCart();
+    document.getElementById('cart-count').textContent = String(items.length);
+    var body = document.getElementById('cart-items');
+    var totalMinor = items.reduce(function (acc, it) { return acc + (Number(it.amount_minor) || 0); }, 0);
+    document.getElementById('cart-total').textContent = (totalMinor / 100).toFixed(0) + ' kr';
+    var checkoutBtn = document.getElementById('cart-checkout-btn');
+    checkoutBtn.disabled = items.length === 0;
+    if (!items.length) {
+      body.innerHTML = '<p class="lead">Handlekurven er tom.</p>';
+      return;
+    }
+    body.innerHTML = items.map(function (it, idx) {
+      return '<div class="cart-item">' +
+        (it.cover_image ? '<img src="' + esc(it.cover_image) + '" alt="">' : '') +
+        '<div class="cart-item-info">' +
+          '<strong>' + esc(it.name) + '</strong>' +
+          '<span class="sku">' + esc(it.sku) + ' · ' + esc(it.priceLabel) + '</span>' +
+          '<div style="font-weight:700;margin-top:2px">' + ((it.amount_minor || 0) / 100).toFixed(0) + ' kr</div>' +
+        '</div>' +
+        '<button class="btn sm" data-rm-cart="' + idx + '" type="button">Fjern</button>' +
+      '</div>';
+    }).join('');
+    body.querySelectorAll('[data-rm-cart]').forEach(function (b) {
+      b.addEventListener('click', function () { removeFromCart(Number(b.getAttribute('data-rm-cart'))); });
+    });
+  }
+
+  async function checkoutCart() {
+    var items = readCart();
+    if (!items.length) return;
+    var errEl = document.getElementById('cart-err');
+    errEl.classList.add('hidden');
+    var missing = items.filter(function (it) { return !it.stripe_price_id; });
+    if (missing.length) {
+      errEl.textContent = 'Mangler Stripe-kobling på: ' + missing.map(function (m) { return m.sku; }).join(', ');
+      errEl.classList.remove('hidden');
+      return;
+    }
+    var btn = document.getElementById('cart-checkout-btn');
+    btn.disabled = true;
+    btn.textContent = 'Starter betaling…';
+    try {
+      var res = await fetch(VIPPS_API + '/stripe/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          worldId: WORLD,
+          backUrl: location.origin + '/',
+          items: items.map(function (it) {
+            return { priceId: it.stripe_price_id, sku: it.sku, priceLabel: it.priceLabel, quantity: 1 };
+          })
+        })
+      });
+      var out = await res.json().catch(function () { return {}; });
+      if (!res.ok || !out.url) throw new Error(out.error || 'Kunne ikke starte Stripe Checkout');
+      location.href = out.url;
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = 'Gå til betaling (Stripe)';
+    }
+  }
+
   async function checkStripeReturn() {
     var sp = new URLSearchParams(location.search);
     var st = sp.get('stripe');
     var sessionId = sp.get('session_id');
     if (st === 'cancelled') {
-      showBanner('Betalingen ble avbrutt. Du kan prøve igjen når du vil.', 'warn');
+      showBanner('Betalingen ble avbrutt. Varene ligger fortsatt i handlekurven.', 'warn');
       return;
     }
     if (st === 'success' && sessionId) {
@@ -331,9 +562,11 @@ export function renderStorefrontHtml(initialSku = null) {
         });
         var d = await r.json().catch(function () { return {}; });
         if (r.ok && d.paid) {
+          saveCart([]);
+          var skuList = (d.skus && d.skus.length ? d.skus : (d.sku ? [d.sku] : [])).join(', ');
           showBanner(
             '<strong>Takk for kjøpet!</strong> Betaling bekreftet' +
-            (d.sku ? ' for <span class="sku">' + esc(d.sku) + '</span>' : '') +
+            (skuList ? ' for <span class="sku">' + esc(skuList) + '</span>' : '') +
             (d.email ? ' (' + esc(d.email) + ')' : '') +
             '. <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:6px">Gå til Min side →</a>',
             'ok'
@@ -364,20 +597,47 @@ export function renderStorefrontHtml(initialSku = null) {
           '</div>';
         return;
       }
-      grid.innerHTML = state.products.map(function (p) {
+      grid.innerHTML = state.products.map(function (p, idx) {
         var firstPrice = (p.prices || [])[0];
+        var canCart = firstPrice && firstPrice.amount_minor > 0 && firstPrice.stripe_price_id;
         return '<article class="card">' +
-          '<div>' +
-            '<div class="card-top"><span class="type-tag">' + esc(TYPE_LABELS[p.type] || p.type) + '</span><span class="sku">' + esc(p.sku) + '</span></div>' +
-            '<h2><a href="/p/' + encodeURIComponent(p.sku) + '" style="color:var(--ink)">' + esc(p.name) + '</a></h2>' +
-            (p.family ? '<p class="family">' + esc(p.family) + '</p>' : '') +
-          '</div>' +
-          '<div class="card-foot">' +
-            '<span class="price">' + esc(fmtPrice(firstPrice)) + '</span>' +
-            '<a class="btn primary" href="/p/' + encodeURIComponent(p.sku) + '">Se produkt</a>' +
+          '<a href="/p/' + encodeURIComponent(p.sku) + '">' +
+            (p.cover_image
+              ? '<img class="card-img" src="' + esc(p.cover_image) + '" alt="' + esc(p.name) + '" loading="lazy">'
+              : '<div class="card-img-placeholder">' + esc(p.name) + '</div>') +
+          '</a>' +
+          '<div class="card-body">' +
+            '<div>' +
+              '<div class="card-top"><span class="type-tag">' + esc(TYPE_LABELS[p.type] || p.type) + '</span><span class="sku">' + esc(p.sku) + '</span></div>' +
+              '<h2><a href="/p/' + encodeURIComponent(p.sku) + '" style="color:var(--ink)">' + esc(p.name) + '</a></h2>' +
+              (p.excerpt ? '<p class="excerpt">' + esc(p.excerpt) + '</p>' : (p.family ? '<p class="excerpt">' + esc(p.family) + '</p>' : '')) +
+            '</div>' +
+            '<div class="card-foot">' +
+              '<span class="price">' + esc(fmtPrice(firstPrice)) + '</span>' +
+              '<div style="display:flex;gap:6px">' +
+                (canCart ? '<button class="btn primary sm" data-add-cart="' + idx + '" type="button">+ Kurv</button>' : '') +
+                '<a class="btn sm" href="/p/' + encodeURIComponent(p.sku) + '">Se</a>' +
+              '</div>' +
+            '</div>' +
           '</div>' +
         '</article>';
       }).join('');
+      grid.querySelectorAll('[data-add-cart]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var p = state.products[Number(btn.getAttribute('data-add-cart'))];
+          var pr = (p.prices || [])[0];
+          if (!pr) return;
+          addToCart({
+            sku: p.sku,
+            name: p.name,
+            priceLabel: pr.label,
+            amount_minor: pr.amount_minor,
+            currency: pr.currency,
+            stripe_price_id: pr.stripe_price_id,
+            cover_image: p.cover_image || null
+          });
+        });
+      });
     } catch (e) {
       grid.innerHTML = '<div class="notice warn">Kunne ikke laste katalogen: ' + esc(e.message) + '</div>';
     }
@@ -390,18 +650,32 @@ export function renderStorefrontHtml(initialSku = null) {
       var r = await fetch('/public/products/' + encodeURIComponent(sku));
       var d = await r.json();
       if (!r.ok || !d.product) {
-        root.innerHTML = '<h1>Produktet ble ikke funnet</h1><p class="lead">Varen <code>' + esc(sku) + '</code> er enten ikke aktivert for salg ennå eller finnes ikke.</p>';
+        root.innerHTML = '<div class="detail-card"><h1>Produktet ble ikke funnet</h1><p class="lead">Varen <code>' + esc(sku) + '</code> er enten ikke aktivert for salg ennå eller finnes ikke.</p></div>';
         return;
       }
       var p = d.product;
       var prices = p.prices || [];
+      var images = p.images || (p.cover_image ? [p.cover_image] : []);
+      var sections = p.sections || [];
       var selectedIdx = 0;
+      var activeImgIdx = 0;
 
       function render() {
         var sel = prices[selectedIdx] || null;
         var isFree = sel && sel.amount_minor === 0;
         var canStripe = sel && sel.stripe_price_id && !isFree;
-        root.innerHTML =
+        var mediaCol = images.length
+          ? '<div class="detail-card">' +
+              '<img id="hero-img" class="hero-img" src="' + esc(images[activeImgIdx]) + '" alt="' + esc(p.name) + '">' +
+              (images.length > 1
+                ? '<div class="thumbs">' + images.map(function (u, i) {
+                    return '<img src="' + esc(u) + '" data-thumb="' + i + '" class="' + (i === activeImgIdx ? 'active' : '') + '" alt="">';
+                  }).join('') + '</div>'
+                : '') +
+            '</div>'
+          : '<div class="detail-card"><div class="card-img-placeholder" style="border-radius:12px">' + esc(p.name) + '</div></div>';
+
+        var infoCol = '<div class="detail-card">' +
           '<div class="card-top"><span class="type-tag">' + esc(TYPE_LABELS[p.type] || p.type) + '</span><span class="sku">' + esc(p.sku) + '</span></div>' +
           '<h1 style="margin-top:8px">' + esc(p.name) + '</h1>' +
           (p.family ? '<p class="lead">Serie: ' + esc(p.family) + '</p>' : '') +
@@ -417,10 +691,26 @@ export function renderStorefrontHtml(initialSku = null) {
             (isFree
               ? '<a class="btn primary" href="https://minside.sodesign.no/">Gratis – åpne på Min side</a>'
               : canStripe
-                ? '<button id="btn-stripe" class="btn primary" type="button">Betal ' + esc(fmtPrice(sel)) + ' med kort (Stripe)</button>'
-                : '<button class="btn" type="button" disabled>Kortbetaling ikke koblet (mangler stripe_price_id)</button>') +
+                ? '<button id="btn-add-cart-detail" class="btn primary" type="button">Legg i handlekurv</button>' +
+                  '<button id="btn-stripe" class="btn" type="button">Kjøp nå (' + esc(fmtPrice(sel)) + ')</button>'
+                : '<button class="btn" type="button" disabled>Kortbetaling ikke koblet (synk til Stripe i /admin)</button>') +
           '</div>' +
-          '<p id="checkout-err" style="color:#b91c1c;margin-top:10px" class="hidden"></p>';
+          '<p id="checkout-err" style="color:#b91c1c;margin-top:10px" class="hidden"></p>' +
+          (sections.length
+            ? '<div class="md-content">' + sections.map(function (s) {
+                return (s.label ? '<h3>' + esc(s.label) + '</h3>' : '') + renderMd(s.info);
+              }).join('') + '</div>'
+            : '') +
+        '</div>';
+
+        root.innerHTML = '<div class="detail-layout">' + mediaCol + infoCol + '</div>';
+
+        root.querySelectorAll('[data-thumb]').forEach(function (im) {
+          im.addEventListener('click', function () {
+            activeImgIdx = Number(im.getAttribute('data-thumb'));
+            render();
+          });
+        });
 
         root.querySelectorAll('input[name="price"]').forEach(function (inp) {
           inp.addEventListener('change', function () {
@@ -428,6 +718,21 @@ export function renderStorefrontHtml(initialSku = null) {
             render();
           });
         });
+
+        var addBtn = document.getElementById('btn-add-cart-detail');
+        if (addBtn && sel) {
+          addBtn.addEventListener('click', function () {
+            addToCart({
+              sku: p.sku,
+              name: p.name,
+              priceLabel: sel.label,
+              amount_minor: sel.amount_minor,
+              currency: sel.currency,
+              stripe_price_id: sel.stripe_price_id,
+              cover_image: p.cover_image || null
+            });
+          });
+        }
 
         var btnStripe = document.getElementById('btn-stripe');
         if (btnStripe && sel) {
@@ -455,16 +760,21 @@ export function renderStorefrontHtml(initialSku = null) {
               errEl.textContent = e.message;
               errEl.classList.remove('hidden');
               btnStripe.disabled = false;
-              btnStripe.textContent = 'Betal ' + fmtPrice(sel) + ' med kort (Stripe)';
+              btnStripe.textContent = 'Kjøp nå (' + fmtPrice(sel) + ')';
             }
           });
         }
       }
       render();
     } catch (e) {
-      root.innerHTML = '<h1>Feil</h1><p>' + esc(e.message) + '</p>';
+      root.innerHTML = '<div class="detail-card"><h1>Feil</h1><p>' + esc(e.message) + '</p></div>';
     }
   }
+
+  document.getElementById('open-cart-btn').addEventListener('click', openCart);
+  document.getElementById('close-cart-btn').addEventListener('click', closeCart);
+  document.getElementById('cart-drawer').addEventListener('click', function (e) { if (e.target === this) closeCart(); });
+  document.getElementById('cart-checkout-btn').addEventListener('click', checkoutCart);
 
   document.getElementById('type-pills').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-type]');
@@ -484,6 +794,7 @@ export function renderStorefrontHtml(initialSku = null) {
     }, 200);
   });
 
+  renderCart();
   checkStripeReturn();
   if (INITIAL_SKU) loadDetail(INITIAL_SKU);
   else loadCatalog();

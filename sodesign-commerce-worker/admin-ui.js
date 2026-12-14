@@ -396,17 +396,24 @@ export const ADMIN_HTML = `<!doctype html>
     </div>
     <div class="grid2">
       <div class="field">
-        <label for="m-graph">Vegvisr graph_id</label>
-        <input id="m-graph" type="text" placeholder="UUID til produkt-/kursgraf" class="mono">
+        <label for="m-sales-graph">Salgsgraf (bilde + tekst i butikk) <a id="link-sales-graph" href="#" target="_blank" class="hidden" style="margin-left:6px;text-transform:none">Åpne i Editor ↗</a></label>
+        <input id="m-sales-graph" type="text" list="graphs-datalist" placeholder="Velg eller lim inn graph_id" class="mono">
       </div>
+      <div class="field">
+        <label for="m-graph">Leveransegraf (betalt innhold på Min side) <a id="link-deliv-graph" href="#" target="_blank" class="hidden" style="margin-left:6px;text-transform:none">Åpne i Editor ↗</a></label>
+        <input id="m-graph" type="text" list="graphs-datalist" placeholder="UUID til produkt-/kursgraf" class="mono">
+      </div>
+    </div>
+    <datalist id="graphs-datalist"></datalist>
+    <div class="grid2">
       <div class="field">
         <label for="m-stripe">Stripe product_id</label>
         <input id="m-stripe" type="text" placeholder="prod_…" class="mono">
       </div>
-    </div>
-    <div class="field">
-      <label for="m-isbn">ISBN (valgfritt)</label>
-      <input id="m-isbn" type="text" placeholder="">
+      <div class="field">
+        <label for="m-isbn">ISBN (valgfritt)</label>
+        <input id="m-isbn" type="text" placeholder="">
+      </div>
     </div>
 
     <div id="prices-section" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
@@ -544,7 +551,8 @@ export const ADMIN_HTML = `<!doctype html>
             (pr.active ? '' : ' <span class="muted">(inaktiv)</span>') + '</div>';
         }).join('') || '<span class="muted">Ingen pris</span>';
         var linksHtml =
-          '<div>Graf: ' + (p.graph_id ? '<span class="mono">' + esc(p.graph_id.slice(0, 8)) + '…</span>' : '<span class="muted">–</span>') + '</div>' +
+          '<div>Salg: ' + (p.sales_graph_id ? '<a class="mono" href="https://editor.sodesign.no/?graphId=' + encodeURIComponent(p.sales_graph_id) + '" target="_blank">' + esc(p.sales_graph_id.slice(0, 8)) + '…</a>' : '<span class="muted">–</span>') + '</div>' +
+          '<div>Leveranse: ' + (p.graph_id ? '<a class="mono" href="https://editor.sodesign.no/?graphId=' + encodeURIComponent(p.graph_id) + '" target="_blank">' + esc(p.graph_id.slice(0, 8)) + '…</a>' : '<span class="muted">–</span>') + '</div>' +
           '<div>Stripe: ' + (p.stripe_product_id ? '<span class="mono">' + esc(p.stripe_product_id) + '</span>' : '<span class="muted">–</span>') + '</div>';
         return '<tr>' +
           '<td class="mono"><strong>' + esc(p.sku) + '</strong></td>' +
@@ -592,6 +600,25 @@ export const ADMIN_HTML = `<!doctype html>
     });
   }
 
+  function syncEditorLinks() {
+    var sg = document.getElementById('m-sales-graph').value.trim();
+    var dg = document.getElementById('m-graph').value.trim();
+    var sl = document.getElementById('link-sales-graph');
+    var dl = document.getElementById('link-deliv-graph');
+    if (sg) { sl.href = 'https://editor.sodesign.no/?graphId=' + encodeURIComponent(sg); sl.classList.remove('hidden'); } else { sl.classList.add('hidden'); }
+    if (dg) { dl.href = 'https://editor.sodesign.no/?graphId=' + encodeURIComponent(dg); dl.classList.remove('hidden'); } else { dl.classList.add('hidden'); }
+  }
+
+  async function loadGraphsDatalist() {
+    try {
+      var res = await api('/admin/graphs');
+      var dl = document.getElementById('graphs-datalist');
+      dl.innerHTML = (res.graphs || []).map(function (g) {
+        return '<option value="' + esc(g.id) + '">' + esc(g.title) + '</option>';
+      }).join('');
+    } catch (_) {}
+  }
+
   function openNewModal() {
     state.editingSku = null;
     document.getElementById('modal-title').textContent = 'Nytt produkt';
@@ -601,9 +628,11 @@ export const ADMIN_HTML = `<!doctype html>
     document.getElementById('m-status').value = 'draft';
     document.getElementById('m-name').value = '';
     document.getElementById('m-family').value = '';
+    document.getElementById('m-sales-graph').value = '';
     document.getElementById('m-graph').value = '';
     document.getElementById('m-stripe').value = '';
     document.getElementById('m-isbn').value = '';
+    syncEditorLinks();
     document.getElementById('btn-archive-prod').classList.add('hidden');
     document.getElementById('prices-section').classList.add('hidden');
     document.getElementById('prod-modal').classList.remove('hidden');
@@ -621,9 +650,11 @@ export const ADMIN_HTML = `<!doctype html>
       document.getElementById('m-status').value = p.status;
       document.getElementById('m-name').value = p.name || '';
       document.getElementById('m-family').value = p.family || '';
+      document.getElementById('m-sales-graph').value = p.sales_graph_id || '';
       document.getElementById('m-graph').value = p.graph_id || '';
       document.getElementById('m-stripe').value = p.stripe_product_id || '';
       document.getElementById('m-isbn').value = p.isbn || '';
+      syncEditorLinks();
       document.getElementById('btn-archive-prod').classList.remove('hidden');
       document.getElementById('prices-section').classList.remove('hidden');
       renderModalPrices(p.prices || []);
@@ -636,6 +667,7 @@ export const ADMIN_HTML = `<!doctype html>
       name: document.getElementById('m-name').value.trim(),
       status: document.getElementById('m-status').value,
       family: document.getElementById('m-family').value.trim() || null,
+      sales_graph_id: document.getElementById('m-sales-graph').value.trim() || null,
       graph_id: document.getElementById('m-graph').value.trim() || null,
       stripe_product_id: document.getElementById('m-stripe').value.trim() || null,
       isbn: document.getElementById('m-isbn').value.trim() || null
@@ -815,12 +847,16 @@ export const ADMIN_HTML = `<!doctype html>
   document.getElementById('f-type').addEventListener('change', loadProducts);
   document.getElementById('f-status').addEventListener('change', loadProducts);
   document.getElementById('f-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadProducts(); });
+  document.getElementById('m-sales-graph').addEventListener('input', syncEditorLinks);
+  document.getElementById('m-graph').addEventListener('input', syncEditorLinks);
+
   function boot() {
     var u = readUser();
     if (!u) return false;
     showBanner('', '');
     document.getElementById('actor-label').textContent = u.email;
     loadProducts();
+    loadGraphsDatalist();
     return true;
   }
 

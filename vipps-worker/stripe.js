@@ -221,41 +221,55 @@ export async function fulfillWorldCommerce(env, { worldId, email, sku, provider,
 }
 
 export async function createStripeCheckoutSession(env, input, deps = {}) {
-  const priceId = String(input?.priceId || '').trim()
-  if (!priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId)) {
-    throw new VippsError('Valid Stripe priceId (price_…) is required.', 400, 'invalid_input')
-  }
+  const rawItems = Array.isArray(input?.items) && input.items.length
+    ? input.items
+    : [{ priceId: input?.priceId, sku: input?.sku, priceLabel: input?.priceLabel, quantity: input?.quantity || 1 }]
+
+  const items = rawItems.map((it) => {
+    const priceId = String(it?.priceId || '').trim()
+    if (!priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId)) {
+      throw new VippsError('Valid Stripe priceId (price_…) is required.', 400, 'invalid_input')
+    }
+    const qty = Math.max(1, Math.min(20, Math.floor(Number(it?.quantity) || 1)))
+    return {
+      priceId,
+      sku: String(it?.sku || '').trim(),
+      priceLabel: String(it?.priceLabel || '').trim(),
+      quantity: qty,
+    }
+  })
+
   const worldId = normWorld(input?.worldId)
   if (!worldId) throw new VippsError('worldId is required for public Stripe checkout.', 400, 'invalid_input')
   const conn = await resolveStripeConnection(env, { worldId, mode: input?.mode })
   const baseBack = safeBackUrl(input?.backUrl) || `https://${worldId}/`
   const successUrl = appendQueryParam(baseBack, 'stripe', 'success') + '&session_id={CHECKOUT_SESSION_ID}'
   const cancelUrl = appendQueryParam(baseBack, 'stripe', 'cancelled')
-  const sku = String(input?.sku || '').trim()
-  const priceLabel = String(input?.priceLabel || '').trim()
-  const session = await stripeRequest(
-    conn.secretKey,
-    'POST',
-    '/checkout/sessions',
-    {
-      mode: 'payment',
-      'line_items[0][price]': priceId,
-      'line_items[0][quantity]': 1,
-      success_url: successUrl,
-      cancel_url: cancelUrl,
-      'metadata[world_id]': conn.worldId,
-      ...(sku ? { 'metadata[sku]': sku } : {}),
-      ...(priceLabel ? { 'metadata[price_label]': priceLabel } : {}),
-      ...(input?.customerEmail ? { customer_email: String(input.customerEmail).trim() } : {}),
-    },
-    deps,
-  )
+
+  const skus = [...new Set(items.map((it) => it.sku).filter(Boolean))]
+  const form = {
+    mode: 'payment',
+    success_url: successUrl,
+    cancel_url: cancelUrl,
+    'metadata[world_id]': conn.worldId,
+    ...(skus.length === 1 ? { 'metadata[sku]': skus[0] } : {}),
+    ...(skus.length > 0 ? { 'metadata[skus]': skus.join(',') } : {}),
+    ...(items.length === 1 && items[0].priceLabel ? { 'metadata[price_label]': items[0].priceLabel } : {}),
+    ...(input?.customerEmail ? { customer_email: String(input.customerEmail).trim() } : {}),
+  }
+  items.forEach((it, idx) => {
+    form[`line_items[${idx}][price]`] = it.priceId
+    form[`line_items[${idx}][quantity]`] = it.quantity
+  })
+
+  const session = await stripeRequest(conn.secretKey, 'POST', '/checkout/sessions', form, deps)
   return {
     sessionId: session.id,
     url: session.url,
     mode: conn.mode,
     worldId: conn.worldId,
-    sku: sku || null,
+    sku: skus[0] || null,
+    skus,
   }
 }
 
@@ -276,40 +290,67 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
   )
   const paid = session.payment_status === 'paid'
   const email = session.customer_details?.email || session.customer_email || null
-  const firstItem = session.line_items?.data?.[0]
-  const sku =
-    session.metadata?.sku ||
-    firstItem?.price?.metadata?.sku ||
-    firstItem?.price?.product?.metadata?.sku ||
-    null
-  let fulfillment = null
-  if (paid && email && sku) {
-    fulfillment = await fulfillWorldCommerce(
-      env,
-      {
-        worldId: session.metadata?.world_id || conn.worldId,
-        email,
-        sku,
-        provider: 'stripe',
-        providerRef: session.id,
-        amountMinor: session.amount_total ?? null,
-        currency: session.currency || 'nok',
-      },
-      deps,
-    )
+  const lineItems = session.line_items?.data || []
+
+  // Collect unique SKUs from line_items metadata or session metadata (supports single & multi-item cart)
+  const skuEntries = []
+  const seen = new Set()
+  for (const li of lineItems) {
+    const liSku = li?.price?.metadata?.sku || li?.price?.product?.metadata?.sku || null
+    if (liSku && !seen.has(liSku)) {
+      seen.add(liSku)
+      skuEntries.push({ sku: liSku, amountMinor: li.amount_total ?? li.price?.unit_amount ?? null })
+    }
   }
+  if (skuEntries.length === 0) {
+    const metaList = String(session.metadata?.skus || session.metadata?.sku || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    for (const s of metaList) {
+      if (!seen.has(s)) {
+        seen.add(s)
+        skuEntries.push({ sku: s, amountMinor: metaList.length === 1 ? (session.amount_total ?? null) : null })
+      }
+    }
+  }
+
+  const fulfillments = []
+  if (paid && email && skuEntries.length > 0) {
+    const targetWorld = session.metadata?.world_id || conn.worldId
+    for (const entry of skuEntries) {
+      const f = await fulfillWorldCommerce(
+        env,
+        {
+          worldId: targetWorld,
+          email,
+          sku: entry.sku,
+          provider: 'stripe',
+          providerRef: skuEntries.length > 1 ? `${session.id}:${entry.sku}` : session.id,
+          amountMinor: entry.amountMinor,
+          currency: session.currency || 'nok',
+        },
+        deps,
+      )
+      fulfillments.push(f)
+    }
+  }
+
+  const skus = skuEntries.map((e) => e.sku)
   return {
     sessionId: session.id,
     status: session.status || 'unknown',
     paymentStatus: session.payment_status || 'unpaid',
     paid,
     email,
-    sku,
+    sku: skus[0] || null,
+    skus,
     amountTotal: session.amount_total ?? null,
     currency: session.currency ? String(session.currency).toUpperCase() : null,
     mode: conn.mode,
     worldId: conn.worldId,
-    fulfillment,
+    fulfillment: fulfillments[0] || null,
+    fulfillments,
   }
 }
 
