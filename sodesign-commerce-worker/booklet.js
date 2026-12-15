@@ -458,27 +458,26 @@ export async function buildBookletPdf(opts) {
   };
   const fetchPdf = opts.fetchPdf || defaultFetchPdf;
 
-  // 1. Load each pattern PDF (prefer private R2 binding if pdf_r2_key is set, else pdf_url, else placeholder)
+  // 1. Load each pattern PDF (prefer pdf_url from Photos album first, fallback to private R2 key, else placeholder)
   const fetchR2Pdf = typeof opts.fetchR2Pdf === 'function' ? opts.fetchR2Pdf : null;
   const loadedPatterns = [];
   for (const pat of patterns) {
     let srcDoc = null;
     let usedPlaceholder = false;
-    if (pat.pdf_r2_key && fetchR2Pdf) {
-      try {
-        const bytes = await fetchR2Pdf(pat.pdf_r2_key);
-        srcDoc = await PDFDocument.load(bytes);
-      } catch (err) {
-        if (!opts.isPreview && !pat.pdf_url) throw err;
-      }
-    }
-    if (!srcDoc && pat.pdf_url) {
+    if (pat.pdf_url) {
       try {
         const bytes = await fetchPdf(pat.pdf_url);
         srcDoc = await PDFDocument.load(bytes);
       } catch (err) {
+        if (!opts.isPreview && !pat.pdf_r2_key) throw err;
+      }
+    }
+    if (!srcDoc && pat.pdf_r2_key && fetchR2Pdf) {
+      try {
+        const bytes = await fetchR2Pdf(pat.pdf_r2_key);
+        srcDoc = await PDFDocument.load(bytes);
+      } catch (err) {
         if (!opts.isPreview) throw err;
-        usedPlaceholder = true;
       }
     }
     if (!srcDoc) {
