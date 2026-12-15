@@ -208,6 +208,36 @@ function extractImageUrlsFromText(text) {
   return urls;
 }
 
+export function extractPdfUrlsFromText(text) {
+  const urls = [];
+  const seen = new Set();
+  const add = (u) => {
+    const clean = String(u || '').trim().replace(/[),.;]+$/, '');
+    if (/^https?:\/\/\S+\.pdf(?:\?\S*)?$/i.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      urls.push(clean);
+    }
+  };
+  const s = String(text || '');
+  const mdLinkRe = /\[[^\]]*\]\((https?:\/\/[^)\s]+\.pdf(?:\?[^)\s]*)?)\)/gi;
+  let m;
+  while ((m = mdLinkRe.exec(s)) !== null) add(m[1]);
+  const bareRe = /\b(https?:\/\/[^\s<>"')`]+\.pdf(?:\?[^\s<>"')`]*)?)/gi;
+  while ((m = bareRe.exec(s)) !== null) add(m[1]);
+  return urls;
+}
+
+export function stripPdfLinksFromMarkdown(text) {
+  let out = String(text || '');
+  // Remove markdown links whose target is a .pdf URL
+  out = out.replace(/\[[^\]]*\]\(https?:\/\/[^)\s]+\.pdf(?:\?[^)\s]*)?\)/gi, '');
+  // Remove bare .pdf URLs
+  out = out.replace(/https?:\/\/[^\s<>"')`]+\.pdf(?:\?[^\s<>"')`]*)?/gi, '');
+  // Clean up any empty bullet/label lines left behind
+  out = out.replace(/^\s*[-*]\s*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  return out;
+}
+
 function stripMarkdownToExcerpt(text, maxLen = 170) {
   const plain = String(text || '')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
@@ -260,11 +290,20 @@ export function extractPatternFromGraph(graphRow) {
     if (!needles && typeof meta.needles === 'string' && meta.needles.trim()) needles = meta.needles.trim();
     if (!gauge && typeof meta.gauge === 'string' && meta.gauge.trim()) gauge = meta.gauge.trim();
 
+    // Direct .pdf URL in any node's path (e.g. link / file / document / portfolio node)
+    if (!pdfUrl && typeof n.path === 'string' && /^https?:\/\/\S+\.pdf(?:\?\S*)?$/i.test(n.path.trim())) {
+      pdfUrl = n.path.trim();
+    }
+
     if (id === 'opp-pdf' || t === 'data-node') {
       const infoJson = parseJsonSafe(n.info);
       const src = { ...(infoJson && typeof infoJson === 'object' ? infoJson : {}), ...meta };
       if (!pdfUrl && typeof src.pdfUrl === 'string' && /^https?:\/\//i.test(src.pdfUrl.trim())) {
         pdfUrl = src.pdfUrl.trim();
+      }
+      if (!pdfUrl && typeof n.info === 'string') {
+        const found = extractPdfUrlsFromText(n.info);
+        if (found.length) pdfUrl = found[0];
       }
       if (!pdfR2Key && typeof src.pdfR2Key === 'string' && src.pdfR2Key.trim()) {
         pdfR2Key = src.pdfR2Key.trim();
@@ -284,9 +323,16 @@ export function extractPatternFromGraph(graphRow) {
       continue;
     }
 
-    if (['fulltext', 'info'].includes(t) && n.info) {
+    // Plain Markdown / text / link nodes: extract images, plain .pdf links, and excerpt
+    if (n.info) {
       for (const u of extractImageUrlsFromText(n.info)) addImg(u);
-      if (!excerpt) excerpt = stripMarkdownToExcerpt(n.info);
+      if (!pdfUrl) {
+        const foundPdfs = extractPdfUrlsFromText(n.info);
+        if (foundPdfs.length) pdfUrl = foundPdfs[0];
+      }
+      if (['fulltext', 'info'].includes(t) && !excerpt) {
+        excerpt = stripMarkdownToExcerpt(stripPdfLinksFromMarkdown(n.info));
+      }
     }
   }
 

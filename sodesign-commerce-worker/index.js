@@ -29,6 +29,8 @@ import {
   ensureBookletTable,
   calculateBookletPrice,
   extractPatternFromGraph,
+  extractPdfUrlsFromText,
+  stripPdfLinksFromMarkdown,
   buildBookletPdf,
   createBookletDownloadToken,
   verifyBookletDownloadToken,
@@ -218,23 +220,37 @@ function stripMarkdownToExcerpt(text, maxLen = 170) {
   return plain.length > maxLen ? plain.slice(0, maxLen - 1).trimEnd() + '…' : plain;
 }
 
-export function extractSalesContent(graphRow) {
+export function extractSalesContent(graphRow, opts = {}) {
   if (!graphRow) return null;
+  const allowPdfLinks = Boolean(opts.allowPdfLinks);
   const parsed = parseJsonSafe(graphRow.data) || {};
   const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
   const images = [];
+  const pdfUrls = [];
   const seenImg = new Set();
+  const seenPdf = new Set();
   const addImg = (u) => {
     const clean = String(u || '').trim();
-    if (/^https?:\/\//i.test(clean) && !seenImg.has(clean)) {
+    if (/^https?:\/\//i.test(clean) && !/\.pdf(?:\?.*)?$/i.test(clean) && !seenImg.has(clean)) {
       seenImg.add(clean);
       images.push(clean);
+    }
+  };
+  const addPdf = (u) => {
+    const clean = String(u || '').trim();
+    if (/^https?:\/\/\S+\.pdf(?:\?\S*)?$/i.test(clean) && !seenPdf.has(clean)) {
+      seenPdf.add(clean);
+      pdfUrls.push(clean);
     }
   };
   const sections = [];
   for (const n of nodes) {
     if (!n || n.visible === false) continue;
     const t = String(n.type || 'fulltext').toLowerCase();
+    if (typeof n.path === 'string' && /\.pdf(?:\?.*)?$/i.test(n.path.trim())) {
+      addPdf(n.path);
+      continue;
+    }
     if (['image', 'markdown-image', 'portfolio-image'].includes(t)) {
       if (n.path) addImg(n.path);
       for (const u of extractImageUrlsFromText(n.info)) addImg(u);
@@ -242,11 +258,15 @@ export function extractSalesContent(graphRow) {
     }
     if (['fulltext', 'info'].includes(t) && n.info) {
       for (const u of extractImageUrlsFromText(n.info)) addImg(u);
-      sections.push({
-        id: n.id || null,
-        label: n.label || '',
-        info: String(n.info),
-      });
+      for (const p of extractPdfUrlsFromText(n.info)) addPdf(p);
+      const cleanedInfo = allowPdfLinks ? String(n.info) : stripPdfLinksFromMarkdown(n.info);
+      if (cleanedInfo) {
+        sections.push({
+          id: n.id || null,
+          label: n.label || '',
+          info: cleanedInfo,
+        });
+      }
     }
   }
   const excerpt = sections.length
@@ -258,10 +278,12 @@ export function extractSalesContent(graphRow) {
     images,
     excerpt,
     sections,
+    has_pdf: pdfUrls.length > 0,
+    ...(allowPdfLinks ? { pdf_urls: pdfUrls } : {}),
   };
 }
 
-async function loadSalesGraphsMap(graphsDb, graphIds) {
+async function loadSalesGraphsMap(graphsDb, graphIds, opts = {}) {
   const map = new Map();
   if (!graphsDb) return map;
   const ids = [...new Set(graphIds.filter(Boolean))];
@@ -273,7 +295,7 @@ async function loadSalesGraphsMap(graphsDb, graphIds) {
       .bind(...ids)
       .all();
     for (const row of res.results || []) {
-      map.set(row.id, extractSalesContent(row));
+      map.set(row.id, extractSalesContent(row, opts));
     }
   } catch (_) {}
   return map;
@@ -314,10 +336,10 @@ async function handlePublicCatalog(url, env) {
 
   const [prices, salesMap] = await Promise.all([
     loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
-    loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id)),
+    loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id || r.graph_id)),
   ]);
   const items = attachPrices(rows, prices).map(({ legacy_ids, ...pub }) => {
-    const sc = pub.sales_graph_id ? salesMap.get(pub.sales_graph_id) : null;
+    const sc = (pub.sales_graph_id || pub.graph_id) ? salesMap.get(pub.sales_graph_id || pub.graph_id) : null;
     return {
       ...pub,
       cover_image: sc?.cover_image || null,
@@ -400,16 +422,17 @@ async function handlePublicProduct(sku, env) {
   if (!row) return jsonResponse({ success: false, error: 'Product not found' }, 404);
   const [prices, salesMap, recommended] = await Promise.all([
     loadPricesForSkus(env.DB, [row.sku], true),
-    loadSalesGraphsMap(env.GRAPHS_DB, [row.sales_graph_id]),
+    loadSalesGraphsMap(env.GRAPHS_DB, [row.sales_graph_id || row.graph_id], { allowPdfLinks: row.type === 'GRA' }),
     loadRecommendedProducts(env, row, 4),
   ]);
   const [item] = attachPrices([row], prices);
   delete item.legacy_ids;
-  const sc = item.sales_graph_id ? salesMap.get(item.sales_graph_id) : null;
+  const sc = (item.sales_graph_id || item.graph_id) ? salesMap.get(item.sales_graph_id || item.graph_id) : null;
   item.cover_image = sc?.cover_image || null;
   item.images = sc?.images || [];
   item.excerpt = sc?.excerpt || null;
   item.sections = sc?.sections || [];
+  item.has_pdf = Boolean(sc?.has_pdf);
   item.recommended = recommended;
 
   return jsonResponse({ success: true, product: item }, 200, { 'Cache-Control': 'public, max-age=60' });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { PDFDocument } from 'pdf-lib';
-import worker from './index.js';
+import worker, { extractSalesContent } from './index.js';
 import { calculateBookletPrice, extractPatternFromGraph, resetBookletTableCacheForTest } from './booklet.js';
 
 function createD1Mock() {
@@ -382,6 +382,37 @@ const svcHeaders = {
   assert.equal(extracted.has_pdf, true);
   assert.equal(extracted.pages, 3);
   assert.equal(extracted.cover_image, 'https://cdn.sodesign.no/photos/balaklava.jpg');
+
+  // Plain-Markdown graph (no data-node, no metadata) works as-is for OPP / HEF / SAM / KUR
+  const plainGraph = {
+    id: 'graph-plain-1',
+    title: 'Fjellgenseren Oppskrift',
+    data: JSON.stringify({
+      nodes: [
+        {
+          id: 'n1',
+          type: 'fulltext',
+          label: 'Om oppskriften',
+          info: '![Forside](https://cdn.sodesign.no/photos/1797362575901-1.png)\n\nDeilig norsk fjellgenser.\n\n[Last ned oppskrift (PDF)](https://cdn.sodesign.no/photos/1797362580972-1.pdf)',
+        },
+      ],
+    }),
+  };
+  const plainExtracted = extractPatternFromGraph(plainGraph);
+  assert.equal(plainExtracted.pdf_url, 'https://cdn.sodesign.no/photos/1797362580972-1.pdf');
+  assert.equal(plainExtracted.has_pdf, true);
+  assert.equal(plainExtracted.cover_image, 'https://cdn.sodesign.no/photos/1797362575901-1.png');
+  assert.ok(!plainExtracted.excerpt.includes('.pdf'));
+
+  // Public sales page strips .pdf URL on paid products (OPP/HEF/SAM/KUR) but keeps it on free GRA
+  const paidSales = extractSalesContent(plainGraph, { allowPdfLinks: false });
+  assert.equal(paidSales.has_pdf, true);
+  assert.equal(paidSales.cover_image, 'https://cdn.sodesign.no/photos/1797362575901-1.png');
+  assert.ok(!paidSales.sections[0].info.includes('1797362580972-1.pdf'));
+  assert.match(paidSales.sections[0].info, /Deilig norsk fjellgenser/);
+
+  const freeSales = extractSalesContent(plainGraph, { allowPdfLinks: true });
+  assert.match(freeSales.sections[0].info, /1797362580972-1\.pdf/);
 
   // Seed 3 active/pilot OPP products + mock GRAPHS_DB + mock PDF fetch
   await call(env, '/admin/products/SOD-OPP-0001', {
