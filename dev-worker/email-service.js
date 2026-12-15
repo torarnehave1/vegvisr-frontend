@@ -188,16 +188,19 @@ function findAccount(accounts, senderEmail) {
  */
 function accountUsable(account) {
   if (!account) return { ok: false, message: 'no such sending account' }
-  if (account.accountType !== 'cf-email-service') {
+  const type = String(account.accountType || 'gmail').toLowerCase()
+  if (type !== 'cf-email-service' && type !== 'gmail') {
     return {
       ok: false,
       message:
-        `sending accounts of type "${account.accountType}" cannot be used here — this surface ` +
-        'sends only through Cloudflare Email Sending (cf-email-service)',
+        `sending accounts of type "${account.accountType}" cannot be used here — supported types are ` +
+        'cf-email-service and gmail (with a stored Google App Password)',
     }
   }
   if (!account.id) return { ok: false, message: 'the stored account has no id' }
-  if (!account.cfAccountId) return { ok: false, message: 'the stored account has no Cloudflare account id' }
+  if (type === 'cf-email-service' && !account.cfAccountId) {
+    return { ok: false, message: 'the stored account has no Cloudflare account id' }
+  }
   if (!account.hasCredential) return { ok: false, message: 'no credential is stored for that account' }
   return { ok: true }
 }
@@ -1065,7 +1068,9 @@ export async function sendEmail(env, args) {
   // fromEmail is deliberately NOT sent: email-worker derives it from the account, which removes
   // any chance of the address we name and the credential we use describing different senders.
   const holder = draft.holderEmail
-  const res = await env.EMAIL_WORKER.fetch('https://email-worker/send-cf-email', {
+  const isGmail = String(draft.account?.accountType || '').toLowerCase() === 'gmail'
+  const sendEndpoint = isGmail ? 'https://email-worker/send-gmail-email' : 'https://email-worker/send-cf-email'
+  const res = await env.EMAIL_WORKER.fetch(sendEndpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1214,7 +1219,7 @@ export async function listInbox(env, { address, folder, limit, unreadOnly, since
   const sinceDate = imapSearchDate(since)
   if (sinceDate === undefined) return fail(ERR.INVALID_INPUT, 'since must be a date such as 2026-11-01.')
   const fn = imap?.listMessages || (await import('./imap-service.js')).imapListMessages
-  const r = await fn(env, { address: access.senderEmail, folder, limit, unreadOnly: !!unreadOnly, since: sinceDate })
+  const r = await fn(env, { address: access.senderEmail, holderEmail: access.holderEmail, folder, limit, unreadOnly: !!unreadOnly, since: sinceDate })
   if (!r.ok) return r
   return { ...r, basis: access.basis }
 }
@@ -1223,7 +1228,7 @@ export async function readInboxEmail(env, { address, folder, uid, actor, imap })
   const access = await inboxAccess(env, { address, actor })
   if (!access.ok) return access
   const fn = imap?.readMessage || (await import('./imap-service.js')).imapReadMessage
-  const r = await fn(env, { address: access.senderEmail, folder, uid })
+  const r = await fn(env, { address: access.senderEmail, holderEmail: access.holderEmail, folder, uid })
   if (!r.ok) return r
   return { ...r, basis: access.basis }
 }

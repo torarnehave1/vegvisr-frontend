@@ -162,34 +162,64 @@ export async function imapProbe(_env, { hostname, port = 993, starttls = false }
  * decrypt every row in that table, thirteen of them, when it needs one mailbox password.
  * user-keys-worker keeps the crypto and answers only for `imap:` providers, only over a binding.
  */
-async function mailboxCredential(env, address) {
-  if (!env.USER_KEYS_WORKER?.fetch) {
-    return { ok: false, reason: 'the USER_KEYS_WORKER binding is not configured on this worker' }
-  }
-  let res
-  let data
+async function gmailProfileCredential(env, address, holderEmail) {
+  if (!env.vegvisr_org) return null
+  const target = String(address || '').trim().toLowerCase()
+  const lookup = String(holderEmail || address || '').trim().toLowerCase()
+  if (!target || !lookup) return null
   try {
-    res = await env.USER_KEYS_WORKER.fetch(
-      `https://user-keys-worker/mailbox-password?address=${encodeURIComponent(String(address).toLowerCase())}`,
-    )
-    data = await res.json().catch(() => ({}))
-  } catch (e) {
-    return { ok: false, reason: `could not reach the key service: ${e.message}` }
+    const row = await env.vegvisr_org
+      .prepare('SELECT data FROM config WHERE lower(email) = ? LIMIT 1')
+      .bind(lookup)
+      .first()
+    if (!row?.data) return null
+    const parsed = JSON.parse(row.data)
+    const settings = parsed?.settings || {}
+    const accounts = Array.isArray(settings.emailAccounts) ? settings.emailAccounts : []
+    const passwords = settings.emailAccountPasswords || {}
+    const acc = accounts.find((a) => a && String(a.email || '').trim().toLowerCase() === target)
+    if (!acc?.id) return null
+    const type = String(acc.accountType || 'gmail').toLowerCase()
+    const pw = passwords[acc.id]
+    if (type !== 'gmail' || !pw) return null
+    return {
+      ok: true,
+      password: String(pw),
+      hostname: 'imap.gmail.com',
+      port: 993,
+      sentFolder: '[Gmail]/Sent Mail',
+    }
+  } catch {
+    return null
   }
-  if (!res.ok || !data.password) {
-    // Status and the service's own words; never anything that could echo the secret.
-    return { ok: false, reason: data.error || `the key service refused (status ${res.status})` }
+}
+
+async function mailboxCredential(env, address, holderEmail = null) {
+  let keyServiceErr = 'the USER_KEYS_WORKER binding is not configured on this worker'
+  if (env.USER_KEYS_WORKER?.fetch) {
+    try {
+      const res = await env.USER_KEYS_WORKER.fetch(
+        `https://user-keys-worker/mailbox-password?address=${encodeURIComponent(String(address).toLowerCase())}`,
+      )
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.password) {
+        const parsed = parseKeyName(data.keyName || `${data.hostname || ''}:${data.port || 993}`)
+        return {
+          ok: true,
+          password: data.password,
+          hostname: parsed.hostname || data.hostname || 'mail.uniweb.no',
+          port: parsed.port || data.port || 993,
+          sentFolder: parsed.sentFolder,
+        }
+      }
+      keyServiceErr = data.error || `the key service refused (status ${res.status})`
+    } catch (e) {
+      keyServiceErr = `could not reach the key service: ${e.message}`
+    }
   }
-  // key_name carries host:port and, once measured, the Sent folder. The service returns it raw so
-  // the parsing lives in one place.
-  const parsed = parseKeyName(data.keyName || `${data.hostname || ''}:${data.port || 993}`)
-  return {
-    ok: true,
-    password: data.password,
-    hostname: parsed.hostname || data.hostname || 'mail.uniweb.no',
-    port: parsed.port || data.port || 993,
-    sentFolder: parsed.sentFolder,
-  }
+  const gmailCred = await gmailProfileCredential(env, address, holderEmail)
+  if (gmailCred) return gmailCred
+  return { ok: false, reason: keyServiceErr }
 }
 
 /** One IMAP session: connect, LOGIN, run `work`, LOGOUT. The password is never logged. */
@@ -415,11 +445,11 @@ const HEADER_FIELDS = 'FROM TO CC SUBJECT DATE MESSAGE-ID'
  * `address` must already have passed the access gate — this function checks nothing about WHO is
  * asking; email-service.listInbox does that before calling it.
  */
-export async function imapListMessages(env, { address, folder = 'INBOX', limit = 20, unreadOnly = false, since = null }) {
+export async function imapListMessages(env, { address, holderEmail = null, folder = 'INBOX', limit = 20, unreadOnly = false, since = null }) {
   const box = folderArg(folder)
   if (!box) return fail(ERR.INVALID_INPUT, 'folder must be a plain folder name such as "INBOX".')
   const n = Math.min(Math.max(Number(limit) || 20, 1), 50)
-  const cred = await mailboxCredential(env, address)
+  const cred = await mailboxCredential(env, address, holderEmail)
   if (!cred.ok) return fail(ERR.FORBIDDEN_GRAPH, cred.reason, { address })
 
   return withImapReader({ hostname: cred.hostname, port: cred.port, user: address, password: cred.password }, async (command) => {
@@ -469,12 +499,12 @@ export const MAX_READ_BYTES = 2_000_000
 export const MAX_TEXT_CHARS = 20_000
 
 /** One message, read without marking it as read. */
-export async function imapReadMessage(env, { address, folder = 'INBOX', uid }) {
+export async function imapReadMessage(env, { address, holderEmail = null, folder = 'INBOX', uid }) {
   const box = folderArg(folder)
   if (!box) return fail(ERR.INVALID_INPUT, 'folder must be a plain folder name such as "INBOX".')
   const id = Number(uid)
   if (!Number.isInteger(id) || id < 1) return fail(ERR.INVALID_INPUT, 'uid must be a positive whole number from list_inbox.')
-  const cred = await mailboxCredential(env, address)
+  const cred = await mailboxCredential(env, address, holderEmail)
   if (!cred.ok) return fail(ERR.FORBIDDEN_GRAPH, cred.reason, { address })
 
   return withImapReader({ hostname: cred.hostname, port: cred.port, user: address, password: cred.password }, async (command) => {

@@ -1252,6 +1252,9 @@ var email_worker_default = {
           const body = await request.json();
           let { senderEmail, authEmail, fromEmail, appPassword: appPassword2, toEmail, subject, html } = body || {};
           const { userEmail: userEmail2, accountId: accountId2 } = body || {};
+          const auth = await requireOwnership(request, env2, userEmail2 || authEmail || senderEmail);
+          if (!auth.ok)
+            return authFailResponse(auth);
           if (userEmail2 && accountId2 && !appPassword2) {
             const data2 = await loadUserSettings(env2, userEmail2);
             const settings = data2.settings || {};
