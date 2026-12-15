@@ -951,15 +951,15 @@ async function loadOppGraphsBySku(graphsDb, rows) {
       }
     }
 
-    // Also discover SOD-OPP-* graphs in the world by title prefix so pilot graphs work immediately
+    // Also discover SOD-OPP-* graphs in the world by title so pilot graphs work immediately
     const pilotRes = await graphsDb
-      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE 'SOD-OPP-%' LIMIT 100`)
+      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE '%SOD-OPP-%' LIMIT 100`)
       .all();
     for (const row of pilotRes.results || []) {
       const extracted = extractPatternFromGraph(row);
       if (!extracted) continue;
       byGraphId.set(row.id, extracted);
-      const skuMatch = /^(SOD-OPP-\d{4})\b/i.exec(String(row.title || ''));
+      const skuMatch = /\b(SOD-OPP-\d{4})\b/i.exec(String(row.title || ''));
       const skuKey = extracted.sku || (skuMatch ? skuMatch[1].toUpperCase() : null);
       if (skuKey && !bySku.has(skuKey)) {
         bySku.set(skuKey, extracted);
