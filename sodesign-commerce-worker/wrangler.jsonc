@@ -26,6 +26,12 @@
       "database_id": "c5da7734-3263-4fff-8bfc-047a6396f296"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "PATTERN_PDFS",
+      "bucket_name": "world-photos-stineoksvolddesign"
+    }
+  ],
   "vars": {
     "WORLD_DOMAIN": "sodesign.no",
     "SKU_PREFIX": "SOD",

@@ -1017,6 +1017,7 @@ async function resolveBookletPatterns(env, requestedSkus = null) {
       cover_image: oppGraph?.cover_image || salesGraph?.cover_image || null,
       excerpt: oppGraph?.excerpt || salesGraph?.excerpt || null,
       pdf_url: oppGraph?.pdf_url || null,
+      pdf_r2_key: oppGraph?.pdf_r2_key || null,
       has_pdf: Boolean(oppGraph?.has_pdf),
       pdf_pages: oppGraph?.pages || null,
       amount_minor: primaryPrice ? primaryPrice.amount_minor : 0,
@@ -1053,7 +1054,7 @@ function normalizeBookletSkus(rawSkus, prefix) {
 
 async function handlePublicBookletPatterns(env) {
   const patterns = await resolveBookletPatterns(env);
-  const publicPatterns = patterns.map(({ pdf_url, ...pub }) => pub);
+  const publicPatterns = patterns.map(({ pdf_url, pdf_r2_key, ...pub }) => pub);
   const samplePricing = calculateBookletPrice([]);
   return jsonResponse(
     {
@@ -1097,7 +1098,7 @@ async function handlePublicBookletPreviewPdf(request, env) {
   }
 
   // Public preview never embeds paid full pattern PDFs; it renders cover + TOC + overview pages
-  const previewPatterns = patterns.map((p) => ({ ...p, pdf_url: null }));
+  const previewPatterns = patterns.map((p) => ({ ...p, pdf_url: null, pdf_r2_key: null }));
   const { pdfBytes, pageCount } = await buildBookletPdf({
     title,
     patterns: previewPatterns,
@@ -1290,12 +1291,20 @@ async function handleDownloadBookletPdf(bookletId, request, env) {
   }
 
   const patterns = await resolveBookletPatterns(env, skus);
+  const fetchR2Pdf = env.PATTERN_PDFS
+    ? async (key) => {
+        const obj = await env.PATTERN_PDFS.get(key);
+        if (!obj) throw new Error(`Pattern PDF not found in R2: ${key}`);
+        return new Uint8Array(await obj.arrayBuffer());
+      }
+    : null;
   const { pdfBytes, pageCount } = await buildBookletPdf({
     title: row.title,
     buyerEmail: row.buyer_email,
     patterns,
     isPreview: false,
     fetchPdf: env._pdfFetch,
+    fetchR2Pdf,
   });
 
   const slug = String(row.title || 'strikkehefte')

@@ -202,7 +202,7 @@ export function extractPatternFromGraph(graphRow) {
     pdf_r2_key: pdfR2Key,
     pages,
     canva_design_id: canvaDesignId,
-    has_pdf: Boolean(pdfUrl),
+    has_pdf: Boolean(pdfUrl || pdfR2Key),
   };
 }
 
@@ -352,12 +352,21 @@ export async function buildBookletPdf(opts) {
   };
   const fetchPdf = opts.fetchPdf || defaultFetchPdf;
 
-  // 1. Load each pattern PDF (or fallback placeholder if pdf_url is not uploaded yet)
+  // 1. Load each pattern PDF (prefer private R2 binding if pdf_r2_key is set, else pdf_url, else placeholder)
+  const fetchR2Pdf = typeof opts.fetchR2Pdf === 'function' ? opts.fetchR2Pdf : null;
   const loadedPatterns = [];
   for (const pat of patterns) {
     let srcDoc = null;
     let usedPlaceholder = false;
-    if (pat.pdf_url) {
+    if (pat.pdf_r2_key && fetchR2Pdf) {
+      try {
+        const bytes = await fetchR2Pdf(pat.pdf_r2_key);
+        srcDoc = await PDFDocument.load(bytes);
+      } catch (err) {
+        if (!opts.isPreview && !pat.pdf_url) throw err;
+      }
+    }
+    if (!srcDoc && pat.pdf_url) {
       try {
         const bytes = await fetchPdf(pat.pdf_url);
         srcDoc = await PDFDocument.load(bytes);
@@ -365,10 +374,9 @@ export async function buildBookletPdf(opts) {
         if (!opts.isPreview) throw err;
         usedPlaceholder = true;
       }
-    } else {
-      usedPlaceholder = true;
     }
     if (!srcDoc) {
+      usedPlaceholder = true;
       srcDoc = await createPatternPlaceholderDoc(pat);
     }
     loadedPatterns.push({
