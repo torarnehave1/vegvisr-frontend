@@ -471,6 +471,7 @@ const svcHeaders = {
       let bound = [];
       const stmtObj = {
         bind(...args) { bound = args; return stmtObj; },
+        async first() { return graphsSqlite.prepare(sql).get(...bound) ?? null; },
         async all() { return { results: graphsSqlite.prepare(sql).all(...bound) }; },
       };
       return stmtObj;
@@ -567,6 +568,27 @@ const svcHeaders = {
   assert.equal(myBk.body.count, 1);
   assert.equal(myBk.body.booklets[0].id, bookletId);
   assert.match(myBk.body.booklets[0].download_url, /\/booklets\/bk_.*\?token=/);
+
+  // GET /my/products returns buyer's granted OPP/HEF/SAM products with signed PDF download_url
+  const myProds = await call(bookletEnv, '/my/products?email=strikker@example.com', { headers: svcHeaders });
+  assert.equal(myProds.status, 200);
+  assert.equal(myProds.body.count, 3);
+  const myOpp5 = myProds.body.products.find((p) => p.sku === 'SOD-OPP-0005');
+  assert.equal(myOpp5.has_pdf, true);
+  assert.match(myOpp5.download_url, /\/products\/SOD-OPP-0005\/download\?token=/);
+
+  // Unsigned single-product PDF download must be rejected (401)
+  const unsignedProdDl = await call(bookletEnv, '/products/SOD-OPP-0005/download');
+  assert.equal(unsignedProdDl.status, 401);
+
+  // Signed single-product PDF download returns 200 application/pdf
+  const signedProdPath = new URL(myOpp5.download_url).pathname + new URL(myOpp5.download_url).search;
+  const prodDlRes = await worker.fetch(
+    new Request(`https://commerce.sodesign.no${signedProdPath}`),
+    bookletEnv
+  );
+  assert.equal(prodDlRes.status, 200);
+  assert.equal(prodDlRes.headers.get('Content-Type'), 'application/pdf');
 
   // GET /admin/booklets lists booklet orders with addons and signed download_url
   const adminBk = await call(bookletEnv, '/admin/booklets?status=ready', { headers: svcHeaders });

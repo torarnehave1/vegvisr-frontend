@@ -1331,6 +1331,163 @@ async function handlePublicGetBooklet(bookletId, env) {
   );
 }
 
+async function buildSignedProductDownloadPath(sku, env, absolute = false) {
+  const secret = String(env.COMMERCE_SERVICE_KEY || '').trim();
+  const tok = secret ? await createBookletDownloadToken(`product:${sku}`, secret, 86400) : null;
+  const base = absolute ? 'https://commerce.sodesign.no' : '';
+  return tok
+    ? `${base}/products/${encodeURIComponent(sku)}/download?token=${encodeURIComponent(tok)}`
+    : `${base}/products/${encodeURIComponent(sku)}/download`;
+}
+
+async function resolveSingleProductGraph(env, product) {
+  if (!env.GRAPHS_DB || !product) return null;
+  const ids = [...new Set([product.sales_graph_id, product.graph_id].filter(Boolean))];
+  try {
+    if (ids.length) {
+      const ph = ids.map(() => '?').join(', ');
+      const res = await env.GRAPHS_DB
+        .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE id IN (${ph})`)
+        .bind(...ids)
+        .all();
+      const byId = new Map((res.results || []).map((r) => [r.id, extractPatternFromGraph(r)]));
+      const preferred =
+        (product.sales_graph_id && byId.get(product.sales_graph_id)) ||
+        (product.graph_id && byId.get(product.graph_id)) ||
+        null;
+      if (preferred) return preferred;
+    }
+    const byTitle = await env.GRAPHS_DB
+      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE ? LIMIT 1`)
+      .bind(`%${product.sku}%`)
+      .first();
+    return byTitle ? extractPatternFromGraph(byTitle) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleMyProducts(request, url, env) {
+  const auth = await requireAuthenticatedUser(request, env, url);
+  if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+
+  const rows =
+    (
+      await env.DB.prepare(
+        `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id,
+                MAX(g.starts_at) AS granted_at
+         FROM grants g
+         JOIN products p ON p.sku = g.product_ref
+         WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL
+           AND p.type IN ('OPP', 'HEF', 'SAM', 'GRA')
+         GROUP BY p.sku
+         ORDER BY granted_at DESC
+         LIMIT 100`
+      )
+        .bind(auth.email)
+        .all()
+    ).results || [];
+
+  const products = await Promise.all(
+    rows.map(async (r) => {
+      const g = await resolveSingleProductGraph(env, r);
+      const hasPdf = Boolean(g?.has_pdf);
+      return {
+        sku: r.sku,
+        type: r.type,
+        name: r.name,
+        family: r.family || null,
+        granted_at: r.granted_at,
+        cover_image: g?.cover_image || null,
+        excerpt: g?.excerpt || null,
+        has_pdf: hasPdf,
+        download_url: hasPdf ? await buildSignedProductDownloadPath(r.sku, env, true) : null,
+      };
+    })
+  );
+
+  return jsonResponse({ success: true, email: auth.email, count: products.length, products });
+}
+
+async function handleDownloadProductPdf(skuRaw, request, url, env) {
+  const parsed = parseSku(skuRaw, env.SKU_PREFIX || 'SOD');
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+
+  const product = await env.DB.prepare(
+    'SELECT sku, type, name, graph_id, sales_graph_id FROM products WHERE sku = ? LIMIT 1'
+  )
+    .bind(parsed.sku)
+    .first();
+  if (!product) return jsonResponse({ success: false, error: 'Product not found' }, 404);
+
+  const isServiceOrAdmin = hasValidServiceKey(request, env);
+  if (!isServiceOrAdmin && product.type !== 'GRA') {
+    const tokenParam = (url?.searchParams?.get('token') || '').trim();
+    const secret = String(env.COMMERCE_SERVICE_KEY || '').trim();
+    const hasValidToken =
+      tokenParam && secret
+        ? await verifyBookletDownloadToken(`product:${parsed.sku}`, tokenParam, secret)
+        : false;
+    if (!hasValidToken) {
+      const auth = await requireAuthenticatedUser(request, env, url);
+      if (!auth.ok) {
+        return jsonResponse(
+          { success: false, error: 'Gyldig nedlastingstoken eller innlogging kreves for å laste ned oppskriften' },
+          401
+        );
+      }
+      const grant = await env.DB.prepare(
+        'SELECT id FROM grants WHERE LOWER(email) = ? AND product_ref = ? AND revoked_at IS NULL LIMIT 1'
+      )
+        .bind(auth.email, parsed.sku)
+        .first();
+      if (!grant) {
+        return jsonResponse({ success: false, error: 'Ingen aktiv tilgang til denne oppskriften' }, 403);
+      }
+    }
+  }
+
+  const g = await resolveSingleProductGraph(env, product);
+  if (!g?.has_pdf) {
+    return jsonResponse({ success: false, error: 'Ingen PDF funnet for dette produktet' }, 404);
+  }
+
+  let pdfBytes = null;
+  if (g.pdf_url) {
+    const fetcher = env._pdfFetch || fetch;
+    const res = await fetcher(g.pdf_url);
+    if (res instanceof Uint8Array) {
+      pdfBytes = res;
+    } else if (res && res.ok) {
+      pdfBytes = new Uint8Array(await res.arrayBuffer());
+    }
+  }
+  if (!pdfBytes && g.pdf_r2_key && env.PATTERN_PDFS) {
+    const obj = await env.PATTERN_PDFS.get(g.pdf_r2_key);
+    if (obj) pdfBytes = new Uint8Array(await obj.arrayBuffer());
+  }
+  if (!pdfBytes) {
+    return jsonResponse({ success: false, error: 'Kunne ikke hente PDF-filen' }, 502);
+  }
+
+  const slug =
+    String(product.name || parsed.sku)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || parsed.sku.toLowerCase();
+
+  return new Response(pdfBytes, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${slug}.pdf"`,
+      'Cache-Control': 'private, no-store',
+    },
+  });
+}
+
 async function handleMyBooklets(request, url, env) {
   const auth = await requireAuthenticatedUser(request, env, url);
   if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
@@ -1678,6 +1835,13 @@ export default {
       }
       if (path === '/my/booklets' && method === 'GET') {
         return handleMyBooklets(request, url, env);
+      }
+      if (path === '/my/products' && method === 'GET') {
+        return handleMyProducts(request, url, env);
+      }
+      const productDownloadMatch = /^\/products\/([^/]+)\/download$/.exec(path);
+      if (productDownloadMatch && method === 'GET') {
+        return handleDownloadProductPdf(decodeURIComponent(productDownloadMatch[1]), request, url, env);
       }
       const bookletDownloadMatch = /^\/booklets\/([^/]+)\/download$/.exec(path);
       if (bookletDownloadMatch && method === 'GET') {
