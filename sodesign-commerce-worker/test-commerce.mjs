@@ -537,6 +537,14 @@ const svcHeaders = {
   assert.equal(myBk.body.booklets[0].id, bookletId);
   assert.match(myBk.body.booklets[0].download_url, /\/booklets\/bk_.*\?token=/);
 
+  // GET /admin/booklets lists booklet orders with addons and signed download_url
+  const adminBk = await call(bookletEnv, '/admin/booklets?status=ready', { headers: svcHeaders });
+  assert.equal(adminBk.status, 200);
+  assert.equal(adminBk.body.count, 1);
+  assert.equal(adminBk.body.booklets[0].id, bookletId);
+  assert.deepEqual(adminBk.body.booklets[0].addons, ['1on1-quick']);
+  assert.match(adminBk.body.booklets[0].download_url, /\?token=/);
+
   // Unsigned download after fulfillment must be rejected (401)
   const unsignedDl = await call(bookletEnv, `/booklets/${bookletId}/download`);
   assert.equal(unsignedDl.status, 401);

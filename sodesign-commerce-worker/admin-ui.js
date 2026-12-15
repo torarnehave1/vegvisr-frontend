@@ -243,6 +243,7 @@ export const ADMIN_HTML = `<!doctype html>
 
   <div class="tabs" role="tablist">
     <button class="tab active" data-tab="products">Produkter</button>
+    <button class="tab" data-tab="booklets">Strikkehefter</button>
     <button class="tab" data-tab="purchases">Kjøp &amp; Ordre</button>
     <button class="tab" data-tab="grants">Tilganger (Grants)</button>
     <button class="tab" data-tab="memberships">Medlemskap</button>
@@ -287,6 +288,38 @@ export const ADMIN_HTML = `<!doctype html>
             </tr>
           </thead>
           <tbody id="prod-tbody"><tr><td colspan="7" class="muted">Laster produkter…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 1B: CUSTOM BOOKLETS -->
+  <section id="tab-booklets" class="hidden">
+    <div class="toolbar">
+      <input id="bk-email" type="search" placeholder="Filtrer på kundens e-post…" style="min-width:220px">
+      <select id="bk-status">
+        <option value="">Alle statuser</option>
+        <option value="ready">ready (betalt)</option>
+        <option value="pending_payment">pending_payment</option>
+      </select>
+      <button id="btn-load-booklets" class="btn primary" type="button">Oppdater</button>
+      <a class="btn" href="/hefte" target="_blank" rel="noopener">Åpne hefte-bygger ↗</a>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dato</th>
+              <th>Kunde</th>
+              <th>Tittel / Oppskrifter</th>
+              <th>Tillegg (1-1 / SAM)</th>
+              <th>Beløp</th>
+              <th>Status</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="booklets-tbody"><tr><td colspan="7" class="muted">Laster strikkehefter…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -844,20 +877,58 @@ export const ADMIN_HTML = `<!doctype html>
     } catch (e) { showBanner(e.message, 'err'); }
   }
 
+  async function loadBooklets() {
+    var qs = new URLSearchParams();
+    var email = document.getElementById('bk-email').value.trim();
+    var status = document.getElementById('bk-status').value;
+    if (email) qs.set('email', email);
+    if (status) qs.set('status', status);
+    try {
+      var data = await api('/admin/booklets?' + qs);
+      var addonNames = { '1on1-quick': '1-1 strikkehjelp (25 min)', 'sam-cohort': 'Samstrikk (SAM)' };
+      var tbody = document.getElementById('booklets-tbody');
+      tbody.innerHTML = (data.booklets || []).length
+        ? data.booklets.map(function (b) {
+            var skus = Array.isArray(b.skus) ? b.skus : [];
+            var addons = Array.isArray(b.addons) ? b.addons : [];
+            var addonsHtml = addons.length
+              ? addons.map(function (a) { return '<span class="pill buyers_only" style="margin:2px 4px 2px 0">' + esc(addonNames[a] || a) + '</span>'; }).join('')
+              : '<span class="muted">–</span>';
+            var amt = b.amount_minor != null ? Math.round(b.amount_minor / 100) + ' kr' : '–';
+            var disc = b.discount_percent ? ' <span class="muted">(-' + b.discount_percent + ' %)</span>' : '';
+            return '<tr>' +
+              '<td class="mono">' + esc((b.created_at || '').slice(0, 10)) + '</td>' +
+              '<td>' + esc(b.buyer_email || '–') + '<div class="mono muted">' + esc(b.id) + '</div></td>' +
+              '<td><strong>' + esc(b.title) + '</strong><div class="mono muted">' + esc(skus.join(', ')) + '</div></td>' +
+              '<td>' + addonsHtml + '</td>' +
+              '<td>' + amt + disc + '<div class="muted">' + esc(b.provider || '–') + '</div></td>' +
+              '<td><span class="pill ' + (b.status === 'ready' ? 'active' : 'draft') + '">' + esc(b.status) + '</span></td>' +
+              '<td>' + (b.download_url ? '<a class="btn sm primary" href="' + esc(b.download_url) + '" target="_blank" rel="noopener">Last ned PDF</a>' : '') + '</td>' +
+            '</tr>';
+          }).join('')
+        : '<tr><td colspan="7" class="muted">Ingen strikkehefter funnet.</td></tr>';
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
   // Tabs
   document.querySelectorAll('.tab').forEach(function (tab) {
     tab.addEventListener('click', function () {
       document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
       tab.classList.add('active');
       var id = tab.getAttribute('data-tab');
-      ['products', 'purchases', 'grants', 'memberships'].forEach(function (name) {
+      ['products', 'booklets', 'purchases', 'grants', 'memberships'].forEach(function (name) {
         document.getElementById('tab-' + name).classList.toggle('hidden', name !== id);
       });
+      if (id === 'booklets') loadBooklets();
       if (id === 'grants') loadGrants();
       if (id === 'memberships') loadMemberships();
       if (id === 'purchases') loadPurchasesAndOrders();
     });
   });
+
+  document.getElementById('btn-load-booklets').addEventListener('click', loadBooklets);
+  document.getElementById('bk-status').addEventListener('change', loadBooklets);
+  document.getElementById('bk-email').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadBooklets(); });
 
   document.getElementById('btn-reload-prods').addEventListener('click', loadProducts);
   document.getElementById('btn-new-prod').addEventListener('click', openNewModal);

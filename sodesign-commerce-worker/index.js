@@ -926,6 +926,51 @@ async function handleAdminListMemberships(url, env) {
   return jsonResponse({ success: true, count: rows.length, memberships: rows });
 }
 
+async function handleAdminListBooklets(url, env) {
+  await ensureBookletTable(env.DB);
+  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+  const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+  const limit = clampLimit(url.searchParams.get('limit'), 50, 200);
+
+  const where = ['1 = 1'];
+  const params = [];
+  if (email) { where.push('LOWER(COALESCE(buyer_email, \'\')) LIKE ?'); params.push(`%${email}%`); }
+  if (status) { where.push('LOWER(status) = ?'); params.push(status); }
+  params.push(limit);
+
+  const rows = (
+    await env.DB.prepare(
+      `SELECT id, order_id, buyer_email, title, skus_json, addons_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, provider_ref, created_at, updated_at
+       FROM custom_booklets WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`
+    )
+      .bind(...params)
+      .all()
+  ).results || [];
+
+  const booklets = await Promise.all(
+    rows.map(async (r) => ({
+      id: r.id,
+      order_id: r.order_id,
+      buyer_email: r.buyer_email,
+      title: r.title,
+      skus: parseJsonSafe(r.skus_json) || [],
+      addons: parseJsonSafe(r.addons_json) || [],
+      amount_minor: r.amount_minor,
+      subtotal_minor: r.subtotal_minor,
+      discount_percent: r.discount_percent,
+      currency: r.currency,
+      status: r.status,
+      provider: r.provider,
+      provider_ref: r.provider_ref,
+      download_url: r.status === 'ready' ? await buildSignedDownloadPath(r.id, env, false) : null,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }))
+  );
+
+  return jsonResponse({ success: true, count: booklets.length, booklets });
+}
+
 // ---- Custom booklet builder handlers -------------------------------------------------------------
 
 async function loadOppGraphsBySku(graphsDb, rows) {
@@ -1728,6 +1773,9 @@ export default {
         }
         if (path === '/admin/memberships' && method === 'GET') {
           return handleAdminListMemberships(url, env);
+        }
+        if (path === '/admin/booklets' && method === 'GET') {
+          return handleAdminListBooklets(url, env);
         }
         if (path === '/admin/graphs' && method === 'GET') {
           if (!env.GRAPHS_DB) return jsonResponse({ success: true, count: 0, graphs: [] });
