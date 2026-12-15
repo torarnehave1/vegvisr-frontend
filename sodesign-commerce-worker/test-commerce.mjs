@@ -484,25 +484,27 @@ const svcHeaders = {
   const prevDoc = await PDFDocument.load(new Uint8Array(await prevRes.arrayBuffer()));
   assert.equal(prevDoc.getPageCount(), 5);
 
-  // POST /public/booklet/checkout
+  // POST /public/booklet/checkout (with Complete Offer add-on 1on1-quick +490 kr)
   const chkRes = await call(bookletEnv, '/public/booklet/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       title: 'Fjellserien min',
       skus: ['SOD-OPP-0001', 'SOD-OPP-0005', 'SOD-OPP-0007'],
+      addons: ['1on1-quick'],
       email: 'strikker@example.com',
     }),
   });
   assert.equal(chkRes.status, 201);
   const bookletId = chkRes.body.booklet.id;
-  assert.equal(chkRes.body.booklet.amount_minor, 16600);
+  assert.equal(chkRes.body.booklet.amount_minor, 16600 + 49000);
+  assert.deepEqual(chkRes.body.booklet.addons, ['1on1-quick']);
 
   // Download before fulfillment must be rejected (403)
   const unreadyRes = await call(bookletEnv, `/booklets/${bookletId}/download`);
   assert.equal(unreadyRes.status, 403);
 
-  // Fulfill booklet order -> marks ready + grants all 3 individual SKUs
+  // Fulfill booklet order -> marks ready + grants all 3 SKUs + 1 addon + returns signed download_url
   const fulfillBk = await call(bookletEnv, '/internal/fulfill', {
     method: 'POST',
     headers: svcHeaders,
@@ -515,27 +517,35 @@ const svcHeaders = {
   });
   assert.equal(fulfillBk.status, 200);
   assert.equal(fulfillBk.body.fulfilled.skus.length, 3);
+  assert.deepEqual(fulfillBk.body.fulfilled.addons, ['1on1-quick']);
+  assert.match(fulfillBk.body.fulfilled.download_url, /\?token=/);
 
   const bkGrants = await call(bookletEnv, '/admin/grants?email=strikker@example.com&active_only=1', { headers: svcHeaders });
-  assert.equal(bkGrants.body.count, 3);
+  assert.equal(bkGrants.body.count, 4); // 3 SKUs + ADDON:1on1-quick
 
-  // GET /public/booklet/:id returns safe public metadata
+  // GET /public/booklet/:id returns safe public metadata (no download_url token)
   const pubBk = await call(bookletEnv, `/public/booklet/${bookletId}`);
   assert.equal(pubBk.status, 200);
   assert.equal(pubBk.body.booklet.status, 'ready');
-  assert.equal(pubBk.body.booklet.amount_minor, 16600);
+  assert.equal(pubBk.body.booklet.amount_minor, 16600 + 49000);
+  assert.equal(pubBk.body.booklet.download_url, undefined);
 
-  // GET /my/booklets returns buyer's ready booklets
+  // GET /my/booklets returns buyer's ready booklets with signed download_url
   const myBk = await call(bookletEnv, '/my/booklets?email=strikker@example.com', { headers: svcHeaders });
   assert.equal(myBk.status, 200);
   assert.equal(myBk.body.count, 1);
   assert.equal(myBk.body.booklets[0].id, bookletId);
-  assert.match(myBk.body.booklets[0].download_url, /\/booklets\/bk_/);
+  assert.match(myBk.body.booklets[0].download_url, /\/booklets\/bk_.*\?token=/);
 
-  // Download after fulfillment merges real 2-page PDF for SOD-OPP-0005 + 1-page placeholders for 0001 & 0007
+  // Unsigned download after fulfillment must be rejected (401)
+  const unsignedDl = await call(bookletEnv, `/booklets/${bookletId}/download`);
+  assert.equal(unsignedDl.status, 401);
+
+  // Signed download after fulfillment merges real 2-page PDF for SOD-OPP-0005 + 1-page placeholders for 0001 & 0007
   // Total pages = 1 (cover) + 1 (TOC) + 1 (0001) + 2 (0005 real PDF) + 1 (0007) = 6 pages
+  const signedPath = new URL(myBk.body.booklets[0].download_url).pathname + new URL(myBk.body.booklets[0].download_url).search;
   const dlRes = await worker.fetch(
-    new Request(`https://commerce.sodesign.no/booklets/${bookletId}/download`),
+    new Request(`https://commerce.sodesign.no${signedPath}`),
     bookletEnv
   );
   assert.equal(dlRes.status, 200);

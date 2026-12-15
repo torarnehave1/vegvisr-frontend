@@ -30,6 +30,10 @@ import {
   calculateBookletPrice,
   extractPatternFromGraph,
   buildBookletPdf,
+  createBookletDownloadToken,
+  verifyBookletDownloadToken,
+  normalizeBookletAddons,
+  BOOKLET_ADDONS,
   MAX_BOOKLET_PATTERNS,
 } from './booklet.js';
 
@@ -1020,6 +1024,9 @@ async function resolveBookletPatterns(env, requestedSkus = null) {
       pdf_r2_key: oppGraph?.pdf_r2_key || null,
       has_pdf: Boolean(oppGraph?.has_pdf),
       pdf_pages: oppGraph?.pages || null,
+      yarn: oppGraph?.yarn || null,
+      needles: oppGraph?.needles || null,
+      gauge: oppGraph?.gauge || null,
       amount_minor: primaryPrice ? primaryPrice.amount_minor : 0,
       currency: primaryPrice ? primaryPrice.currency : 'nok',
       price_label: primaryPrice ? primaryPrice.label : null,
@@ -1062,6 +1069,7 @@ async function handlePublicBookletPatterns(env) {
       world: env.WORLD_DOMAIN || 'sodesign.no',
       count: publicPatterns.length,
       tiers: samplePricing.tiers,
+      addons: BOOKLET_ADDONS,
       patterns: publicPatterns,
     },
     200,
@@ -1073,14 +1081,15 @@ async function handlePublicBookletPrice(request, env) {
   const body = await readJson(request);
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
   const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  const addons = Array.isArray(body.data?.addons) ? body.data.addons : [];
   if (!skus.length) {
-    return jsonResponse({ success: true, pricing: calculateBookletPrice([]) });
+    return jsonResponse({ success: true, pricing: calculateBookletPrice([], addons) });
   }
   const patterns = await resolveBookletPatterns(env, skus);
   if (!patterns.length) {
     return jsonResponse({ success: false, error: 'Ingen gyldige oppskrifter funnet' }, 404);
   }
-  const pricing = calculateBookletPrice(patterns);
+  const pricing = calculateBookletPrice(patterns, addons);
   return jsonResponse({ success: true, pricing });
 }
 
@@ -1134,7 +1143,10 @@ async function handlePublicBookletCheckout(request, env) {
     return jsonResponse({ success: false, error: `Ukjente oppskrifter: ${missing.join(', ')}` }, 404);
   }
 
-  const pricing = calculateBookletPrice(patterns);
+  const rawAddons = Array.isArray(body.data?.addons) ? body.data.addons : [];
+  const validAddons = normalizeBookletAddons(rawAddons);
+  const addonIds = validAddons.map((a) => a.id);
+  const pricing = calculateBookletPrice(patterns, addonIds);
   if (pricing.total_minor <= 0) {
     return jsonResponse({ success: false, error: 'Valgte oppskrifter mangler pris' }, 400);
   }
@@ -1146,14 +1158,15 @@ async function handlePublicBookletCheckout(request, env) {
 
   await env.DB.prepare(
     `INSERT INTO custom_booklets
-      (id, order_id, buyer_email, title, skus_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, provider_ref, created_at, updated_at)
-     VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', NULL, NULL, ?, ?)`
+      (id, order_id, buyer_email, title, skus_json, addons_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, provider_ref, created_at, updated_at)
+     VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', NULL, NULL, ?, ?)`
   )
     .bind(
       id,
       buyerEmail,
       title,
       JSON.stringify(skus),
+      JSON.stringify(addonIds),
       pricing.total_minor,
       pricing.subtotal_minor,
       pricing.discount_percent,
@@ -1170,12 +1183,12 @@ async function handlePublicBookletCheckout(request, env) {
         id,
         title,
         skus,
+        addons: addonIds,
         amount_minor: pricing.total_minor,
         subtotal_minor: pricing.subtotal_minor,
         discount_percent: pricing.discount_percent,
         currency: pricing.currency,
         status: 'pending_payment',
-        download_url: `/booklets/${id}/download`,
       },
       pricing,
     },
@@ -1212,6 +1225,15 @@ async function requireAuthenticatedUser(request, env, url) {
   }
 }
 
+async function buildSignedDownloadPath(bookletId, env, absolute = false) {
+  const secret = String(env.COMMERCE_SERVICE_KEY || '').trim();
+  const tok = secret ? await createBookletDownloadToken(bookletId, secret, 86400) : null;
+  const base = absolute ? 'https://commerce.sodesign.no' : '';
+  return tok
+    ? `${base}/booklets/${encodeURIComponent(bookletId)}/download?token=${encodeURIComponent(tok)}`
+    : `${base}/booklets/${encodeURIComponent(bookletId)}/download`;
+}
+
 async function handlePublicGetBooklet(bookletId, env) {
   await ensureBookletTable(env.DB);
   const row = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
@@ -1219,6 +1241,7 @@ async function handlePublicGetBooklet(bookletId, env) {
     .first();
   if (!row) return jsonResponse({ success: false, error: 'Booklet not found' }, 404);
   const skus = parseJsonSafe(row.skus_json) || [];
+  const addons = parseJsonSafe(row.addons_json) || [];
   return jsonResponse(
     {
       success: true,
@@ -1226,12 +1249,12 @@ async function handlePublicGetBooklet(bookletId, env) {
         id: row.id,
         title: row.title,
         skus,
+        addons,
         amount_minor: row.amount_minor,
         subtotal_minor: row.subtotal_minor,
         discount_percent: row.discount_percent,
         currency: row.currency,
         status: row.status,
-        download_url: `/booklets/${row.id}/download`,
         created_at: row.created_at,
       },
     },
@@ -1247,7 +1270,7 @@ async function handleMyBooklets(request, url, env) {
   const rows =
     (
       await env.DB.prepare(
-        `SELECT id, title, skus_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, created_at, updated_at
+        `SELECT id, title, skus_json, addons_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, created_at, updated_at
          FROM custom_booklets
          WHERE LOWER(buyer_email) = ? AND status = 'ready'
          ORDER BY created_at DESC LIMIT 50`
@@ -1256,24 +1279,27 @@ async function handleMyBooklets(request, url, env) {
         .all()
     ).results || [];
 
-  const booklets = rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    skus: parseJsonSafe(r.skus_json) || [],
-    amount_minor: r.amount_minor,
-    subtotal_minor: r.subtotal_minor,
-    discount_percent: r.discount_percent,
-    currency: r.currency,
-    status: r.status,
-    provider: r.provider,
-    download_url: `https://commerce.sodesign.no/booklets/${r.id}/download`,
-    created_at: r.created_at,
-  }));
+  const booklets = await Promise.all(
+    rows.map(async (r) => ({
+      id: r.id,
+      title: r.title,
+      skus: parseJsonSafe(r.skus_json) || [],
+      addons: parseJsonSafe(r.addons_json) || [],
+      amount_minor: r.amount_minor,
+      subtotal_minor: r.subtotal_minor,
+      discount_percent: r.discount_percent,
+      currency: r.currency,
+      status: r.status,
+      provider: r.provider,
+      download_url: await buildSignedDownloadPath(r.id, env, true),
+      created_at: r.created_at,
+    }))
+  );
 
   return jsonResponse({ success: true, email: auth.email, count: booklets.length, booklets });
 }
 
-async function handleDownloadBookletPdf(bookletId, request, env) {
+async function handleDownloadBookletPdf(bookletId, request, url, env) {
   await ensureBookletTable(env.DB);
   const row = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
     .bind(bookletId)
@@ -1283,6 +1309,25 @@ async function handleDownloadBookletPdf(bookletId, request, env) {
   const isServiceOrAdmin = hasValidServiceKey(request, env);
   if (row.status !== 'ready' && !isServiceOrAdmin) {
     return jsonResponse({ success: false, error: 'Booklet is not paid/ready for download yet' }, 403);
+  }
+
+  // Require signed download token, authenticated buyer session, or service key
+  if (!isServiceOrAdmin) {
+    const tokenParam = (url?.searchParams?.get('token') || '').trim();
+    const secret = String(env.COMMERCE_SERVICE_KEY || '').trim();
+    const hasValidToken = tokenParam && secret
+      ? await verifyBookletDownloadToken(bookletId, tokenParam, secret)
+      : false;
+    if (!hasValidToken) {
+      const auth = await requireAuthenticatedUser(request, env, url);
+      const isBuyer = auth.ok && row.buyer_email && auth.email === String(row.buyer_email).toLowerCase();
+      if (!isBuyer) {
+        return jsonResponse(
+          { success: false, error: 'Gyldig nedlastingstoken eller innlogging kreves for å laste ned heftet' },
+          401
+        );
+      }
+    }
   }
 
   const skus = parseJsonSafe(row.skus_json);
@@ -1397,15 +1442,29 @@ async function handleInternalFulfill(request, env) {
         .run();
     }
 
+    const addons = parseJsonSafe(booklet.addons_json) || [];
+    for (const addonId of addons) {
+      await env.DB.prepare(
+        `INSERT INTO grants (id, email, product_ref, kind, source, source_ref, starts_at, ends_at, revoked_at, created_at, created_by)
+         VALUES (?, ?, ?, 'addon', ?, ?, ?, NULL, NULL, ?, 'fulfill-booklet')
+         ON CONFLICT(email, product_ref, source, source_ref) DO NOTHING`
+      )
+        .bind(crypto.randomUUID(), email, `ADDON:${addonId}`, provider, providerRef, now, now)
+        .run();
+    }
+
+    const signedDownloadUrl = await buildSignedDownloadPath(bookletId, env, true);
+
     return jsonResponse({
       success: true,
       fulfilled: {
         booklet_id: bookletId,
         email,
         skus,
+        addons,
         provider,
         provider_ref: providerRef,
-        download_url: `/booklets/${bookletId}/download`,
+        download_url: signedDownloadUrl,
       },
     });
   }
@@ -1554,7 +1613,7 @@ export default {
       }
       const bookletDownloadMatch = /^\/booklets\/([^/]+)\/download$/.exec(path);
       if (bookletDownloadMatch && method === 'GET') {
-        return handleDownloadBookletPdf(decodeURIComponent(bookletDownloadMatch[1]), request, env);
+        return handleDownloadBookletPdf(decodeURIComponent(bookletDownloadMatch[1]), request, url, env);
       }
 
       // Custom booklet builder UI (served at /hefte)

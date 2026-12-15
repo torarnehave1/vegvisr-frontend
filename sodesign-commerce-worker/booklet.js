@@ -10,6 +10,89 @@ export const BOOKLET_TIERS = [
 
 export const MAX_BOOKLET_PATTERNS = 25;
 
+// Complete-offer add-ons aligned with AlivenessLAB × sodesign.no strategy
+export const BOOKLET_ADDONS = [
+  {
+    id: '1on1-quick',
+    label: '1-1 strikkehjelp med Stine (25 min)',
+    description: 'Personlig videoøkt om garnvalg, passform eller teknikk til heftet ditt.',
+    amount_minor: 49000,
+    currency: 'nok',
+    category: '1on1',
+  },
+  {
+    id: 'sam-cohort',
+    label: 'Samstrikk (SAM) – strikk sammen i gruppe',
+    description: 'Bli med i neste felles strikkegruppe med live økter og chat på Min side.',
+    amount_minor: 59000,
+    currency: 'nok',
+    category: 'sam',
+  },
+];
+
+const ADDONS_BY_ID = new Map(BOOKLET_ADDONS.map((a) => [a.id, a]));
+
+export function normalizeBookletAddons(rawAddons) {
+  if (!Array.isArray(rawAddons)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const id of rawAddons) {
+    const key = String(id || '').trim();
+    if (ADDONS_BY_ID.has(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(ADDONS_BY_ID.get(key));
+    }
+  }
+  return out;
+}
+
+function toBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function timingSafeStrEqual(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (!sa || sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
+}
+
+async function signBookletPayload(payload, secret) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(String(secret)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return toBase64Url(new Uint8Array(sig));
+}
+
+export async function createBookletDownloadToken(bookletId, secret, ttlSec = 86400) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret || !bookletId) return null;
+  const exp = Math.floor(Date.now() / 1000) + Math.max(60, Number(ttlSec) || 86400);
+  const sig = await signBookletPayload(`${bookletId}:${exp}`, cleanSecret);
+  return `${exp}.${sig}`;
+}
+
+export async function verifyBookletDownloadToken(bookletId, token, secret) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret || !bookletId || !token) return false;
+  const parts = String(token).trim().split('.');
+  if (parts.length !== 2) return false;
+  const exp = Number(parts[0]);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  const expected = await signBookletPayload(`${bookletId}:${exp}`, cleanSecret);
+  return timingSafeStrEqual(parts[1], expected);
+}
+
 let bookletTableEnsured = false;
 
 export async function ensureBookletTable(db) {
@@ -22,6 +105,7 @@ export async function ensureBookletTable(db) {
         buyer_email TEXT,
         title TEXT NOT NULL,
         skus_json TEXT NOT NULL,
+        addons_json TEXT,
         amount_minor INTEGER NOT NULL,
         subtotal_minor INTEGER NOT NULL,
         discount_percent INTEGER NOT NULL DEFAULT 0,
@@ -34,6 +118,11 @@ export async function ensureBookletTable(db) {
       )`
     )
     .run();
+  try {
+    await db.prepare(`ALTER TABLE custom_booklets ADD COLUMN addons_json TEXT`).run();
+  } catch {
+    // Column already exists
+  }
   bookletTableEnsured = true;
 }
 
@@ -42,10 +131,11 @@ export function resetBookletTableCacheForTest() {
 }
 
 /**
- * Pure server-side pricing for a custom booklet.
+ * Pure server-side pricing for a custom booklet (patterns + optional complete-offer add-ons).
  * @param {Array<{ sku: string, name: string, amount_minor: number, currency?: string }>} items
+ * @param {string[]} [addonIds]
  */
-export function calculateBookletPrice(items) {
+export function calculateBookletPrice(items, addonIds = []) {
   const list = Array.isArray(items) ? items : [];
   const count = list.length;
   const currency = (list[0]?.currency || 'nok').toLowerCase();
@@ -65,10 +155,14 @@ export function calculateBookletPrice(items) {
   const tier = BOOKLET_TIERS.find((t) => count >= t.minCount) || { minCount: 1, discountPercent: 0 };
   const discountPercent = count > 0 ? tier.discountPercent : 0;
 
-  // Round final payable amount to whole NOK (100 øre) so prices look clean (e.g. 166 kr)
-  const rawTotal = (subtotalMinor * (100 - discountPercent)) / 100;
-  const totalMinor = discountPercent > 0 ? Math.round(rawTotal / 100) * 100 : subtotalMinor;
-  const discountMinor = Math.max(0, subtotalMinor - totalMinor);
+  // Round pattern payable amount to whole NOK (100 øre) so prices look clean (e.g. 166 kr)
+  const rawPatternsTotal = (subtotalMinor * (100 - discountPercent)) / 100;
+  const patternsTotalMinor = discountPercent > 0 ? Math.round(rawPatternsTotal / 100) * 100 : subtotalMinor;
+  const discountMinor = Math.max(0, subtotalMinor - patternsTotalMinor);
+
+  const selectedAddons = normalizeBookletAddons(addonIds);
+  const addonsTotalMinor = selectedAddons.reduce((sum, a) => sum + a.amount_minor, 0);
+  const totalMinor = patternsTotalMinor + addonsTotalMinor;
 
   // Next discount tier hint for UI
   const ascendingTiers = [...BOOKLET_TIERS].sort((a, b) => a.minCount - b.minCount);
@@ -83,6 +177,9 @@ export function calculateBookletPrice(items) {
     subtotal_minor: subtotalMinor,
     discount_percent: discountPercent,
     discount_minor: discountMinor,
+    patterns_total_minor: patternsTotalMinor,
+    addons_total_minor: addonsTotalMinor,
+    addons: selectedAddons,
     total_minor: totalMinor,
     next_tier: nextTier,
     tiers: ascendingTiers.filter((t) => t.discountPercent > 0).map((t) => ({
@@ -135,6 +232,9 @@ export function extractPatternFromGraph(graphRow) {
   let pages = null;
   let canvaDesignId = null;
   let skuFromMeta = null;
+  let yarn = null;
+  let needles = null;
+  let gauge = null;
   let excerpt = null;
   const images = [];
   const seenImg = new Set();
@@ -156,6 +256,9 @@ export function extractPatternFromGraph(graphRow) {
     if (!skuFromMeta && typeof meta.sku === 'string' && meta.sku.trim()) {
       skuFromMeta = meta.sku.trim().toUpperCase();
     }
+    if (!yarn && typeof meta.yarn === 'string' && meta.yarn.trim()) yarn = meta.yarn.trim();
+    if (!needles && typeof meta.needles === 'string' && meta.needles.trim()) needles = meta.needles.trim();
+    if (!gauge && typeof meta.gauge === 'string' && meta.gauge.trim()) gauge = meta.gauge.trim();
 
     if (id === 'opp-pdf' || t === 'data-node') {
       const infoJson = parseJsonSafe(n.info);
@@ -202,6 +305,9 @@ export function extractPatternFromGraph(graphRow) {
     pdf_r2_key: pdfR2Key,
     pages,
     canva_design_id: canvaDesignId,
+    yarn,
+    needles,
+    gauge,
     has_pdf: Boolean(pdfUrl || pdfR2Key),
   };
 }

@@ -409,6 +409,7 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
 
   const skus = skuEntries.map((e) => e.sku)
   const targetOrigin = WORLD_COMMERCE_ORIGINS[normWorld(session.metadata?.world_id || conn.worldId)] || null
+  const signedDownloadUrl = fulfillments[0]?.download_url || (bookletId && targetOrigin ? `${targetOrigin}/booklets/${encodeURIComponent(bookletId)}/download` : null)
   return {
     sessionId: session.id,
     status: session.status || 'unknown',
@@ -416,7 +417,7 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
     paid,
     email,
     bookletId,
-    downloadUrl: bookletId && targetOrigin ? `${targetOrigin}/booklets/${encodeURIComponent(bookletId)}/download` : null,
+    downloadUrl: signedDownloadUrl,
     sku: skus[0] || null,
     skus,
     amountTotal: session.amount_total ?? null,

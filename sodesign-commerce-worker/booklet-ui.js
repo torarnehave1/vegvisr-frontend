@@ -280,6 +280,47 @@ export function renderBookletBuilderHtml() {
     font-weight: 600;
     margin: 10px 0 14px;
   }
+  .addons-box {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+    margin: 12px 0;
+  }
+  .addons-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 8px;
+  }
+  .addon-opt {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 9px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    background: #fff;
+    font-size: 13.5px;
+  }
+  .addon-opt.checked { border-color: var(--accent); background: var(--accent-soft); }
+  .addon-opt input { margin-top: 3px; accent-color: var(--accent); }
+  .addon-meta { flex: 1; }
+  .addon-meta strong { display: block; color: var(--ink); line-height: 1.25; }
+  .addon-meta small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; line-height: 1.3; }
+  .addon-price { font-weight: 700; color: var(--ink); white-space: nowrap; }
+  .yarn-card {
+    background: var(--surface-soft);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin: 10px 0;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  .yarn-card strong { display: block; color: var(--accent); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 4px; }
 
   .btn {
     display: inline-flex;
@@ -380,6 +421,13 @@ export function renderBookletBuilderHtml() {
 
       <div id="tier-hint" class="hint-box hidden"></div>
 
+      <div id="yarn-box" class="yarn-card hidden"></div>
+
+      <div id="addons-box" class="addons-box hidden">
+        <div class="addons-title">Gjør strikkeopplevelsen komplett</div>
+        <div id="addons-list"></div>
+      </div>
+
       <div class="summary-box">
         <div class="sum-row">
           <span>Oppskrifter (<span id="sum-count">0</span>)</span>
@@ -388,6 +436,10 @@ export function renderBookletBuilderHtml() {
         <div id="sum-discount-row" class="sum-row discount hidden">
           <span id="sum-discount-label">Hefterabatt</span>
           <span id="sum-discount-val">-0 kr</span>
+        </div>
+        <div id="sum-addons-row" class="sum-row hidden">
+          <span>Tillegg (1-1 / Samstrikk)</span>
+          <span id="sum-addons-val">+0 kr</span>
         </div>
         <div class="sum-row total">
           <span>Totalt</span>
@@ -416,7 +468,9 @@ export function renderBookletBuilderHtml() {
 
   var state = {
     patterns: [],
+    addons: [],
     selectedSkus: [],
+    selectedAddons: [],
     pricing: null,
     q: ''
   };
@@ -511,6 +565,53 @@ export function renderBookletBuilderHtml() {
     });
   }
 
+  function renderAddons() {
+    var box = document.getElementById('addons-box');
+    var listEl = document.getElementById('addons-list');
+    if (!state.addons.length || !state.selectedSkus.length) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    listEl.innerHTML = state.addons.map(function (a) {
+      var checked = state.selectedAddons.indexOf(a.id) >= 0;
+      return '<label class="addon-opt' + (checked ? ' checked' : '') + '">' +
+        '<input type="checkbox" data-addon-id="' + esc(a.id) + '"' + (checked ? ' checked' : '') + '>' +
+        '<span class="addon-meta"><strong>' + esc(a.label) + '</strong><small>' + esc(a.description) + '</small></span>' +
+        '<span class="addon-price">+' + esc(fmtKr(a.amount_minor)) + '</span>' +
+      '</label>';
+    }).join('');
+    listEl.querySelectorAll('[data-addon-id]').forEach(function (inp) {
+      inp.addEventListener('change', function () {
+        var id = inp.getAttribute('data-addon-id');
+        var idx = state.selectedAddons.indexOf(id);
+        if (inp.checked && idx < 0) state.selectedAddons.push(id);
+        else if (!inp.checked && idx >= 0) state.selectedAddons.splice(idx, 1);
+        renderAddons();
+        refreshPrice();
+      });
+    });
+  }
+
+  function renderYarnSummary() {
+    var box = document.getElementById('yarn-box');
+    if (!state.selectedSkus.length) { box.classList.add('hidden'); return; }
+    var lines = [];
+    state.selectedSkus.forEach(function (sku) {
+      var p = findPattern(sku);
+      if (!p) return;
+      if (p.yarn || p.needles) {
+        lines.push('<strong>' + esc(p.name) + ':</strong> ' + esc([p.yarn, p.needles].filter(Boolean).join(' · ')));
+      }
+    });
+    if (lines.length) {
+      box.innerHTML = '<strong>Anbefalt garn &amp; pinner</strong>' + lines.join('<br>');
+    } else {
+      box.innerHTML = '<strong>Garn &amp; pinner</strong>Detaljert garn- og pinneoversikt følger med i hver oppskrift i heftet.';
+    }
+    box.classList.remove('hidden');
+  }
+
   function renderSelected() {
     var root = document.getElementById('selected-list');
     var count = state.selectedSkus.length;
@@ -525,12 +626,16 @@ export function renderBookletBuilderHtml() {
       document.getElementById('btn-preview-pdf').disabled = true;
       document.getElementById('btn-pay-vipps').disabled = true;
       document.getElementById('btn-pay-stripe').disabled = true;
+      renderAddons();
+      renderYarnSummary();
       return;
     }
 
     document.getElementById('btn-preview-pdf').disabled = false;
     document.getElementById('btn-pay-vipps').disabled = false;
     document.getElementById('btn-pay-stripe').disabled = false;
+    renderAddons();
+    renderYarnSummary();
 
     root.innerHTML = state.selectedSkus.map(function (sku, idx) {
       var p = findPattern(sku) || { sku: sku, name: sku, amount_minor: 0 };
@@ -564,6 +669,8 @@ export function renderBookletBuilderHtml() {
     var discRow = document.getElementById('sum-discount-row');
     var discLabel = document.getElementById('sum-discount-label');
     var discVal = document.getElementById('sum-discount-val');
+    var addonsRow = document.getElementById('sum-addons-row');
+    var addonsVal = document.getElementById('sum-addons-val');
     var totEl = document.getElementById('sum-total');
     var hintEl = document.getElementById('tier-hint');
 
@@ -572,6 +679,7 @@ export function renderBookletBuilderHtml() {
       subEl.textContent = '0 kr';
       totEl.textContent = '0 kr';
       discRow.classList.add('hidden');
+      addonsRow.classList.add('hidden');
       hintEl.classList.add('hidden');
       return;
     }
@@ -586,6 +694,13 @@ export function renderBookletBuilderHtml() {
       discRow.classList.remove('hidden');
     } else {
       discRow.classList.add('hidden');
+    }
+
+    if (pr.addons_total_minor > 0) {
+      addonsVal.textContent = '+' + fmtKr(pr.addons_total_minor);
+      addonsRow.classList.remove('hidden');
+    } else {
+      addonsRow.classList.add('hidden');
     }
 
     if (pr.next_tier) {
@@ -611,7 +726,7 @@ export function renderBookletBuilderHtml() {
       var res = await fetch('/public/booklet/price', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ skus: state.selectedSkus })
+        body: JSON.stringify({ skus: state.selectedSkus, addons: state.selectedAddons })
       });
       var data = await res.json();
       if (res.ok && data.success) {
@@ -661,7 +776,7 @@ export function renderBookletBuilderHtml() {
     var res = await fetch('/public/booklet/checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: title, skus: state.selectedSkus, email: email || undefined })
+      body: JSON.stringify({ title: title, skus: state.selectedSkus, addons: state.selectedAddons, email: email || undefined })
     });
     var data = await res.json().catch(function () { return {}; });
     if (!res.ok || !data.success) throw new Error(data.error || 'Kunne ikke opprette hefte');
@@ -774,9 +889,8 @@ export function renderBookletBuilderHtml() {
         var bData = await bRes.json().catch(function () { return {}; });
         if (bRes.ok && bData.booklet && bData.booklet.status === 'ready') {
           showReturnBanner(
-            '<strong>Takk for kjøpet!</strong> Strikkeheftet «' + esc(bData.booklet.title) + '» er klart.' +
-            ' <a class="btn primary sm" style="margin-left:10px" href="' + esc(bData.booklet.download_url) + '">Last ned hefte (PDF)</a>' +
-            ' <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:10px">Gå til Min side →</a>',
+            '<strong>Takk for kjøpet!</strong> Strikkeheftet «' + esc(bData.booklet.title) + '» er klart på Min side med sikker nedlastingslenke.' +
+            ' <a class="btn primary sm" style="margin-left:10px" href="https://minside.sodesign.no/">Åpne Min side og last ned PDF →</a>',
             false
           );
         } else {
@@ -798,6 +912,7 @@ export function renderBookletBuilderHtml() {
       var data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Kunne ikke laste oppskrifter');
       state.patterns = data.patterns || [];
+      state.addons = data.addons || [];
       renderGrid();
     } catch (e) {
       grid.innerHTML = '<div class="empty">Feil ved lasting av oppskrifter: ' + esc(e.message) + '</div>';
