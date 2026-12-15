@@ -519,6 +519,19 @@ const svcHeaders = {
   const bkGrants = await call(bookletEnv, '/admin/grants?email=strikker@example.com&active_only=1', { headers: svcHeaders });
   assert.equal(bkGrants.body.count, 3);
 
+  // GET /public/booklet/:id returns safe public metadata
+  const pubBk = await call(bookletEnv, `/public/booklet/${bookletId}`);
+  assert.equal(pubBk.status, 200);
+  assert.equal(pubBk.body.booklet.status, 'ready');
+  assert.equal(pubBk.body.booklet.amount_minor, 16600);
+
+  // GET /my/booklets returns buyer's ready booklets
+  const myBk = await call(bookletEnv, '/my/booklets?email=strikker@example.com', { headers: svcHeaders });
+  assert.equal(myBk.status, 200);
+  assert.equal(myBk.body.count, 1);
+  assert.equal(myBk.body.booklets[0].id, bookletId);
+  assert.match(myBk.body.booklets[0].download_url, /\/booklets\/bk_/);
+
   // Download after fulfillment merges real 2-page PDF for SOD-OPP-0005 + 1-page placeholders for 0001 & 0007
   // Total pages = 1 (cover) + 1 (TOC) + 1 (0001) + 2 (0005 real PDF) + 1 (0007) = 6 pages
   const dlRes = await worker.fetch(

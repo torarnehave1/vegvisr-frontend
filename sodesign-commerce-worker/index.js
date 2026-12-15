@@ -1182,6 +1182,96 @@ async function handlePublicBookletCheckout(request, env) {
   );
 }
 
+async function requireAuthenticatedUser(request, env, url) {
+  if (hasValidServiceKey(request, env)) {
+    const email = String(url?.searchParams?.get('email') || request.headers.get('X-Actor-Email') || '').trim().toLowerCase();
+    if (!email) return { ok: false, status: 400, error: 'email is required' };
+    return { ok: true, email, mode: 'service' };
+  }
+
+  const authHeader = request.headers.get('Authorization') || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const email = String(request.headers.get('X-Actor-Email') || '').trim().toLowerCase();
+  if (!token || !email) {
+    return { ok: false, status: 401, error: 'Authentication required (Bearer token + X-Actor-Email)' };
+  }
+
+  const dashboardBase = String(env.DASHBOARD_BASE || 'https://dashboard.vegvisr.org').replace(/\/+$/, '');
+  const fetcher = env._verifyFetch || fetch;
+  try {
+    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`);
+    if (!res.ok) return { ok: false, status: 401, error: 'Unable to verify session token' };
+    const userData = await res.json();
+    if (!userData?.emailVerificationToken || !timingSafeEqual(token, userData.emailVerificationToken)) {
+      return { ok: false, status: 401, error: 'Invalid session token' };
+    }
+    return { ok: true, email, mode: 'session' };
+  } catch (err) {
+    return { ok: false, status: 502, error: `Auth verification failed: ${err.message}` };
+  }
+}
+
+async function handlePublicGetBooklet(bookletId, env) {
+  await ensureBookletTable(env.DB);
+  const row = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
+    .bind(bookletId)
+    .first();
+  if (!row) return jsonResponse({ success: false, error: 'Booklet not found' }, 404);
+  const skus = parseJsonSafe(row.skus_json) || [];
+  return jsonResponse(
+    {
+      success: true,
+      booklet: {
+        id: row.id,
+        title: row.title,
+        skus,
+        amount_minor: row.amount_minor,
+        subtotal_minor: row.subtotal_minor,
+        discount_percent: row.discount_percent,
+        currency: row.currency,
+        status: row.status,
+        download_url: `/booklets/${row.id}/download`,
+        created_at: row.created_at,
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' }
+  );
+}
+
+async function handleMyBooklets(request, url, env) {
+  const auth = await requireAuthenticatedUser(request, env, url);
+  if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+  await ensureBookletTable(env.DB);
+  const rows =
+    (
+      await env.DB.prepare(
+        `SELECT id, title, skus_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, created_at, updated_at
+         FROM custom_booklets
+         WHERE LOWER(buyer_email) = ? AND status = 'ready'
+         ORDER BY created_at DESC LIMIT 50`
+      )
+        .bind(auth.email)
+        .all()
+    ).results || [];
+
+  const booklets = rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    skus: parseJsonSafe(r.skus_json) || [],
+    amount_minor: r.amount_minor,
+    subtotal_minor: r.subtotal_minor,
+    discount_percent: r.discount_percent,
+    currency: r.currency,
+    status: r.status,
+    provider: r.provider,
+    download_url: `https://commerce.sodesign.no/booklets/${r.id}/download`,
+    created_at: r.created_at,
+  }));
+
+  return jsonResponse({ success: true, email: auth.email, count: booklets.length, booklets });
+}
+
 async function handleDownloadBookletPdf(bookletId, request, env) {
   await ensureBookletTable(env.DB);
   const row = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
@@ -1445,6 +1535,13 @@ export default {
       }
       if (path === '/public/booklet/checkout' && method === 'POST') {
         return handlePublicBookletCheckout(request, env);
+      }
+      const pubBookletMatch = /^\/public\/booklet\/([^/]+)$/.exec(path);
+      if (pubBookletMatch && method === 'GET') {
+        return handlePublicGetBooklet(decodeURIComponent(pubBookletMatch[1]), env);
+      }
+      if (path === '/my/booklets' && method === 'GET') {
+        return handleMyBooklets(request, url, env);
       }
       const bookletDownloadMatch = /^\/booklets\/([^/]+)\/download$/.exec(path);
       if (bookletDownloadMatch && method === 'GET') {

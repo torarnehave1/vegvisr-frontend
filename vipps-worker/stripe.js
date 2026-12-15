@@ -188,30 +188,35 @@ export const WORLD_COMMERCE_ORIGINS = {
   'sodesign.no': 'https://commerce.sodesign.no',
 }
 
-export async function fulfillWorldCommerce(env, { worldId, email, sku, provider, providerRef, amountMinor, currency = 'nok' }, deps = {}) {
+export async function fulfillWorldCommerce(env, { worldId, email, sku, bookletId, provider, providerRef, amountMinor, currency = 'nok' }, deps = {}) {
   const world = normWorld(worldId)
   const origin = WORLD_COMMERCE_ORIGINS[world]
   if (!origin) return { skipped: true, reason: `no commerce worker for ${world || '(none)'}` }
   const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
   if (!key) return { skipped: true, reason: 'COMMERCE_SERVICE_KEY not configured' }
-  if (!email || !sku || !provider || !providerRef) {
-    return { skipped: true, reason: 'missing email, sku, provider, or providerRef' }
+  const cleanBookletId = bookletId ? String(bookletId).trim() : ''
+  const cleanSku = sku ? String(sku).trim() : ''
+  if (!email || (!cleanSku && !cleanBookletId) || !provider || !providerRef) {
+    return { skipped: true, reason: 'missing email, sku/bookletId, provider, or providerRef' }
   }
   const fetchFn = deps.fetch || fetch
+  const payload = {
+    email: String(email).trim().toLowerCase(),
+    provider: String(provider).trim().toLowerCase(),
+    provider_ref: String(providerRef).trim(),
+    amount_minor: Number.isInteger(Number(amountMinor)) ? Number(amountMinor) : null,
+    currency: String(currency || 'nok').trim().toLowerCase(),
+  }
+  if (cleanBookletId) payload.booklet_id = cleanBookletId
+  else payload.sku = cleanSku
+
   const res = await fetchFn(`${origin}/internal/fulfill`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Commerce-Service-Key': key,
     },
-    body: JSON.stringify({
-      email: String(email).trim().toLowerCase(),
-      sku: String(sku).trim(),
-      provider: String(provider).trim().toLowerCase(),
-      provider_ref: String(providerRef).trim(),
-      amount_minor: Number.isInteger(Number(amountMinor)) ? Number(amountMinor) : null,
-      currency: String(currency || 'nok').trim().toLowerCase(),
-    }),
+    body: JSON.stringify(payload),
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok || data?.success === false) {
@@ -221,6 +226,59 @@ export async function fulfillWorldCommerce(env, { worldId, email, sku, provider,
 }
 
 export async function createStripeCheckoutSession(env, input, deps = {}) {
+  const worldId = normWorld(input?.worldId)
+  if (!worldId) throw new VippsError('worldId is required for public Stripe checkout.', 400, 'invalid_input')
+  const conn = await resolveStripeConnection(env, { worldId, mode: input?.mode })
+  const baseBack = safeBackUrl(input?.backUrl) || `https://${worldId}/`
+
+  // Custom booklet checkout: fetch authoritative price server-to-server from commerce worker
+  const bookletId = String(input?.bookletId || '').trim()
+  if (bookletId) {
+    if (!/^bk_[a-zA-Z0-9_-]+$/.test(bookletId)) {
+      throw new VippsError('Invalid bookletId format.', 400, 'invalid_input')
+    }
+    const origin = WORLD_COMMERCE_ORIGINS[worldId]
+    if (!origin) throw new VippsError(`No commerce worker configured for world "${worldId}"`, 400, 'invalid_input')
+    const fetchFn = deps.fetch || fetch
+    const bkRes = await fetchFn(`${origin}/public/booklet/${encodeURIComponent(bookletId)}`)
+    const bkData = await bkRes.json().catch(() => ({}))
+    if (!bkRes.ok || !bkData?.booklet) {
+      throw new VippsError(bkData?.error || `Booklet "${bookletId}" not found`, bkRes.status || 404, 'booklet_not_found')
+    }
+    const bk = bkData.booklet
+    if (!Number.isInteger(bk.amount_minor) || bk.amount_minor <= 0) {
+      throw new VippsError('Booklet has no positive price.', 400, 'invalid_input')
+    }
+    const skus = Array.isArray(bk.skus) ? bk.skus : []
+    const successWithBk = appendQueryParam(appendQueryParam(baseBack, 'stripe', 'success'), 'booklet_id', bk.id) + '&session_id={CHECKOUT_SESSION_ID}'
+    const cancelUrl = appendQueryParam(baseBack, 'stripe', 'cancelled')
+    const desc = `${skus.length} ${skus.length === 1 ? 'oppskrift' : 'oppskrifter'}${bk.discount_percent > 0 ? ` (${bk.discount_percent} % hefterabatt)` : ''}`
+    const form = {
+      mode: 'payment',
+      success_url: successWithBk,
+      cancel_url: cancelUrl,
+      'metadata[world_id]': conn.worldId,
+      'metadata[booklet_id]': bk.id,
+      ...(skus.length ? { 'metadata[skus]': skus.join(',') } : {}),
+      ...(input?.customerEmail ? { customer_email: String(input.customerEmail).trim() } : {}),
+      'line_items[0][price_data][currency]': String(bk.currency || 'nok').toLowerCase(),
+      'line_items[0][price_data][unit_amount]': bk.amount_minor,
+      'line_items[0][price_data][product_data][name]': String(bk.title || 'Personlig strikkehefte').slice(0, 120),
+      'line_items[0][price_data][product_data][description]': desc,
+      'line_items[0][quantity]': 1,
+    }
+    const session = await stripeRequest(conn.secretKey, 'POST', '/checkout/sessions', form, deps)
+    return {
+      sessionId: session.id,
+      url: session.url,
+      mode: conn.mode,
+      worldId: conn.worldId,
+      bookletId: bk.id,
+      sku: null,
+      skus,
+    }
+  }
+
   const rawItems = Array.isArray(input?.items) && input.items.length
     ? input.items
     : [{ priceId: input?.priceId, sku: input?.sku, priceLabel: input?.priceLabel, quantity: input?.quantity || 1 }]
@@ -239,10 +297,6 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
     }
   })
 
-  const worldId = normWorld(input?.worldId)
-  if (!worldId) throw new VippsError('worldId is required for public Stripe checkout.', 400, 'invalid_input')
-  const conn = await resolveStripeConnection(env, { worldId, mode: input?.mode })
-  const baseBack = safeBackUrl(input?.backUrl) || `https://${worldId}/`
   const successUrl = appendQueryParam(baseBack, 'stripe', 'success') + '&session_id={CHECKOUT_SESSION_ID}'
   const cancelUrl = appendQueryParam(baseBack, 'stripe', 'cancelled')
 
@@ -315,8 +369,25 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
     }
   }
 
+  const bookletId = String(session.metadata?.booklet_id || '').trim() || null
   const fulfillments = []
-  if (paid && email && skuEntries.length > 0) {
+  if (paid && email && bookletId) {
+    const targetWorld = session.metadata?.world_id || conn.worldId
+    const f = await fulfillWorldCommerce(
+      env,
+      {
+        worldId: targetWorld,
+        email,
+        bookletId,
+        provider: 'stripe',
+        providerRef: session.id,
+        amountMinor: session.amount_total ?? null,
+        currency: session.currency || 'nok',
+      },
+      deps,
+    )
+    fulfillments.push(f)
+  } else if (paid && email && skuEntries.length > 0) {
     const targetWorld = session.metadata?.world_id || conn.worldId
     for (const entry of skuEntries) {
       const f = await fulfillWorldCommerce(
@@ -337,12 +408,15 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
   }
 
   const skus = skuEntries.map((e) => e.sku)
+  const targetOrigin = WORLD_COMMERCE_ORIGINS[normWorld(session.metadata?.world_id || conn.worldId)] || null
   return {
     sessionId: session.id,
     status: session.status || 'unknown',
     paymentStatus: session.payment_status || 'unpaid',
     paid,
     email,
+    bookletId,
+    downloadUrl: bookletId && targetOrigin ? `${targetOrigin}/booklets/${encodeURIComponent(bookletId)}/download` : null,
     sku: skus[0] || null,
     skus,
     amountTotal: session.amount_total ?? null,

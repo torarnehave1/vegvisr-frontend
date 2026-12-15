@@ -343,6 +343,8 @@ export function renderBookletBuilderHtml() {
 </header>
 
 <main>
+  <div id="return-banner" class="notice hidden" style="margin:0 0 20px"></div>
+
   <div class="hero">
     <div class="eyebrow">Stine Oksvold Design · Personlig strikkehefte</div>
     <h1>Bygg ditt eget strikkehefte</h1>
@@ -369,6 +371,9 @@ export function renderBookletBuilderHtml() {
       <label class="field-label" for="booklet-title">Tittel på forsiden</label>
       <input id="booklet-title" class="text-input" type="text" maxlength="90" value="Mitt strikkehefte" placeholder="F.eks. Hyttestrikk 2026">
 
+      <label class="field-label" for="buyer-email">E-post (for kvittering og Min side)</label>
+      <input id="buyer-email" class="text-input" type="email" autocomplete="email" placeholder="navn@eksempel.no">
+
       <div id="selected-list" class="selected-list">
         <div class="empty">Velg oppskrifter fra listen til venstre for å bygge heftet ditt.</div>
       </div>
@@ -392,7 +397,8 @@ export function renderBookletBuilderHtml() {
 
       <div class="actions-col">
         <button id="btn-preview-pdf" class="btn full" type="button" disabled>Forhåndsvis hefte (PDF)</button>
-        <button id="btn-order-booklet" class="btn primary full" type="button" disabled>Opprett hefte-bestilling</button>
+        <button id="btn-pay-vipps" class="btn vipps full" type="button" disabled>Betal med Vipps</button>
+        <button id="btn-pay-stripe" class="btn primary full" type="button" disabled>Betal med kort (Stripe)</button>
       </div>
       <div id="sidebar-msg" class="notice hidden"></div>
     </aside>
@@ -405,6 +411,9 @@ export function renderBookletBuilderHtml() {
 
 <script>
 (function () {
+  var VIPPS_API = 'https://api.vegvisr.org/vipps';
+  var WORLD = 'sodesign.no';
+
   var state = {
     patterns: [],
     selectedSkus: [],
@@ -514,12 +523,14 @@ export function renderBookletBuilderHtml() {
     if (!count) {
       root.innerHTML = '<div class="empty">Velg oppskrifter fra listen til venstre for å bygge heftet ditt.</div>';
       document.getElementById('btn-preview-pdf').disabled = true;
-      document.getElementById('btn-order-booklet').disabled = true;
+      document.getElementById('btn-pay-vipps').disabled = true;
+      document.getElementById('btn-pay-stripe').disabled = true;
       return;
     }
 
     document.getElementById('btn-preview-pdf').disabled = false;
-    document.getElementById('btn-order-booklet').disabled = false;
+    document.getElementById('btn-pay-vipps').disabled = false;
+    document.getElementById('btn-pay-stripe').disabled = false;
 
     root.innerHTML = state.selectedSkus.map(function (sku, idx) {
       var p = findPattern(sku) || { sku: sku, name: sku, amount_minor: 0 };
@@ -641,31 +652,142 @@ export function renderBookletBuilderHtml() {
     }
   }
 
-  async function createBookletOrder() {
+  async function createBookletRecord(requireEmail) {
+    var title = (document.getElementById('booklet-title').value || 'Mitt strikkehefte').trim();
+    var email = (document.getElementById('buyer-email').value || '').trim().toLowerCase();
+    if (requireEmail && (!email || email.indexOf('@') < 1)) {
+      throw new Error('Skriv inn e-postadressen din slik at heftet blir tilgjengelig på Min side.');
+    }
+    var res = await fetch('/public/booklet/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title, skus: state.selectedSkus, email: email || undefined })
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok || !data.success) throw new Error(data.error || 'Kunne ikke opprette hefte');
+    return { booklet: data.booklet, email: email };
+  }
+
+  async function payWithVipps() {
     if (!state.selectedSkus.length) return;
-    var btn = document.getElementById('btn-order-booklet');
+    var btn = document.getElementById('btn-pay-vipps');
     btn.disabled = true;
-    btn.textContent = 'Oppretter hefte…';
+    btn.textContent = 'Starter Vipps…';
     showMsg('');
     try {
-      var title = (document.getElementById('booklet-title').value || 'Mitt strikkehefte').trim();
-      var res = await fetch('/public/booklet/checkout', {
+      var created = await createBookletRecord(true);
+      var bk = created.booklet;
+      var res = await fetch(VIPPS_API + '/commerce-checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title, skus: state.selectedSkus })
+        body: JSON.stringify({
+          worldId: WORLD,
+          bookletId: bk.id,
+          buyerEmail: created.email,
+          backUrl: location.origin + '/hefte?vipps=success&booklet_id=' + encodeURIComponent(bk.id)
+        })
       });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok || !data.success) throw new Error(data.error || 'Kunne ikke opprette hefte');
-      showMsg(
-        'Heftet «' + data.booklet.title + '» er opprettet (ID: ' + data.booklet.id + ', totalpris: ' +
-        fmtKr(data.booklet.amount_minor) + '). Klar for betaling og utlevering.',
-        false
-      );
+      var out = await res.json().catch(function () { return {}; });
+      if (!res.ok || !out.redirectUrl) throw new Error(out.error || 'Kunne ikke starte Vipps-betaling');
+      location.href = out.redirectUrl;
     } catch (e) {
       showMsg(e.message, true);
-    } finally {
       btn.disabled = !state.selectedSkus.length;
-      btn.textContent = 'Opprett hefte-bestilling';
+      btn.textContent = 'Betal med Vipps';
+    }
+  }
+
+  async function payWithStripe() {
+    if (!state.selectedSkus.length) return;
+    var btn = document.getElementById('btn-pay-stripe');
+    btn.disabled = true;
+    btn.textContent = 'Starter Stripe…';
+    showMsg('');
+    try {
+      var created = await createBookletRecord(false);
+      var bk = created.booklet;
+      var res = await fetch(VIPPS_API + '/stripe/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          worldId: WORLD,
+          bookletId: bk.id,
+          customerEmail: created.email || undefined,
+          backUrl: location.origin + '/hefte'
+        })
+      });
+      var out = await res.json().catch(function () { return {}; });
+      if (!res.ok || !out.url) throw new Error(out.error || 'Kunne ikke starte Stripe Checkout');
+      location.href = out.url;
+    } catch (e) {
+      showMsg(e.message, true);
+      btn.disabled = !state.selectedSkus.length;
+      btn.textContent = 'Betal med kort (Stripe)';
+    }
+  }
+
+  function showReturnBanner(html, isErr) {
+    var el = document.getElementById('return-banner');
+    el.innerHTML = html;
+    el.className = 'notice' + (isErr ? ' err' : '');
+  }
+
+  async function checkPaymentReturn() {
+    var sp = new URLSearchParams(location.search);
+    var stripeState = sp.get('stripe');
+    var sessionId = sp.get('session_id');
+    var vippsState = sp.get('vipps');
+    var bookletId = sp.get('booklet_id');
+
+    if (stripeState === 'cancelled' || vippsState === 'cancelled') {
+      showReturnBanner('Betalingen ble avbrutt. Du kan fortsette å tilpasse heftet ditt når du vil.', true);
+      return;
+    }
+
+    if (stripeState === 'success' && sessionId) {
+      showReturnBanner('Bekrefter kortbetaling og klargjør strikkeheftet ditt…', false);
+      try {
+        var res = await fetch(VIPPS_API + '/stripe/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: sessionId, worldId: WORLD })
+        });
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok || !data.paid) throw new Error(data.error || 'Betalingen er ikke bekreftet ennå.');
+        var dlUrl = data.downloadUrl || (bookletId ? '/booklets/' + encodeURIComponent(bookletId) + '/download' : '');
+        showReturnBanner(
+          '<strong>Takk for kjøpet!</strong> Strikkeheftet ditt er klart og lagt til på Min side.' +
+          (dlUrl ? ' <a class="btn primary sm" style="margin-left:10px" href="' + esc(dlUrl) + '">Last ned hefte (PDF)</a>' : '') +
+          ' <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:10px">Gå til Min side →</a>',
+          false
+        );
+      } catch (e) {
+        showReturnBanner('Kunne ikke bekrefte betaling: ' + esc(e.message), true);
+      }
+      return;
+    }
+
+    if (vippsState === 'success' && bookletId) {
+      showReturnBanner('Sjekker status på strikkeheftet ditt…', false);
+      try {
+        var bRes = await fetch('/public/booklet/' + encodeURIComponent(bookletId));
+        var bData = await bRes.json().catch(function () { return {}; });
+        if (bRes.ok && bData.booklet && bData.booklet.status === 'ready') {
+          showReturnBanner(
+            '<strong>Takk for kjøpet!</strong> Strikkeheftet «' + esc(bData.booklet.title) + '» er klart.' +
+            ' <a class="btn primary sm" style="margin-left:10px" href="' + esc(bData.booklet.download_url) + '">Last ned hefte (PDF)</a>' +
+            ' <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:10px">Gå til Min side →</a>',
+            false
+          );
+        } else {
+          showReturnBanner(
+            'Vipps-betalingen registreres. Last siden på nytt om noen sekunder, eller sjekk <a href="https://minside.sodesign.no/" style="font-weight:700">Min side →</a>',
+            false
+          );
+        }
+      } catch (e) {
+        showReturnBanner('Kunne ikke hente heftestatus: ' + esc(e.message), true);
+      }
     }
   }
 
@@ -687,8 +809,10 @@ export function renderBookletBuilderHtml() {
     renderGrid();
   });
   document.getElementById('btn-preview-pdf').addEventListener('click', previewPdf);
-  document.getElementById('btn-order-booklet').addEventListener('click', createBookletOrder);
+  document.getElementById('btn-pay-vipps').addEventListener('click', payWithVipps);
+  document.getElementById('btn-pay-stripe').addEventListener('click', payWithStripe);
 
+  checkPaymentReturn();
   loadPatterns();
 })();
 </script>

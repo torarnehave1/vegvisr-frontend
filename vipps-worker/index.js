@@ -179,9 +179,27 @@ export default {
           const effEnv = meta?.worldId ? await resolveVippsEnvForWorld(env, meta.worldId) : env
           const effCfg = resolveConfig(effEnv)
           const data = await getPayment(effEnv, ref)
+          const state = derivePaymentState(data)
+          // Idempotent fulfillment on return for custom booklets (also handled on webhook)
+          if ((state === 'AUTHORIZED' || state === 'CAPTURED') && meta?.worldId && /^bk_[a-zA-Z0-9_-]+$/.test(String(meta?.productId || '')) && meta?.buyerEmail) {
+            try {
+              const f = await fulfillWorldCommerce(env, {
+                worldId: meta.worldId,
+                email: meta.buyerEmail,
+                bookletId: meta.productId,
+                provider: 'vipps',
+                providerRef: ref,
+                amountMinor: data?.amount?.value ?? meta.amountMinor ?? null,
+                currency: data?.amount?.currency || meta.currency || 'nok',
+              })
+              console.log(JSON.stringify({ event: 'vipps_return_booklet_fulfill', reference: ref, bookletId: meta.productId, ...f }))
+            } catch (fErr) {
+              console.error(JSON.stringify({ event: 'vipps_return_booklet_fulfill_error', reference: ref, error: fErr?.message }))
+            }
+          }
           return renderReturnPage({
             reference: data?.reference || ref,
-            state: derivePaymentState(data),
+            state,
             amountMinor: data?.amount?.value,
             currency: data?.amount?.currency,
             description: data?.paymentDescription,
@@ -207,19 +225,33 @@ export default {
         if ((res.state === 'AUTHORIZED' || res.state === 'CAPTURED') && res.reference) {
           try {
             const meta = await getStoredPaymentMeta(env, res.reference).catch(() => null)
-            const skus = String(meta?.productId || '').split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
-            if (meta?.worldId && skus.length > 0 && meta?.buyerEmail) {
-              for (const sku of skus) {
-                const f = await fulfillWorldCommerce(env, {
-                  worldId: meta.worldId,
-                  email: meta.buyerEmail,
-                  sku,
-                  provider: 'vipps',
-                  providerRef: skus.length > 1 ? `${res.reference}:${sku}` : res.reference,
-                  amountMinor: skus.length === 1 ? (meta.amountMinor ?? null) : null,
-                  currency: meta.currency || 'nok',
-                })
-                console.log(JSON.stringify({ event: 'vipps_commerce_fulfill', reference: res.reference, sku, ...f }))
+            const rawProdId = String(meta?.productId || '').trim()
+            if (meta?.worldId && /^bk_[a-zA-Z0-9_-]+$/.test(rawProdId) && meta?.buyerEmail) {
+              const f = await fulfillWorldCommerce(env, {
+                worldId: meta.worldId,
+                email: meta.buyerEmail,
+                bookletId: rawProdId,
+                provider: 'vipps',
+                providerRef: res.reference,
+                amountMinor: meta.amountMinor ?? null,
+                currency: meta.currency || 'nok',
+              })
+              console.log(JSON.stringify({ event: 'vipps_commerce_booklet_fulfill', reference: res.reference, bookletId: rawProdId, ...f }))
+            } else {
+              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
+              if (meta?.worldId && skus.length > 0 && meta?.buyerEmail) {
+                for (const sku of skus) {
+                  const f = await fulfillWorldCommerce(env, {
+                    worldId: meta.worldId,
+                    email: meta.buyerEmail,
+                    sku,
+                    provider: 'vipps',
+                    providerRef: skus.length > 1 ? `${res.reference}:${sku}` : res.reference,
+                    amountMinor: skus.length === 1 ? (meta.amountMinor ?? null) : null,
+                    currency: meta.currency || 'nok',
+                  })
+                  console.log(JSON.stringify({ event: 'vipps_commerce_fulfill', reference: res.reference, sku, ...f }))
+                }
               }
             }
           } catch (err) {
@@ -353,6 +385,37 @@ export default {
         const worldId = String(body.worldId || '').trim().toLowerCase()
         const origin = WORLD_COMMERCE_ORIGINS[worldId]
         if (!origin) return json({ error: `No commerce worker configured for world "${worldId}"` }, 400)
+
+        // Custom booklet Vipps checkout (authoritative price fetched from commerce worker)
+        const bookletId = String(body.bookletId || '').trim()
+        if (bookletId) {
+          if (!/^bk_[a-zA-Z0-9_-]+$/.test(bookletId)) {
+            return json({ error: 'Invalid bookletId format' }, 400)
+          }
+          const bkRes = await fetch(`${origin}/public/booklet/${encodeURIComponent(bookletId)}`)
+          const bkData = await bkRes.json().catch(() => ({}))
+          if (!bkRes.ok || !bkData?.booklet) {
+            return json({ error: bkData?.error || `Booklet "${bookletId}" not found` }, bkRes.status || 404)
+          }
+          const bk = bkData.booklet
+          if (!Number.isInteger(bk.amount_minor) || bk.amount_minor <= 0) {
+            return json({ error: 'Booklet has no positive price' }, 400)
+          }
+          const backUrl = body.backUrl || request.headers.get('Referer') || request.headers.get('Origin') || `https://${worldId}/`
+          const effEnv = await resolveVippsEnvForWorld(env, worldId)
+          const res = await createPayment(effEnv, {
+            amountMinor: bk.amount_minor,
+            currency: String(bk.currency || 'NOK').toUpperCase(),
+            description: String(bk.title || 'Personlig strikkehefte').slice(0, 100),
+            productId: bk.id,
+            worldId,
+            backUrl,
+            buyerEmail: body.buyerEmail ? String(body.buyerEmail).trim().toLowerCase() : undefined,
+          })
+          console.log(JSON.stringify({ event: 'vipps_commerce_booklet_checkout_created', worldId, bookletId: bk.id, reference: res.reference, amountMinor: bk.amount_minor }))
+          return json({ ok: true, ...res, bookletId: bk.id, skus: bk.skus || [] }, 201)
+        }
+
         const rawItems = Array.isArray(body.items) && body.items.length
           ? body.items
           : body.sku ? [{ sku: body.sku, priceLabel: body.priceLabel }] : []
