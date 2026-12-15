@@ -1252,6 +1252,26 @@ var email_worker_default = {
           const body = await request.json();
           let { senderEmail, authEmail, fromEmail, appPassword: appPassword2, toEmail, subject, html } = body || {};
           const { userEmail: userEmail2, accountId: accountId2 } = body || {};
+          const copyList = (v) => (Array.isArray(v) ? v : v ? [v] : []).map((a) => String(a || "").trim().toLowerCase()).filter(Boolean);
+          const ccList = copyList(body?.cc);
+          const bccList = copyList(body?.bcc);
+          const badCopy = [...ccList, ...bccList].find((a) => !isValidEmail(a));
+          if (badCopy) {
+            return addCorsHeaders(
+              new Response(
+                JSON.stringify({ success: false, error: `cc/bcc contains an invalid address: ${badCopy}` }),
+                { status: 400, headers: { "Content-Type": "application/json" } }
+              )
+            );
+          }
+          if (1 + ccList.length + bccList.length > 50) {
+            return addCorsHeaders(
+              new Response(
+                JSON.stringify({ success: false, error: "At most 50 recipients across to, cc and bcc." }),
+                { status: 400, headers: { "Content-Type": "application/json" } }
+              )
+            );
+          }
           const auth = await requireOwnership(request, env2, userEmail2 || authEmail || senderEmail);
           if (!auth.ok)
             return authFailResponse(auth);
@@ -1325,6 +1345,8 @@ var email_worker_default = {
               authEmail: smtpUser,
               fromEmail: fromEmail || senderEmail,
               toEmail,
+              ...(ccList.length ? { cc: ccList } : {}),
+              ...(bccList.length ? { bcc: bccList } : {}),
               subject,
               body: html
             })
@@ -1391,11 +1413,14 @@ var email_worker_default = {
               console.error("[email-worker] Failed to stamp verifiedAt:", vErr);
             }
           }
+          const resultPayload = parsed && typeof parsed === "object"
+            ? { ...parsed, cc: ccList.length, bcc: bccList.length }
+            : { raw: parsed, cc: ccList.length, bcc: bccList.length };
           return addCorsHeaders(
             new Response(
               JSON.stringify({
                 success: true,
-                result: parsed
+                result: resultPayload
               }),
               { status: 200, headers: { "Content-Type": "application/json" } }
             )
@@ -1685,11 +1710,14 @@ var email_worker_default = {
           } catch (storeErr) {
             console.error("[email-worker] Failed to store sent copy:", storeErr);
           }
+          const resultPayload = parsed && typeof parsed === "object"
+            ? { ...parsed, cc: ccList.length, bcc: bccList.length }
+            : { raw: parsed, cc: ccList.length, bcc: bccList.length };
           return addCorsHeaders(
             new Response(
               JSON.stringify({
                 success: true,
-                result: parsed
+                result: resultPayload
               }),
               { status: 200, headers: { "Content-Type": "application/json" } }
             )

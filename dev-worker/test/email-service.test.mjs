@@ -132,14 +132,17 @@ test('a grant whose account lost its credential is refused as stale', async () =
   assert.match(r.message, /no credential is stored/)
 })
 
-// Not arbitrary: email-worker's gmail route has no ownership check at all and the worker is
-// public, so delegating through it would hand out something already reachable without us.
-test('only cf-email-service accounts can be used', async () => {
+test('only cf-email-service and gmail accounts can be used', async () => {
   const { env, raw } = world()
-  seedSenders(raw, 'torarne@example.com', [{ email: 'me@gmail.com', accountType: 'gmail' }])
-  const r = await email.resolveSenderAccess(env, { fromEmail: 'me@gmail.com', actor: actorFor('torarne@example.com') })
-  assert.equal(r.ok, false)
-  assert.equal(r.code, gs.ERR.INVALID_INPUT)
+  seedSenders(raw, 'torarne@example.com', [
+    { email: 'me@gmail.com', accountType: 'gmail' },
+    { email: 'legacy@example.com', accountType: 'smtp' },
+  ])
+  const okGmail = await email.resolveSenderAccess(env, { fromEmail: 'me@gmail.com', actor: actorFor('torarne@example.com') })
+  assert.equal(okGmail.ok, true)
+  const badType = await email.resolveSenderAccess(env, { fromEmail: 'legacy@example.com', actor: actorFor('torarne@example.com') })
+  assert.equal(badType.ok, false)
+  assert.equal(badType.code, gs.ERR.INVALID_INPUT)
 })
 
 test('an unauthenticated or e-mail-less actor is refused before any lookup', async () => {
@@ -1123,9 +1126,7 @@ test('since is turned into an IMAP date, and nonsense is refused before connecti
   assert.equal(imap.calls.length, 1)
 })
 
-// Reading is not sending: a Gmail address on your own profile may be READ over IMAP (with an app
-// password held by user-keys-worker), while sending as it stays refused.
-test('a gmail address on your own profile may be read, but still not sent from', async () => {
+test('a gmail address on your own profile may be read and sent from', async () => {
   const { env, raw } = world()
   seedSenders(raw, 'torarne@example.com', [{ email: 'me@gmail.com', accountType: 'gmail' }])
   const imap = fakeImap()
@@ -1134,8 +1135,33 @@ test('a gmail address on your own profile may be read, but still not sent from',
   assert.equal(r.ok, true)
   assert.equal(r.basis, 'own-profile')
   assert.equal(imap.calls[0][1].address, 'me@gmail.com')
+  assert.equal(imap.calls[0][1].holderEmail, 'torarne@example.com')
   const send = await email.resolveSenderAccess(env, { fromEmail: 'me@gmail.com', actor: me })
-  assert.equal(send.ok, false, 'the send gate is unchanged')
+  assert.equal(send.ok, true)
+})
+
+test('sending from a secondary gmail account routes to /send-gmail-email, forwards cc/bcc, and auto-files Sent', async () => {
+  const { env, raw, worker } = sendWorld()
+  seedSenders(raw, 'torarne@example.com', [{ id: 'acc-g2', email: 'secondary@gmail.com', accountType: 'gmail' }])
+  const me = actorFor('torarne@example.com')
+  const r = await email.sendEmail(env, {
+    fromEmail: 'secondary@gmail.com',
+    toEmail: 'friend@example.com',
+    cc: ['cc1@example.com'],
+    bcc: ['bcc1@example.com'],
+    subject: 'Multi-Gmail test',
+    bodyHtml: '<p>Hello from secondary Gmail</p>',
+    actor: me,
+  })
+  assert.equal(r.ok, true)
+  assert.equal(worker.calls.length, 1)
+  assert.equal(worker.calls[0].url, 'https://email-worker/send-gmail-email')
+  assert.equal(worker.calls[0].body.userEmail, 'torarne@example.com')
+  assert.equal(worker.calls[0].body.accountId, 'acc-g2')
+  assert.deepEqual(worker.calls[0].body.cc, ['cc1@example.com'])
+  assert.deepEqual(worker.calls[0].body.bcc, ['bcc1@example.com'])
+  assert.deepEqual(r.warnings, [])
+  assert.equal(r.sentCopy, 'filed in [Gmail]/Sent Mail')
 })
 
 test('reading an address that is not on your profile is still refused before connecting', async () => {

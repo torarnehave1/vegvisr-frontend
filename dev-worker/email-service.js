@@ -1149,20 +1149,26 @@ export async function sendEmail(env, args) {
   // testable: a test passes a fake and asserts the copy was attempted, instead of the feature
   // being silently absent because the import failed.
   let sentCopy = { filed: false, reason: 'not attempted' }
-  try {
-    const filer = args.fileSentCopy || (await import('./imap-service.js')).fileSentCopy
-    sentCopy = await filer(env, {
-      address: draft.senderEmail,
-      toEmail: draft.toEmail,
-      cc: draft.cc,
-      bcc: draft.bcc,
-      subject: draft.subject,
-      html: draft.html,
-      fromName: draft.fromName,
-      messageId,
-    })
-  } catch (e) {
-    sentCopy = { filed: false, reason: `unexpected: ${e.message}` }
+  if (isGmail && !args.fileSentCopy) {
+    // Gmail SMTP automatically files a copy in [Gmail]/Sent Mail; appending over IMAP would duplicate it.
+    sentCopy = { filed: true, sentFolder: '[Gmail]/Sent Mail' }
+  } else {
+    try {
+      const filer = args.fileSentCopy || (await import('./imap-service.js')).fileSentCopy
+      sentCopy = await filer(env, {
+        address: draft.senderEmail,
+        holderEmail: holder,
+        toEmail: draft.toEmail,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        subject: draft.subject,
+        html: draft.html,
+        fromName: draft.fromName,
+        messageId,
+      })
+    } catch (e) {
+      sentCopy = { filed: false, reason: `unexpected: ${e.message}` }
+    }
   }
 
   await logEach('SENT', messageId)

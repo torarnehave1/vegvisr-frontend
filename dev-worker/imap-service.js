@@ -259,8 +259,8 @@ async function withImap({ hostname, port, user, password }, work) {
   }
 }
 
-export async function imapFindSentFolder(env, { address }) {
-  const cred = await mailboxCredential(env, address)
+export async function imapFindSentFolder(env, { address, holderEmail = null }) {
+  const cred = await mailboxCredential(env, address, holderEmail)
   if (!cred.ok) return fail(ERR.FORBIDDEN_GRAPH, cred.reason, { address })
 
   return withImap({ hostname: cred.hostname, port: cred.port, user: address, password: cred.password }, async (command) => {
@@ -285,9 +285,9 @@ export async function imapFindSentFolder(env, { address }) {
  * Best-effort BY CONTRACT: the e-mail has already been delivered by the time this runs, so a
  * failure here is a missing copy and never a failed send. It returns a reason instead of throwing.
  */
-export async function imapAppendSent(env, { address, sentFolder, rfc822 }) {
+export async function imapAppendSent(env, { address, holderEmail = null, sentFolder, rfc822 }) {
   if (!sentFolder) return fail(ERR.INVALID_INPUT, 'sentFolder is required.')
-  const cred = await mailboxCredential(env, address)
+  const cred = await mailboxCredential(env, address, holderEmail)
   if (!cred.ok) return fail(ERR.FORBIDDEN_GRAPH, cred.reason, { address })
 
   return withImap({ hostname: cred.hostname, port: cred.port, user: address, password: cred.password }, async (command) => {
@@ -325,8 +325,8 @@ async function rememberSentFolder(env, address, { hostname, port, sentFolder }) 
  * up, because the alternative is a silent stop that nobody notices until they look for an e-mail
  * that is not there.
  */
-export async function fileSentCopy(env, { address, toEmail, cc = [], bcc = [], subject, html, fromName, messageId }) {
-  const cred = await mailboxCredential(env, address)
+export async function fileSentCopy(env, { address, holderEmail = null, toEmail, cc = [], bcc = [], subject, html, fromName, messageId }) {
+  const cred = await mailboxCredential(env, address, holderEmail)
   if (!cred.ok) return { filed: false, reason: cred.reason }
 
   const rfc822 = buildRfc822({ fromEmail: address, fromName, toEmail, cc, bcc, subject, html, messageId })
@@ -334,7 +334,7 @@ export async function fileSentCopy(env, { address, toEmail, cc = [], bcc = [], s
   let folder = cred.sentFolder
   let measured = false
   if (!folder) {
-    const found = await imapFindSentFolder(env, { address })
+    const found = await imapFindSentFolder(env, { address, holderEmail })
     if (!found.ok) return { filed: false, reason: `could not list folders: ${found.message}` }
     if (!found.sentFolder) {
       return { filed: false, reason: `no Sent folder found among: ${found.folders.join(', ')}` }
@@ -343,15 +343,15 @@ export async function fileSentCopy(env, { address, toEmail, cc = [], bcc = [], s
     measured = true
   }
 
-  let res = await imapAppendSent(env, { address, sentFolder: folder, rfc822 })
+  let res = await imapAppendSent(env, { address, holderEmail, sentFolder: folder, rfc822 })
 
   // A remembered name that no longer works earns exactly one re-measure.
   if (!res.ok && !measured) {
-    const found = await imapFindSentFolder(env, { address })
+    const found = await imapFindSentFolder(env, { address, holderEmail })
     if (found.ok && found.sentFolder && found.sentFolder !== folder) {
       folder = found.sentFolder
       measured = true
-      res = await imapAppendSent(env, { address, sentFolder: folder, rfc822 })
+      res = await imapAppendSent(env, { address, holderEmail, sentFolder: folder, rfc822 })
     }
   }
 
