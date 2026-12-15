@@ -23,7 +23,15 @@
 
 import { ADMIN_HTML } from './admin-ui.js';
 import { renderStorefrontHtml } from './storefront-ui.js';
+import { renderBookletBuilderHtml } from './booklet-ui.js';
 import { EMBED_JS } from './embed-js.js';
+import {
+  ensureBookletTable,
+  calculateBookletPrice,
+  extractPatternFromGraph,
+  buildBookletPdf,
+  MAX_BOOKLET_PATTERNS,
+} from './booklet.js';
 
 export const SKU_TYPES = ['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA'];
 export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
@@ -914,6 +922,310 @@ async function handleAdminListMemberships(url, env) {
   return jsonResponse({ success: true, count: rows.length, memberships: rows });
 }
 
+// ---- Custom booklet builder handlers -------------------------------------------------------------
+
+async function loadOppGraphsBySku(graphsDb, rows) {
+  const byGraphId = new Map();
+  const bySku = new Map();
+  if (!graphsDb) return { byGraphId, bySku };
+
+  const explicitIds = [
+    ...new Set(
+      rows.flatMap((r) => [r.graph_id, r.sales_graph_id]).filter(Boolean)
+    ),
+  ];
+
+  try {
+    if (explicitIds.length) {
+      const ph = explicitIds.map(() => '?').join(', ');
+      const res = await graphsDb
+        .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE id IN (${ph})`)
+        .bind(...explicitIds)
+        .all();
+      for (const row of res.results || []) {
+        const extracted = extractPatternFromGraph(row);
+        if (extracted) {
+          byGraphId.set(row.id, extracted);
+          if (extracted.sku) bySku.set(extracted.sku, extracted);
+        }
+      }
+    }
+
+    // Also discover SOD-OPP-* graphs in the world by title prefix so pilot graphs work immediately
+    const pilotRes = await graphsDb
+      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE 'SOD-OPP-%' LIMIT 100`)
+      .all();
+    for (const row of pilotRes.results || []) {
+      const extracted = extractPatternFromGraph(row);
+      if (!extracted) continue;
+      byGraphId.set(row.id, extracted);
+      const skuMatch = /^(SOD-OPP-\d{4})\b/i.exec(String(row.title || ''));
+      const skuKey = extracted.sku || (skuMatch ? skuMatch[1].toUpperCase() : null);
+      if (skuKey && !bySku.has(skuKey)) {
+        bySku.set(skuKey, extracted);
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to product metadata without graph enrichment
+  }
+
+  return { byGraphId, bySku };
+}
+
+async function resolveBookletPatterns(env, requestedSkus = null) {
+  let rows = [];
+  if (Array.isArray(requestedSkus) && requestedSkus.length) {
+    const placeholders = requestedSkus.map(() => '?').join(', ');
+    rows =
+      (
+        await env.DB.prepare(
+          `SELECT sku, type, name, family, graph_id, sales_graph_id, status
+           FROM products WHERE type = 'OPP' AND sku IN (${placeholders})`
+        )
+          .bind(...requestedSkus)
+          .all()
+      ).results || [];
+  } else {
+    rows =
+      (
+        await env.DB.prepare(
+          `SELECT sku, type, name, family, graph_id, sales_graph_id, status
+           FROM products WHERE type = 'OPP' AND status IN ('active', 'draft') ORDER BY sku ASC`
+        ).all()
+      ).results || [];
+  }
+
+  const [prices, { byGraphId, bySku }] = await Promise.all([
+    loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
+    loadOppGraphsBySku(env.GRAPHS_DB, rows),
+  ]);
+
+  const enrichedAll = attachPrices(rows, prices).map((prod) => {
+    const oppGraph =
+      (prod.graph_id && byGraphId.get(prod.graph_id)) || bySku.get(prod.sku) || null;
+    const salesGraph = prod.sales_graph_id ? byGraphId.get(prod.sales_graph_id) : null;
+    const primaryPrice =
+      prod.prices.find((p) => p.amount_minor > 0) || prod.prices[0] || null;
+
+    return {
+      sku: prod.sku,
+      name: prod.name,
+      family: prod.family || null,
+      status: prod.status,
+      is_pilot: prod.status !== 'active',
+      graph_id: prod.graph_id || oppGraph?.graph_id || null,
+      cover_image: oppGraph?.cover_image || salesGraph?.cover_image || null,
+      excerpt: oppGraph?.excerpt || salesGraph?.excerpt || null,
+      pdf_url: oppGraph?.pdf_url || null,
+      has_pdf: Boolean(oppGraph?.has_pdf),
+      pdf_pages: oppGraph?.pages || null,
+      amount_minor: primaryPrice ? primaryPrice.amount_minor : 0,
+      currency: primaryPrice ? primaryPrice.currency : 'nok',
+      price_label: primaryPrice ? primaryPrice.label : null,
+    };
+  });
+
+  if (Array.isArray(requestedSkus) && requestedSkus.length) {
+    const map = new Map(enrichedAll.map((p) => [p.sku, p]));
+    return requestedSkus.map((s) => map.get(s)).filter(Boolean);
+  }
+
+  // In catalog listing: show active OPP products OR pilot draft products that have a linked OPP graph + price
+  return enrichedAll.filter(
+    (p) => p.amount_minor > 0 && (!p.is_pilot || Boolean(p.graph_id))
+  );
+}
+
+function normalizeBookletSkus(rawSkus, prefix) {
+  if (!Array.isArray(rawSkus)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const s of rawSkus) {
+    const parsed = parseSku(s, prefix);
+    if (!parsed || parsed.type !== 'OPP') continue;
+    if (seen.has(parsed.sku)) continue;
+    seen.add(parsed.sku);
+    out.push(parsed.sku);
+    if (out.length >= MAX_BOOKLET_PATTERNS) break;
+  }
+  return out;
+}
+
+async function handlePublicBookletPatterns(env) {
+  const patterns = await resolveBookletPatterns(env);
+  const publicPatterns = patterns.map(({ pdf_url, ...pub }) => pub);
+  const samplePricing = calculateBookletPrice([]);
+  return jsonResponse(
+    {
+      success: true,
+      world: env.WORLD_DOMAIN || 'sodesign.no',
+      count: publicPatterns.length,
+      tiers: samplePricing.tiers,
+      patterns: publicPatterns,
+    },
+    200,
+    { 'Cache-Control': 'public, max-age=60' }
+  );
+}
+
+async function handlePublicBookletPrice(request, env) {
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  if (!skus.length) {
+    return jsonResponse({ success: true, pricing: calculateBookletPrice([]) });
+  }
+  const patterns = await resolveBookletPatterns(env, skus);
+  if (!patterns.length) {
+    return jsonResponse({ success: false, error: 'Ingen gyldige oppskrifter funnet' }, 404);
+  }
+  const pricing = calculateBookletPrice(patterns);
+  return jsonResponse({ success: true, pricing });
+}
+
+async function handlePublicBookletPreviewPdf(request, env) {
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  if (!skus.length) {
+    return jsonResponse({ success: false, error: 'Velg minst én oppskrift for forhåndsvisning' }, 400);
+  }
+  const title = String(body.data?.title || 'Mitt strikkehefte').trim().slice(0, 90) || 'Mitt strikkehefte';
+  const patterns = await resolveBookletPatterns(env, skus);
+  if (!patterns.length) {
+    return jsonResponse({ success: false, error: 'Ingen gyldige oppskrifter funnet' }, 404);
+  }
+
+  // Public preview never embeds paid full pattern PDFs; it renders cover + TOC + overview pages
+  const previewPatterns = patterns.map((p) => ({ ...p, pdf_url: null }));
+  const { pdfBytes, pageCount } = await buildBookletPdf({
+    title,
+    patterns: previewPatterns,
+    isPreview: true,
+  });
+
+  return new Response(pdfBytes, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': 'inline; filename="forhandsvisning-strikkehefte.pdf"',
+      'X-Booklet-Pages': String(pageCount),
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+async function handlePublicBookletCheckout(request, env) {
+  await ensureBookletTable(env.DB);
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+
+  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  if (!skus.length) {
+    return jsonResponse({ success: false, error: 'Velg minst én oppskrift' }, 400);
+  }
+
+  const patterns = await resolveBookletPatterns(env, skus);
+  if (patterns.length !== skus.length) {
+    const found = new Set(patterns.map((p) => p.sku));
+    const missing = skus.filter((s) => !found.has(s));
+    return jsonResponse({ success: false, error: `Ukjente oppskrifter: ${missing.join(', ')}` }, 404);
+  }
+
+  const pricing = calculateBookletPrice(patterns);
+  if (pricing.total_minor <= 0) {
+    return jsonResponse({ success: false, error: 'Valgte oppskrifter mangler pris' }, 400);
+  }
+
+  const id = `bk_${crypto.randomUUID().slice(0, 12)}`;
+  const title = String(body.data?.title || 'Mitt strikkehefte').trim().slice(0, 90) || 'Mitt strikkehefte';
+  const buyerEmail = body.data?.email ? String(body.data.email).trim().toLowerCase() : null;
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO custom_booklets
+      (id, order_id, buyer_email, title, skus_json, amount_minor, subtotal_minor, discount_percent, currency, status, provider, provider_ref, created_at, updated_at)
+     VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', NULL, NULL, ?, ?)`
+  )
+    .bind(
+      id,
+      buyerEmail,
+      title,
+      JSON.stringify(skus),
+      pricing.total_minor,
+      pricing.subtotal_minor,
+      pricing.discount_percent,
+      pricing.currency,
+      now,
+      now
+    )
+    .run();
+
+  return jsonResponse(
+    {
+      success: true,
+      booklet: {
+        id,
+        title,
+        skus,
+        amount_minor: pricing.total_minor,
+        subtotal_minor: pricing.subtotal_minor,
+        discount_percent: pricing.discount_percent,
+        currency: pricing.currency,
+        status: 'pending_payment',
+        download_url: `/booklets/${id}/download`,
+      },
+      pricing,
+    },
+    201
+  );
+}
+
+async function handleDownloadBookletPdf(bookletId, request, env) {
+  await ensureBookletTable(env.DB);
+  const row = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
+    .bind(bookletId)
+    .first();
+  if (!row) return jsonResponse({ success: false, error: 'Booklet not found' }, 404);
+
+  const isServiceOrAdmin = hasValidServiceKey(request, env);
+  if (row.status !== 'ready' && !isServiceOrAdmin) {
+    return jsonResponse({ success: false, error: 'Booklet is not paid/ready for download yet' }, 403);
+  }
+
+  const skus = parseJsonSafe(row.skus_json);
+  if (!Array.isArray(skus) || !skus.length) {
+    return jsonResponse({ success: false, error: 'Booklet has no patterns' }, 400);
+  }
+
+  const patterns = await resolveBookletPatterns(env, skus);
+  const { pdfBytes, pageCount } = await buildBookletPdf({
+    title: row.title,
+    buyerEmail: row.buyer_email,
+    patterns,
+    isPreview: false,
+    fetchPdf: env._pdfFetch,
+  });
+
+  const slug = String(row.title || 'strikkehefte')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'strikkehefte';
+
+  return new Response(pdfBytes, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${slug}.pdf"`,
+      'X-Booklet-Pages': String(pageCount),
+      'Cache-Control': 'private, no-store',
+    },
+  });
+}
+
 // ---- Internal webhook fulfillment (vipps-worker -> commerce-worker) ------------------------------
 
 async function handleInternalFulfill(request, env) {
@@ -924,6 +1236,80 @@ async function handleInternalFulfill(request, env) {
   const body = await readJson(request);
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
   const d = body.data || {};
+
+  // Custom booklet fulfillment branch
+  if (d.booklet_id) {
+    await ensureBookletTable(env.DB);
+    const email = String(d.email || '').trim().toLowerCase();
+    const provider = String(d.provider || '').trim().toLowerCase();
+    const providerRef = String(d.provider_ref || '').trim();
+    const bookletId = String(d.booklet_id).trim();
+
+    if (!email || !provider || !providerRef) {
+      return jsonResponse({ success: false, error: 'email, provider, and provider_ref are required' }, 400);
+    }
+
+    const booklet = await env.DB.prepare('SELECT * FROM custom_booklets WHERE id = ? LIMIT 1')
+      .bind(bookletId)
+      .first();
+    if (!booklet) return jsonResponse({ success: false, error: `Unknown booklet_id: ${bookletId}` }, 404);
+
+    const skus = parseJsonSafe(booklet.skus_json);
+    if (!Array.isArray(skus) || !skus.length) {
+      return jsonResponse({ success: false, error: 'Booklet has no SKUs' }, 400);
+    }
+
+    const now = new Date().toISOString();
+    const orderId = crypto.randomUUID();
+    const amountMinor = Number.isInteger(Number(d.amount_minor)) ? Number(d.amount_minor) : booklet.amount_minor;
+    const currency = String(d.currency || booklet.currency || 'nok').trim().toLowerCase();
+
+    await env.DB.prepare(
+      `INSERT INTO orders (id, email, product_ref, amount, currency, provider, provider_ref, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?)
+       ON CONFLICT(provider, provider_ref) DO NOTHING`
+    )
+      .bind(orderId, email, bookletId, amountMinor, currency, provider, providerRef, now, now)
+      .run();
+
+    await env.DB.prepare(
+      `UPDATE custom_booklets
+       SET status = 'ready', buyer_email = ?, order_id = COALESCE(order_id, ?), provider = ?, provider_ref = ?, updated_at = ?
+       WHERE id = ?`
+    )
+      .bind(email, orderId, provider, providerRef, now, bookletId)
+      .run();
+
+    for (const sku of skus) {
+      const purchaseId = `${provider}:${providerRef}:${sku}`;
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO purchases (id, sku, email, source, ref, purchased_at, amount_minor, currency, status, imported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
+      )
+        .bind(purchaseId, sku, email, provider, providerRef, now, amountMinor, currency, now)
+        .run();
+
+      await env.DB.prepare(
+        `INSERT INTO grants (id, email, product_ref, kind, source, source_ref, starts_at, ends_at, revoked_at, created_at, created_by)
+         VALUES (?, ?, ?, 'product', ?, ?, ?, NULL, NULL, ?, 'fulfill-booklet')
+         ON CONFLICT(email, product_ref, source, source_ref) DO NOTHING`
+      )
+        .bind(crypto.randomUUID(), email, sku, provider, providerRef, now, now)
+        .run();
+    }
+
+    return jsonResponse({
+      success: true,
+      fulfilled: {
+        booklet_id: bookletId,
+        email,
+        skus,
+        provider,
+        provider_ref: providerRef,
+        download_url: `/booklets/${bookletId}/download`,
+      },
+    });
+  }
 
   const email = String(d.email || '').trim().toLowerCase();
   const parsed = parseSku(d.sku, env.SKU_PREFIX || 'SOD');
@@ -1045,6 +1431,35 @@ export default {
       const pubProdMatch = /^\/public\/products\/([^/]+)$/.exec(path);
       if (pubProdMatch && method === 'GET') {
         return handlePublicProduct(decodeURIComponent(pubProdMatch[1]), env);
+      }
+
+      // Custom booklet builder API & PDF download
+      if (path === '/public/booklet/patterns' && method === 'GET') {
+        return handlePublicBookletPatterns(env);
+      }
+      if (path === '/public/booklet/price' && method === 'POST') {
+        return handlePublicBookletPrice(request, env);
+      }
+      if (path === '/public/booklet/preview-pdf' && method === 'POST') {
+        return handlePublicBookletPreviewPdf(request, env);
+      }
+      if (path === '/public/booklet/checkout' && method === 'POST') {
+        return handlePublicBookletCheckout(request, env);
+      }
+      const bookletDownloadMatch = /^\/booklets\/([^/]+)\/download$/.exec(path);
+      if (bookletDownloadMatch && method === 'GET') {
+        return handleDownloadBookletPdf(decodeURIComponent(bookletDownloadMatch[1]), request, env);
+      }
+
+      // Custom booklet builder UI (served at /hefte)
+      if (path === '/hefte' && method === 'GET') {
+        return new Response(renderBookletBuilderHtml(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+          },
+        });
       }
 
       // Internal fulfillment

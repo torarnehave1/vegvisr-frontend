@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { PDFDocument } from 'pdf-lib';
 import worker from './index.js';
+import { calculateBookletPrice, extractPatternFromGraph, resetBookletTableCacheForTest } from './booklet.js';
 
 function createD1Mock() {
   const sqlite = new DatabaseSync(':memory:');
@@ -327,6 +329,206 @@ const svcHeaders = {
 
   const pubEnded = await call(env, '/public/catalog');
   assert.equal(pubEnded.body.count, 0);
+}
+
+// 7. Custom Booklet Builder (/hefte, pricing, PDF preview, checkout, fulfill, PDF download)
+{
+  resetBookletTableCacheForTest();
+
+  // Verify /hefte UI HTML & inline JS parse cleanly
+  const hefteRes = await worker.fetch(new Request('https://commerce.sodesign.no/hefte'), env);
+  assert.equal(hefteRes.status, 200);
+  assert.match(hefteRes.headers.get('Content-Type') || '', /text\/html/);
+  const hefteHtml = await hefteRes.text();
+  assert.match(hefteHtml, /Bygg ditt eget strikkehefte/);
+  const hefteScripts = [...hefteHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(hefteScripts.length >= 1);
+  for (const m of hefteScripts) new Function(m[1]);
+
+  // Unit test tiered pricing
+  const p2 = calculateBookletPrice([
+    { sku: 'SOD-OPP-0001', name: 'A', amount_minor: 7500 },
+    { sku: 'SOD-OPP-0005', name: 'B', amount_minor: 6000 },
+  ]);
+  assert.equal(p2.discount_percent, 0);
+  assert.equal(p2.total_minor, 13500);
+  assert.equal(p2.next_tier.needed, 1);
+  assert.equal(p2.next_tier.discount_percent, 15);
+
+  const p3 = calculateBookletPrice([
+    { sku: 'SOD-OPP-0001', name: 'A', amount_minor: 7500 },
+    { sku: 'SOD-OPP-0005', name: 'B', amount_minor: 6000 },
+    { sku: 'SOD-OPP-0007', name: 'C', amount_minor: 6000 },
+  ]);
+  assert.equal(p3.subtotal_minor, 19500);
+  assert.equal(p3.discount_percent, 15);
+  assert.equal(p3.total_minor, 16600); // 195 * 0.85 = 165.75 -> 166 kr
+  assert.equal(p3.discount_minor, 2900);
+
+  // Unit test graph extraction (opp-pdf + opp-bilde + opp-oversikt)
+  const extracted = extractPatternFromGraph({
+    id: 'graph-opp-5',
+    title: 'SOD-OPP-0005 · Fjell-balaklava',
+    data: JSON.stringify({
+      nodes: [
+        { id: 'opp-oversikt', type: 'fulltext', info: 'Varm balaklava i norsk ull.', metadata: { sku: 'SOD-OPP-0005' } },
+        { id: 'opp-pdf', type: 'data-node', metadata: { pdfUrl: 'https://cdn.sodesign.no/pdfs/SOD-OPP-0005.pdf', pages: 3 } },
+        { id: 'opp-bilde', type: 'portfolio-image', path: 'https://cdn.sodesign.no/photos/balaklava.jpg' },
+      ],
+    }),
+  });
+  assert.equal(extracted.sku, 'SOD-OPP-0005');
+  assert.equal(extracted.pdf_url, 'https://cdn.sodesign.no/pdfs/SOD-OPP-0005.pdf');
+  assert.equal(extracted.has_pdf, true);
+  assert.equal(extracted.pages, 3);
+  assert.equal(extracted.cover_image, 'https://cdn.sodesign.no/photos/balaklava.jpg');
+
+  // Seed 3 active/pilot OPP products + mock GRAPHS_DB + mock PDF fetch
+  await call(env, '/admin/products/SOD-OPP-0001', {
+    method: 'PATCH',
+    headers: svcHeaders,
+    body: JSON.stringify({ status: 'active' }),
+  });
+  await call(env, '/admin/products', {
+    method: 'POST',
+    headers: svcHeaders,
+    body: JSON.stringify({
+      sku: 'SOD-OPP-0005',
+      name: 'Fjell-balaklava',
+      family: 'Fjellgenseren',
+      status: 'active',
+      prices: [{ label: 'Standard', amount_minor: 6000, currency: 'nok', billing: 'once' }],
+    }),
+  });
+  await call(env, '/admin/products', {
+    method: 'POST',
+    headers: svcHeaders,
+    body: JSON.stringify({
+      sku: 'SOD-OPP-0007',
+      name: 'Fjellvottene',
+      family: 'Fjellgenseren',
+      status: 'active',
+      prices: [{ label: 'Standard', amount_minor: 6000, currency: 'nok', billing: 'once' }],
+    }),
+  });
+
+  // Create a real 2-page PDF in memory to test merging via pdf-lib
+  const samplePdf = await PDFDocument.create();
+  samplePdf.addPage([595.28, 841.89]);
+  samplePdf.addPage([595.28, 841.89]);
+  const samplePdfBytes = await samplePdf.save();
+
+  const graphsSqlite = new DatabaseSync(':memory:');
+  graphsSqlite.exec(`CREATE TABLE knowledge_graphs (id TEXT PRIMARY KEY, title TEXT, description TEXT, data TEXT, updated_at TEXT)`);
+  graphsSqlite
+    .prepare(`INSERT INTO knowledge_graphs (id, title, description, data, updated_at) VALUES (?, ?, ?, ?, ?)`)
+    .run(
+      'g-opp-5',
+      'SOD-OPP-0005 · Fjell-balaklava',
+      'Balaklava',
+      JSON.stringify({
+        nodes: [
+          { id: 'opp-oversikt', type: 'fulltext', info: 'Varm balaklava.', metadata: { sku: 'SOD-OPP-0005' } },
+          { id: 'opp-pdf', type: 'data-node', metadata: { pdfUrl: 'https://cdn.sodesign.no/pdfs/SOD-OPP-0005.pdf', pages: 2 } },
+        ],
+      }),
+      new Date().toISOString()
+    );
+
+  const graphsDbMock = {
+    prepare(sql) {
+      let bound = [];
+      const stmtObj = {
+        bind(...args) { bound = args; return stmtObj; },
+        async all() { return { results: graphsSqlite.prepare(sql).all(...bound) }; },
+      };
+      return stmtObj;
+    },
+  };
+
+  const bookletEnv = {
+    ...env,
+    GRAPHS_DB: graphsDbMock,
+    _pdfFetch: async () => samplePdfBytes,
+  };
+
+  // GET /public/booklet/patterns
+  const patRes = await call(bookletEnv, '/public/booklet/patterns');
+  assert.equal(patRes.status, 200);
+  assert.equal(patRes.body.count, 3);
+  const pat5 = patRes.body.patterns.find((p) => p.sku === 'SOD-OPP-0005');
+  assert.equal(pat5.has_pdf, true);
+  assert.equal(pat5.pdf_url, undefined); // Never leak direct PDF URL publicly
+
+  // POST /public/booklet/price
+  const priceRes = await call(bookletEnv, '/public/booklet/price', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: ['SOD-OPP-0001', 'SOD-OPP-0005', 'SOD-OPP-0007'] }),
+  });
+  assert.equal(priceRes.status, 200);
+  assert.equal(priceRes.body.pricing.discount_percent, 15);
+  assert.equal(priceRes.body.pricing.total_minor, 16600);
+
+  // POST /public/booklet/preview-pdf (cover + TOC + 3 overview pages = 5 pages)
+  const prevRes = await worker.fetch(
+    new Request('https://commerce.sodesign.no/public/booklet/preview-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Hyttestrikk på fjellet', skus: ['SOD-OPP-0001', 'SOD-OPP-0005', 'SOD-OPP-0007'] }),
+    }),
+    bookletEnv
+  );
+  assert.equal(prevRes.status, 200);
+  assert.equal(prevRes.headers.get('Content-Type'), 'application/pdf');
+  const prevDoc = await PDFDocument.load(new Uint8Array(await prevRes.arrayBuffer()));
+  assert.equal(prevDoc.getPageCount(), 5);
+
+  // POST /public/booklet/checkout
+  const chkRes = await call(bookletEnv, '/public/booklet/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Fjellserien min',
+      skus: ['SOD-OPP-0001', 'SOD-OPP-0005', 'SOD-OPP-0007'],
+      email: 'strikker@example.com',
+    }),
+  });
+  assert.equal(chkRes.status, 201);
+  const bookletId = chkRes.body.booklet.id;
+  assert.equal(chkRes.body.booklet.amount_minor, 16600);
+
+  // Download before fulfillment must be rejected (403)
+  const unreadyRes = await call(bookletEnv, `/booklets/${bookletId}/download`);
+  assert.equal(unreadyRes.status, 403);
+
+  // Fulfill booklet order -> marks ready + grants all 3 individual SKUs
+  const fulfillBk = await call(bookletEnv, '/internal/fulfill', {
+    method: 'POST',
+    headers: svcHeaders,
+    body: JSON.stringify({
+      booklet_id: bookletId,
+      email: 'strikker@example.com',
+      provider: 'vipps',
+      provider_ref: 'vipps-booklet-001',
+    }),
+  });
+  assert.equal(fulfillBk.status, 200);
+  assert.equal(fulfillBk.body.fulfilled.skus.length, 3);
+
+  const bkGrants = await call(bookletEnv, '/admin/grants?email=strikker@example.com&active_only=1', { headers: svcHeaders });
+  assert.equal(bkGrants.body.count, 3);
+
+  // Download after fulfillment merges real 2-page PDF for SOD-OPP-0005 + 1-page placeholders for 0001 & 0007
+  // Total pages = 1 (cover) + 1 (TOC) + 1 (0001) + 2 (0005 real PDF) + 1 (0007) = 6 pages
+  const dlRes = await worker.fetch(
+    new Request(`https://commerce.sodesign.no/booklets/${bookletId}/download`),
+    bookletEnv
+  );
+  assert.equal(dlRes.status, 200);
+  assert.equal(dlRes.headers.get('Content-Type'), 'application/pdf');
+  const dlDoc = await PDFDocument.load(new Uint8Array(await dlRes.arrayBuffer()));
+  assert.equal(dlDoc.getPageCount(), 6);
 }
 
 console.log('test-commerce: all passed');

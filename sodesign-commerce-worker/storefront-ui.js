@@ -356,6 +356,7 @@ export function renderStorefrontHtml(initialSku = null) {
     </a>
     <div class="nav-links">
       <a href="/">Nettbutikk</a>
+      <a href="/hefte">Bygg eget hefte</a>
       <a class="cta" href="https://minside.sodesign.no/">Min side</a>
       <a href="/admin" style="color:var(--muted);font-size:13.5px">Admin</a>
       <button id="open-cart-btn" class="cart-btn" type="button">Handlekurv <span id="cart-count" class="cart-badge">0</span></button>
