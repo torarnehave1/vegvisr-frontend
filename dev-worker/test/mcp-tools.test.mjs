@@ -5529,12 +5529,16 @@ describe('realtime recordings, link, transcript and slugs are read tools behind 
     assert.equal(e.code, gs.ERR.GRAPH_NOT_FOUND)
   })
 
-  test('realtime_get_transcript hands the model the transcript text', async () => {
+  test('realtime_get_transcript hands the model the transcript text without duplicating it in JSON', async () => {
     const { env } = withRealtime()
     const { client } = await connect(env, READ)
     const res = await client.callTool({ name: 'realtime_get_transcript', arguments: { key: 'recordings/Charlie.mp4' } })
     assert.match(res.content[0].text, /TRANSCRIPT:\n\[00:00\] hei/)
     assert.equal(res.structuredContent.found, true)
+    assert.equal(res.structuredContent.offset, 0)
+    assert.equal(res.structuredContent.nextOffset, null)
+    const jsonBlock = JSON.parse(res.content[1].text)
+    assert.equal('text' in jsonBlock, false)
   })
 
   test('realtime_list_slugs returns each slug with its address', async () => {

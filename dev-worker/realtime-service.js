@@ -298,7 +298,7 @@ export async function getRecordingLink(env, { actor, key, expiresMinutes = 60 })
 }
 
 /** The transcript saved beside a stored recording. found=false is an answer, not an error. */
-export async function getTranscript(env, { actor, key, maxChars = 50000 }) {
+export async function getTranscript(env, { actor, key, maxChars = 20000, offset = 0 }) {
   const k = String(key || '').trim()
   if (!k) return fail(ERR.INVALID_INPUT, 'key is required — realtime_list_recordings gives it.')
   const t = await tokenOrFail(env, actor)
@@ -306,15 +306,20 @@ export async function getTranscript(env, { actor, key, maxChars = 50000 }) {
   const r = await callRealtime(env, t.token, `/realtime/recordings/transcript?key=${encodeURIComponent(k)}`)
   if (!r.ok) return r
   if (r.data.found !== true) return { ok: true, key: k, found: false }
-  const text = typeof r.data.text === 'string' ? r.data.text : ''
-  const cap = Math.min(Math.max(Number(maxChars) || 50000, 1000), 200000)
+  const full = typeof r.data.text === 'string' ? r.data.text : ''
+  const cap = Math.min(Math.max(Number(maxChars) || 20000, 1000), 200000)
+  const start = Math.min(Math.max(0, Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0), full.length)
+  const text = full.slice(start, start + cap)
+  const end = start + text.length
   return {
     ok: true,
     key: k,
     found: true,
-    chars: text.length,
-    truncated: text.length > cap,
-    text: text.length > cap ? text.slice(0, cap) : text,
+    chars: full.length,
+    offset: start,
+    truncated: end < full.length,
+    nextOffset: end < full.length ? end : null,
+    text,
     model: r.data.model ? String(r.data.model) : null,
     savedAt: r.data.savedAt ? String(r.data.savedAt) : null,
   }

@@ -220,8 +220,16 @@ test('getTranscript returns the text, cuts a long one, and reports found=false a
   assert.deepEqual(calls[0].q, { key: 'recordings/own.mp4' })
   const cut = await rt.getTranscript(env, { actor: ALICE, key: 'recordings/own.mp4', maxChars: 1000 })
   assert.equal(cut.text.length, 1000)
+  assert.equal(cut.offset, 0)
   assert.equal(cut.truncated, true)
+  assert.equal(cut.nextOffset, 1000)
   assert.equal(cut.chars, 3000)
+
+  const page2 = await rt.getTranscript(env, { actor: ALICE, key: 'recordings/own.mp4', maxChars: 1000, offset: 2500 })
+  assert.equal(page2.text.length, 500)
+  assert.equal(page2.offset, 2500)
+  assert.equal(page2.truncated, false)
+  assert.equal(page2.nextOffset, null)
 
   const none = world2({ '/realtime/recordings/transcript': [200, { success: true, key: 'k', found: false }] })
   const n = await rt.getTranscript(none.env, { actor: ALICE, key: 'k' })

@@ -154,14 +154,21 @@ const EdgeInput = z
 // Result envelopes
 // ─────────────────────────────────────────────────────────────────────────────
 
-function ok(structured, text) {
+function ok(structured, text, { omitFromContentJson } = {}) {
   // The data goes in the text too, as its own block after the summary. A client that reads only
   // `content` — Anthropic's MCP connector does, and so do most others — otherwise gets the
   // summary without the rows: on 2026-11-24 a model saw "nibi · 7 allowed" and could not tell
   // whether an address was among them. The MCP specification asks for exactly this.
+  // Large prose fields already included verbatim in `text` (e.g. a transcript) can be omitted
+  // from the trailing JSON copy via omitFromContentJson so we do not double the payload size.
   const content = [{ type: 'text', text }]
   try {
-    const data = JSON.stringify(structured)
+    let payload = structured
+    if (Array.isArray(omitFromContentJson) && omitFromContentJson.length && structured && typeof structured === 'object') {
+      payload = { ...structured }
+      for (const k of omitFromContentJson) delete payload[k]
+    }
+    const data = JSON.stringify(payload)
     if (data && data !== '{}' && data !== text) content.push({ type: 'text', text: data })
   } catch {
     /* not serialisable: the summary stands alone */
@@ -7728,46 +7735,55 @@ ${result.warnings.join('\n')}` : ''),
         'The transcript saved beside ONE of your Realtime recordings. key comes from ' +
         'realtime_list_recordings. found=false means no transcript has been saved for it yet — ' +
         'transcribing is done in the Realtime app (Recordings → Transcribe). A long transcript is ' +
-        'cut at maxChars and truncated=true says so; chars is the full length. Requires the ' +
+        'returned in chunks of maxChars (default 20000): when truncated=true, call again with ' +
+        'offset set to nextOffset to read the rest. chars is the full length. Requires the ' +
         'contacts:read scope.',
       inputSchema: {
         key: z.string().min(1).describe('The recording key, from realtime_list_recordings.'),
-        maxChars: z.number().int().optional().describe('Cut the text here, 1000–200000. Default 50000.'),
+        maxChars: z.number().int().optional().describe('Cut the text here, 1000–200000. Default 20000.'),
+        offset: z.number().int().min(0).optional().describe('Start reading at this character — pass nextOffset from the previous call.'),
       },
       outputSchema: {
         success: z.boolean(),
         key: z.string(),
         found: z.boolean(),
         chars: z.number(),
+        offset: z.number(),
         truncated: z.boolean(),
+        nextOffset: z.number().nullable(),
         text: z.string(),
         model: z.string().nullable(),
         savedAt: z.string().nullable(),
       },
       annotations: READ_ONLY,
     },
-    async ({ key, maxChars }) => {
+    async ({ key, maxChars, offset }) => {
       const { auth, env, props } = getContext()
       const scopeErr = requireScope(auth, 'contacts:read')
       if (scopeErr) return scopeErr
       const actor = actorFromAuth(auth, props)
       if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
-      const r = await realtime.getTranscript(env, { actor, key, maxChars })
+      const r = await realtime.getTranscript(env, { actor, key, maxChars, offset })
       if (!r.ok) return fromService(r)
       if (!r.found) {
-        return ok({ success: true, key: r.key, found: false, chars: 0, truncated: false, text: '', model: null, savedAt: null },
+        return ok({ success: true, key: r.key, found: false, chars: 0, offset: 0, truncated: false, nextOffset: null, text: '', model: null, savedAt: null },
           'No transcript is saved for this recording yet.')
       }
+      const range = r.truncated
+        ? `characters ${r.offset}–${r.offset + r.text.length} of ${r.chars}; read on with offset ${r.nextOffset}`
+        : (r.offset ? `characters ${r.offset}–${r.chars} of ${r.chars}, the end` : `${r.chars} characters, complete`)
       return ok({
         success: true,
         key: r.key,
         found: true,
         chars: r.chars,
+        offset: r.offset,
         truncated: r.truncated,
+        nextOffset: r.nextOffset,
         text: r.text,
         model: r.model,
         savedAt: r.savedAt,
-      }, `Transcript, ${r.chars} characters${r.truncated ? ` (cut at ${r.text.length})` : ''}${r.savedAt ? `, saved ${r.savedAt.slice(0, 10)}` : ''}.\n\nTRANSCRIPT:\n${r.text}`)
+      }, `Transcript, ${range}${r.savedAt ? `, saved ${r.savedAt.slice(0, 10)}` : ''}.\n\nTRANSCRIPT:\n${r.text}`, { omitFromContentJson: ['text'] })
     },
   )
 
