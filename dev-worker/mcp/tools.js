@@ -3439,14 +3439,14 @@ ${result.warnings.join('\n')}` : ''),
     annotations: MEDIA_READ,
   })
   compositionTool('photos_upload_from_url', 'graph:write', {
-    title: 'Copy an image into a photo album',
+    title: 'Copy an image or PDF into a photo album',
     description:
-      "Copy an image from a public URL into one of the user's albums (default album when omitted) " +
-      'and return its permanent vegvisr URL — use it so a composition does not depend on someone ' +
-      "else's link. Requires the graph:write scope.",
+      'Copy an image or PDF from an HTTPS URL (e.g. Canva export) into an album and return its permanent CDN URL. ' +
+      "Supports PNG, JPG, WebP, SVG, and PDF files; creates the album automatically if new (default album when omitted), " +
+      'so graphs, products, and compositions never depend on expiring external links. Requires the graph:write scope.',
     inputSchema: {
-      url: z.string().min(1).describe('https URL of the image.'),
-      album: z.string().optional().describe('Album to add it to, e.g. "VEmotion".'),
+      url: z.string().min(1).describe('https URL of the image or PDF file to copy into the album.'),
+      album: z.string().optional().describe('Album to add it to (created automatically if new), e.g. "SOD-OPP-0013" or "VEmotion".'),
       displayName: z.string().optional(),
     },
     outputSchema: anyResult,
@@ -7289,6 +7289,75 @@ ${result.warnings.join('\n')}` : ''),
     },
   )
 
+  server.registerTool(
+    'update_contact_labels',
+    {
+      title: 'Add, remove, edit, rename or delete ContactHub labels',
+      description:
+        'Manage labels (etiketter) on YOUR OWN ContactHub contacts (or a World you own/administer, ' +
+        'e.g. world="sodesign.no"; World founders fall back to their World automatically). ' +
+        'Supports five actions: ' +
+        '"add" adds label(s) to contactId/contactIds; ' +
+        '"remove" removes label(s) from contactId/contactIds; ' +
+        '"set" replaces all labels on contactId/contactIds (pass labels: [] to clear all labels); ' +
+        '"rename" renames fromLabel to toLabel across every contact carrying it (merging cleanly if toLabel already exists); ' +
+        '"delete" removes a label from every contact carrying it without deleting any contact. ' +
+        'Labels are stored without # (leading # is stripped automatically) and matched case-insensitively. ' +
+        'Requires the graph:write scope.',
+      inputSchema: {
+        world: z.string().optional().describe('Optional World domain (e.g. "sodesign.no"). Omit for your own address book (World founders fall back to their World automatically).'),
+        action: z.enum(['add', 'remove', 'set', 'rename', 'delete']).describe('Label operation: "add", "remove", or "set" on specific contact(s); "rename" or "delete" globally across all contacts carrying the label.'),
+        contactId: z.string().min(1).optional().describe('Single contact ID (from list_contacts or search_contacts). Used with add/remove/set.'),
+        contactIds: z.array(z.string().min(1)).optional().describe('Multiple contact IDs for bulk add/remove/set.'),
+        label: z.string().min(1).optional().describe('Single label name (without #). Used with add/remove/delete.'),
+        labels: z.array(z.string()).optional().describe('List of label names (without #). Used with add/remove/set (may be [] for set to clear all labels).'),
+        fromLabel: z.string().min(1).optional().describe('Existing label name to rename (used with action="rename").'),
+        toLabel: z.string().min(1).optional().describe('New label name (used with action="rename").'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        world: z.string().optional(),
+        action: z.string(),
+        matched: z.number(),
+        updated: z.number(),
+        labels: z.array(z.string()).optional(),
+        fromLabel: z.string().optional(),
+        toLabel: z.string().optional(),
+        label: z.string().optional(),
+        contact: z.object({
+          id: z.string(),
+          name: z.string().nullable(),
+          labels: z.array(z.string()),
+        }).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const r = await users.updateContactLabels(env, { actor, ...args })
+      if (!r.ok) return fromService(r)
+      const { ok: _o, ...payload } = r
+      const scopeLabel = r.world ? ` (${r.world})` : ''
+      let summary
+      if (r.action === 'rename') {
+        summary = `Renamed label "${r.fromLabel}" → "${r.toLabel}" in ContactHub${scopeLabel}: ${r.updated} of ${r.matched} contact(s) updated.`
+      } else if (r.action === 'delete') {
+        summary = `Deleted label "${r.label}" from ContactHub${scopeLabel}: ${r.updated} of ${r.matched} contact(s) updated (no contacts deleted).`
+      } else if (r.contact) {
+        summary = `Updated labels on ${r.contact.name || r.contact.id} in ContactHub${scopeLabel} (${r.action}): [${r.contact.labels.join(', ')}].`
+      } else {
+        summary = `Updated labels (${r.action}) in ContactHub${scopeLabel}: ${r.updated} of ${r.matched} contact(s) updated.`
+      }
+      return ok({ success: true, ...payload }, summary)
+    },
+  )
+
   // ── set_meeting_report / preview_meeting_report / send_meeting_report ────
   //
   // The Contacts app's client report, from a model (2026-10-21). Setting the three fields is the
@@ -10890,6 +10959,143 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       )
     },
   )
+
+  server.registerTool(
+    'world_products_test_buy',
+    {
+      title: 'Run a Stripe test-mode purchase for a test account and verify PDF delivery',
+      description:
+        'Runs an idempotent Stripe test-mode purchase (pm_card_visa, sk_test_ only) for a SKU on a test buyer account (default slowyou.net@gmail.com), grants access via commerce fulfillment, and verifies that the product page / Min side delivers a downloadable PDF. If the buyer already has an active grant for the SKU, skips charging again unless forceNewCharge=true. World owner or system owner only. Requires graph:write.',
+      inputSchema: {
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0013".'),
+        email: z.string().email().max(200).optional().describe('Test buyer email, default "slowyou.net@gmail.com".'),
+        priceLabel: z.string().max(80).optional().describe('Specific active price label (defaults to first active price).'),
+        forceNewCharge: z.boolean().optional().describe('Set true to execute a fresh Stripe test charge even if email already has an active grant (default false).'),
+        world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+
+      const buyerEmail = String(args.email || 'slowyou.net@gmail.com').trim().toLowerCase()
+      const prodRes = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
+      if (!prodRes.ok) return err(prodRes.status === 404 ? gs.ERR.NOT_FOUND : gs.ERR.INTERNAL_ERROR, prodRes.data?.error || `HTTP ${prodRes.status}`)
+      const product = prodRes.data.product
+      const prices = (product.prices || []).filter((p) => p.active)
+      const price = args.priceLabel
+        ? prices.find((p) => p.label.toLowerCase() === args.priceLabel.trim().toLowerCase())
+        : prices[0]
+      if (!price || !Number.isInteger(price.amount_minor) || price.amount_minor < 0) {
+        return err(gs.ERR.INVALID_INPUT, `No active price found for ${args.sku}${args.priceLabel ? ` (label "${args.priceLabel}")` : ''}.`)
+      }
+
+      const grantsRes = await commerceFetch(
+        access,
+        `/admin/grants?email=${encodeURIComponent(buyerEmail)}&product_ref=${encodeURIComponent(product.sku)}&active_only=1`,
+      )
+      const existingGrants = grantsRes.ok && Array.isArray(grantsRes.data?.grants) ? grantsRes.data.grants : []
+      let alreadyGranted = existingGrants.length > 0 && args.forceNewCharge !== true
+      let paymentIntentId = alreadyGranted ? (existingGrants[0]?.source_ref || null) : null
+      let stripeStatus = alreadyGranted ? 'already_granted' : null
+
+      if (!alreadyGranted) {
+        if (price.amount_minor === 0) {
+          const gRes = await commerceFetch(access, '/admin/grants', {
+            method: 'POST',
+            body: JSON.stringify({ email: buyerEmail, product_ref: product.sku, kind: product.type === 'KUR' ? 'course' : 'product', source: 'test-buy' }),
+          })
+          if (!gRes.ok) return err(gs.ERR.INTERNAL_ERROR, gRes.data?.error || `Grant failed (HTTP ${gRes.status})`)
+          stripeStatus = 'free_grant'
+        } else {
+          const token = await vippsCallerToken(env, actor)
+          if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for Stripe test buy.')
+          const tbRes = await fetch(`${VIPPS_API}/stripe/test-buy`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+            body: JSON.stringify({
+              worldId: access.world,
+              sku: product.sku,
+              email: buyerEmail,
+              amountMinor: price.amount_minor,
+              currency: String(price.currency || 'nok').toLowerCase(),
+              name: product.name,
+            }),
+          })
+          const tbData = await tbRes.json().catch(() => ({}))
+          if (!tbRes.ok || !tbData?.paymentIntentId) {
+            return err(gs.ERR.INTERNAL_ERROR, tbData?.error || `Stripe test purchase failed (HTTP ${tbRes.status})`)
+          }
+          paymentIntentId = tbData.paymentIntentId
+          stripeStatus = tbData.status || 'succeeded'
+        }
+      }
+
+      // Verify buyer access & live PDF download from the commerce worker
+      const myRes = await commerceFetch(access, `/my/products?email=${encodeURIComponent(buyerEmail)}`)
+      const owned = myRes.ok && Array.isArray(myRes.data?.products)
+        ? myRes.data.products.find((p) => p.sku === product.sku) || null
+        : null
+      const hasPdf = Boolean(owned?.has_pdf)
+      const downloadUrl = owned?.download_url || null
+      let pdfVerified = false
+      let pdfBytes = 0
+      let pdfStatus = null
+      if (downloadUrl) {
+        try {
+          const pdfRes = await fetch(downloadUrl)
+          pdfStatus = pdfRes.status
+          const ct = String(pdfRes.headers.get('content-type') || '').toLowerCase()
+          if (pdfRes.ok && ct.includes('pdf')) {
+            const buf = await pdfRes.arrayBuffer()
+            pdfBytes = buf.byteLength
+            pdfVerified = pdfBytes > 100
+          }
+        } catch {
+          pdfStatus = 0
+        }
+      }
+
+      const productPageUrl = `${access.origin}/p/${encodeURIComponent(product.sku)}`
+      const minSideUrl = `https://minside.${access.world}/`
+      return ok(
+        {
+          success: true,
+          sku: product.sku,
+          world: access.world,
+          email: buyerEmail,
+          mode: 'test',
+          alreadyGranted,
+          paymentIntentId,
+          stripeStatus,
+          hasPdf,
+          pdfVerified,
+          pdfBytes,
+          pdfStatus,
+          downloadUrl,
+          productPageUrl,
+          minSideUrl,
+        },
+        [
+          alreadyGranted
+            ? `${buyerEmail} already owns ${product.sku} (${product.name}) — skipped duplicate Stripe test charge.`
+            : `Completed Stripe test purchase (${paymentIntentId || stripeStatus}) for ${product.sku} (${product.name}) on ${buyerEmail}.`,
+          pdfVerified
+            ? `PDF verified: HTTP ${pdfStatus}, ${pdfBytes} bytes.`
+            : `PDF NOT verified (hasPdf=${hasPdf}, HTTP ${pdfStatus ?? 'n/a'}).`,
+          downloadUrl ? `Download PDF: ${downloadUrl}` : 'Download PDF: (none)',
+          `Product page: ${productPageUrl}`,
+          `Min side: ${minSideUrl}`,
+        ].join('\n'),
+      )
+    },
+  )
 }
 
 /** A zod shape from a validated manifest's fields. */
@@ -11035,6 +11241,7 @@ export const TOOL_NAMES = [
   'list_contacts',
   'search_contacts',
   'create_contact',
+  'update_contact_labels',
   'get_my_day',
   'create_calendar_event',
   'run_flow',
@@ -11123,4 +11330,5 @@ export const TOOL_NAMES = [
   'world_purchases_search',
   'world_commerce_grants',
   'world_products_sync_stripe',
+  'world_products_test_buy',
 ]

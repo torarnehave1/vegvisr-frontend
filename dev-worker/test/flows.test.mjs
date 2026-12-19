@@ -259,8 +259,8 @@ describe('callToolForFlow — a flow runs MCP tools as its owner, read-only', ()
 
   test('write-own lends graph:write for that one tool only', async () => {
     const { FLOW_WRITE_OWN_TOOLS } = await import('../flow-tools.js')
-    assert.deepEqual(Object.keys(FLOW_WRITE_OWN_TOOLS).sort(), ['add_edge', 'add_node', 'add_nodes', 'create_calendar_event', 'create_graph', 'dropbox_to_portfolio', 'generate_image_openai', 'generate_node_image', 'reorder_nodes', 'transcribe_contact_recording', 'update_graph_metadata', 'update_node'])
-    assert.ok(Object.values(FLOW_WRITE_OWN_TOOLS).every((s) => s === 'graph:write'))
+    assert.deepEqual(Object.keys(FLOW_WRITE_OWN_TOOLS).sort(), ['add_edge', 'add_node', 'add_nodes', 'create_calendar_event', 'create_graph', 'dropbox_to_portfolio', 'generate_image_openai', 'generate_node_image', 'photos_upload_from_url', 'publish_graph', 'reorder_nodes', 'transcribe_contact_recording', 'update_graph_metadata', 'update_node', 'world_products_sync_stripe', 'world_products_test_buy', 'world_products_upsert'])
+    assert.ok(Object.values(FLOW_WRITE_OWN_TOOLS).every((s) => s === 'graph:write' || s === 'graph:publish'))
   })
 
   test('write-own: a flow adds an event to its owner\'s own calendar — as the owner, without guests, without an approval', async () => {

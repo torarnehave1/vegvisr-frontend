@@ -263,17 +263,17 @@ describe('listPublishedSites', () => {
     assert.ok(!JSON.stringify(r).includes("Bob's private site"))
   })
 
-  test('a published graph is visible to everyone, because its page already is', async () => {
+  test('another user\'s published graph is omitted — publishing only opens its web page, not other workspaces', async () => {
     const env = await seeded()
     const r = await pd.listPublishedSites(env, { actor: ALICE })
-    assert.ok(r.sites.some((s) => s.hostname === 'open.vegvisr.org'))
+    assert.ok(!r.sites.some((s) => s.hostname === 'open.vegvisr.org'))
   })
 
   test('the count of what is hidden is reported, so a short list is not mistaken for the truth', async () => {
     const env = await seeded()
     const r = await pd.listPublishedSites(env, { actor: ALICE })
-    assert.equal(r.count, 2)
-    assert.equal(r.totalRegistered, 4, 'four keys in the registry, two readable')
+    assert.equal(r.count, 1)
+    assert.equal(r.totalRegistered, 4, 'four keys in the registry, one readable')
   })
 
   test('Superadmin sees every site whose graph still exists', async () => {

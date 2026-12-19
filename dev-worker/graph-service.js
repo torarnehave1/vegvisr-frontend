@@ -1784,23 +1784,34 @@ export async function searchGraphs(env, { query, metaArea = null, nodeType = nul
 
   if (total === 0) return { ok: true, results: [], total: 0, limit: lim, offset: off, hasMore: false }
 
-  const results = rows.map((r) => ({
-    graphId: r.id,
-    title: r.title || null,
-    description: r.description || null,
-    metaArea: r.meta_area || null,
-    publicationState: r.publication_state || 'private',
-    version: r.version ?? null,
-    nodeCount: r.node_count ?? 0,
-    createdAt: r.created_date || null,
-    updatedAt: r.updated_at || null,
-    isMine: Boolean(actor.email && String(r.created_by || '').toLowerCase() === actor.email),
-    // The node's own stamp only. The caller merges it with the publish registry, which is the
-    // authority on who serves a host today — the same two-step the REST listings do.
-    publishedDomainsCsv: r.published_domains_csv || '',
-    world: r._world || null,
-    ...graphLinks(r.id, r._world),
-  }))
+  // Match listMyGraphs / graphIndex's World rule: graphs inside a World the actor belongs to
+  // belong to that World regardless of who typed them in, except for a Superadmin who is not
+  // that World's founder (for them, isMine stays what they created).
+  const founderOf = new Set()
+  if (actor.isSuperadmin && rows.some((r) => r._world)) {
+    for (const ws of await worldStoresFor(env, { ...actor, isSuperadmin: false })) founderOf.add(ws.world)
+  }
+
+  const results = rows.map((r) => {
+    const inOwnWorld = Boolean(r._world && (!actor.isSuperadmin || founderOf.has(r._world)))
+    return {
+      graphId: r.id,
+      title: r.title || null,
+      description: r.description || null,
+      metaArea: r.meta_area || null,
+      publicationState: r.publication_state || 'private',
+      version: r.version ?? null,
+      nodeCount: r.node_count ?? 0,
+      createdAt: r.created_date || null,
+      updatedAt: r.updated_at || null,
+      isMine: Boolean(inOwnWorld || (actor.email && String(r.created_by || '').toLowerCase() === actor.email)),
+      // The node's own stamp only. The caller merges it with the publish registry, which is the
+      // authority on who serves a host today — the same two-step the REST listings do.
+      publishedDomainsCsv: r.published_domains_csv || '',
+      world: r._world || null,
+      ...graphLinks(r.id, r._world),
+    }
+  })
 
   return { ok: true, results, total, limit: lim, offset: off, hasMore: off + results.length < total }
 }

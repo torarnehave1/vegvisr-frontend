@@ -466,7 +466,7 @@ describe('14. reading another user\'s private graph', () => {
     assert.equal((await callErr(bob, 'get_graph_links', { graphId: g.graphId })).code, gs.ERR.FORBIDDEN_GRAPH)
   })
 
-  test('a published graph becomes readable by Bob but stays unwritable', async () => {
+  test('a published graph stays unreadable and unwritable by Bob via MCP without an explicit grant', async () => {
     const { env } = freshDb()
     const { client: alice } = await connect(env, ALICE_RW)
     const g = await callOk(alice, 'create_graph', { title: 'Offentlig', metaArea: '#X' })
@@ -477,8 +477,7 @@ describe('14. reading another user\'s private graph', () => {
     assert.equal(pub.ok, true)
 
     const { client: bob } = await connect(env, BOB_RW)
-    const read = await callOk(bob, 'get_graph', { graphId: g.graphId })
-    assert.equal(read.publicationState, 'published')
+    assert.equal((await callErr(bob, 'get_graph', { graphId: g.graphId })).code, gs.ERR.FORBIDDEN_GRAPH)
     assert.equal((await callErr(bob, 'add_node', { graphId: g.graphId, node: { label: 'x' } })).code, gs.ERR.FORBIDDEN_GRAPH)
   })
 
@@ -1227,23 +1226,22 @@ describe('search, list and the deep-research pair', () => {
     assert.equal(r.total, 0)
   })
 
-  test('a published graph IS visible to another user, and marked as not theirs', async () => {
+  test('a published graph is NOT visible to another user without an explicit share or grant', async () => {
     const { env } = freshDb()
     const { b, g2 } = await corpus(env)
     const r = await callOk(b, 'search_graphs', { query: 'Botanikk' })
     const hit = r.results.find((x) => x.graphId === g2.graphId)
-    assert.ok(hit, 'the published graph was not visible')
-    assert.equal(hit.isMine, false)
-    assert.equal(hit.publicationState, 'published')
+    assert.equal(hit, undefined, 'another user\'s published graph leaked into search')
+    assert.equal(r.total, 0)
   })
 
   test('the visibility filter is applied in SQL, so total matches the rows', async () => {
     const { env } = freshDb()
     const { b } = await corpus(env)
     const r = await callOk(b, 'search_graphs', {})
-    // Bob sees his own one plus Alice's published one — never Alice's private one.
-    assert.equal(r.total, 2)
-    assert.equal(r.results.length, 2)
+    // Bob sees only his own graph — neither Alice's private nor Alice's published graph.
+    assert.equal(r.total, 1)
+    assert.equal(r.results.length, 1)
     assert.equal(r.hasMore, false)
   })
 
@@ -6189,5 +6187,95 @@ describe('perplexity_search searches the web through perplexity-worker with the 
     const t = tools.find((x) => x.name === 'perplexity_search')
     assert.equal(t.annotations.readOnlyHint, true)
     assert.ok(!('userId' in t.inputSchema.properties) && !('email' in t.inputSchema.properties))
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// update_contact_labels (2026-12-19)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('update_contact_labels manages ContactHub labels through agent-worker /contacts/labels', () => {
+  function agentWorker(body, status = 200) {
+    const calls = []
+    return {
+      calls,
+      fetch: async (url, init = {}) => {
+        calls.push({ url: String(url), headers: init.headers || {}, body: JSON.parse(init.body || '{}') })
+        return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+      },
+    }
+  }
+  function seededWith(worker) {
+    const { env, raw } = freshDb()
+    seedUsers(raw)
+    env.AGENT_WORKER = worker
+    return env
+  }
+
+  test('removes a label from a contact and forwards the caller token + world', async () => {
+    const w = agentWorker({
+      success: true,
+      world: 'sodesign.no',
+      action: 'remove',
+      labels: ['Kajabi'],
+      matched: 1,
+      updated: 1,
+      contact: { id: 'c-1', name: 'Kari', labels: ['Samtykke'] },
+    })
+    const { client } = await connect(seededWith(w), ALICE_RW)
+    const r = await callOk(client, 'update_contact_labels', {
+      world: 'sodesign.no',
+      action: 'remove',
+      contactId: 'c-1',
+      label: 'Kajabi',
+    })
+    assert.equal(w.calls.length, 1)
+    assert.equal(w.calls[0].url, 'https://agent-worker/contacts/labels')
+    assert.ok(w.calls[0].headers['X-API-Token'])
+    assert.deepEqual(w.calls[0].body, { action: 'remove', world: 'sodesign.no', contactId: 'c-1', label: 'Kajabi' })
+    assert.equal(r.updated, 1)
+    assert.deepEqual(r.contact.labels, ['Samtykke'])
+  })
+
+  test('renames and deletes labels globally, and supports clearing via set []', async () => {
+    const wRen = agentWorker({
+      success: true,
+      world: 'sodesign.no',
+      action: 'rename',
+      fromLabel: 'Gammel',
+      toLabel: 'Ny',
+      matched: 42,
+      updated: 42,
+    })
+    const { client: c1 } = await connect(seededWith(wRen), ALICE_RW)
+    const r1 = await callOk(c1, 'update_contact_labels', { world: 'sodesign.no', action: 'rename', fromLabel: 'Gammel', toLabel: 'Ny' })
+    assert.equal(r1.matched, 42)
+    assert.equal(r1.toLabel, 'Ny')
+
+    const wSet = agentWorker({
+      success: true,
+      action: 'set',
+      labels: [],
+      matched: 1,
+      updated: 1,
+      contact: { id: 'c-1', name: 'Kari', labels: [] },
+    })
+    const { client: c2 } = await connect(seededWith(wSet), ALICE_RW)
+    const r2 = await callOk(c2, 'update_contact_labels', { action: 'set', contactId: 'c-1', labels: [] })
+    assert.deepEqual(wSet.calls[0].body.labels, [])
+    assert.deepEqual(r2.contact.labels, [])
+  })
+
+  test('requires graph:write scope and surfaces 403/404 errors cleanly', async () => {
+    const w = agentWorker({ success: true, action: 'delete', label: 'Test', matched: 0, updated: 0 })
+    const env = seededWith(w)
+    const ro = await connect(env, ALICE_RO)
+    const scopeErr = await callErr(ro.client, 'update_contact_labels', { action: 'delete', label: 'Test' })
+    assert.equal(scopeErr.requiredScope, 'graph:write')
+    assert.equal(w.calls.length, 0)
+
+    const w403 = agentWorker({ success: false, error: 'only sodesign.no founder may access' }, 403)
+    const { client: c403 } = await connect(seededWith(w403), ALICE_RW)
+    const e403 = await callErr(c403, 'update_contact_labels', { world: 'sodesign.no', action: 'delete', label: 'Test' })
+    assert.match(e403.message, /sodesign\.no/)
   })
 })

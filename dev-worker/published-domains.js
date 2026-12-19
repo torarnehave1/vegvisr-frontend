@@ -185,12 +185,11 @@ async function readableGraphs(env, actor, ids) {
 
   const out = new Map()
   const keep = (row, worldGranted, world = null) => {
-    // The same rule checkAccess applies, decided per row: your own graph, or a published one —
+    // The same rule checkAccess applies, decided per row: your own graph —
     // or, for a World's graph, being allowed into that World at all.
     const isOwner = Boolean(row.owner && actor.email && row.owner === actor.email)
     const userIdMatch = Boolean(row.user_id && actor.userId && row.user_id === actor.userId)
-    const isPublished = row.publication_state === 'published'
-    if (!(actor.isSuperadmin || worldGranted || isOwner || userIdMatch || isPublished)) return
+    if (!(actor.isSuperadmin || worldGranted || isOwner || userIdMatch)) return
     out.set(row.id, {
       title: row.title || '(untitled)',
       metaArea: row.meta_area || null,

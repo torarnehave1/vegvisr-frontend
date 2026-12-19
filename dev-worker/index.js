@@ -86,6 +86,7 @@ import { handleNodeUpload, UPLOAD_PATH as NODE_UPLOAD_PATH } from './node-upload
 import { handleAuthorize, ISSUER, MCP_RESOURCE, SUPPORTED_SCOPES } from './oauth/authorize.js'
 import { mcpHandler } from './mcp/server.js'
 import { readGate as readGateFor } from './read-gate.js'
+import { handleGraphPreview } from './graph-preview.js'
 
 /**
  * @typedef {Object} Env
@@ -2153,7 +2154,7 @@ const restHandler = {
       'Access-Control-Allow-Origin': request.headers.get('Origin') || '*',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, Authorization, x-user-role, x-user-id, x-user-email, x-plugin-authenticated, X-API-Token, X-Session-Token, X-Email, Accept, Origin, Cache-Control',
+        'Content-Type, Authorization, x-user-role, x-user-id, x-user-email, x-plugin-authenticated, X-API-Token, X-Session-Token, X-Button-Token, X-Email, Accept, Origin, Cache-Control',
       'Access-Control-Allow-Credentials': 'true',
       'Access-Control-Max-Age': '86400',
     }
@@ -2177,6 +2178,240 @@ const restHandler = {
           worker: 'knowledge-graph-worker',
           timestamp: new Date().toISOString()
         }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+      }
+
+      // Public graph button click endpoint: requires Worker secret BUTTON_CLICK_TOKEN and limits to 10 clicks per IP per UTC day per (graphId, buttonId).
+      if (pathname === '/button-click' && (request.method === 'POST' || request.method === 'GET')) {
+        const jsonHeaders = { ...corsHeaders, 'Content-Type': 'application/json' }
+        try {
+          const dailyLimit = Math.max(1, Number(env.BUTTON_CLICK_DAILY_LIMIT || 10) || 10)
+          const expectedToken = String(env.BUTTON_CLICK_TOKEN || '').trim()
+          if (!expectedToken) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: 'BUTTON_CLICK_TOKEN is not configured on worker',
+            }), { status: 500, headers: jsonHeaders })
+          }
+
+          let body = {}
+          if (request.method === 'POST') {
+            try {
+              body = await request.json()
+            } catch {
+              body = {}
+            }
+          }
+
+          const authHeader = request.headers.get('Authorization') || ''
+          const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+          const providedToken = String(
+            request.headers.get('X-Button-Token') ||
+            request.headers.get('X-API-Token') ||
+            bearerToken ||
+            body?.token ||
+            url.searchParams.get('token') ||
+            ''
+          ).trim()
+
+          if (!providedToken || providedToken !== expectedToken) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: 'Invalid or missing button token',
+            }), { status: 401, headers: jsonHeaders })
+          }
+
+          const graphId = String(
+            body?.graphId || body?.graph_id || url.searchParams.get('graphId') || url.searchParams.get('graph_id') || ''
+          ).trim()
+          const buttonId = String(
+            body?.buttonId || body?.button_id || url.searchParams.get('buttonId') || url.searchParams.get('button_id') || 'default'
+          ).trim()
+
+          if (!graphId || graphId.length > 128) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: 'graphId is required (max 128 characters)',
+            }), { status: 400, headers: jsonHeaders })
+          }
+          if (!buttonId || buttonId.length > 128) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: 'buttonId must be 1-128 characters',
+            }), { status: 400, headers: jsonHeaders })
+          }
+
+          await env.vegvisr_org.prepare(
+            `CREATE TABLE IF NOT EXISTS button_clicks (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               graph_id TEXT NOT NULL,
+               button_id TEXT NOT NULL,
+               ip_hash TEXT NOT NULL,
+               click_date TEXT NOT NULL,
+               metadata TEXT,
+               geo TEXT,
+               created_at TEXT DEFAULT (datetime('now'))
+             )`
+          ).run()
+          try {
+            await env.vegvisr_org.prepare('ALTER TABLE button_clicks ADD COLUMN geo TEXT').run()
+          } catch {
+            // Column already exists
+          }
+          await env.vegvisr_org.prepare(
+            `CREATE INDEX IF NOT EXISTS idx_button_clicks_lookup
+               ON button_clicks (graph_id, button_id, click_date)`
+          ).run()
+          await env.vegvisr_org.prepare(
+            `CREATE INDEX IF NOT EXISTS idx_button_clicks_ip_day
+               ON button_clicks (graph_id, button_id, ip_hash, click_date)`
+          ).run()
+
+          const clientIp =
+            request.headers.get('CF-Connecting-IP') ||
+            request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+            'unknown'
+          const ipHash = await hashToken(clientIp)
+          const clickDate = new Date().toISOString().slice(0, 10)
+
+          if (request.method === 'GET') {
+            const [totalRow, todayRow, ipTodayRow] = await Promise.all([
+              env.vegvisr_org.prepare(
+                'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ?'
+              ).bind(graphId, buttonId).first(),
+              env.vegvisr_org.prepare(
+                'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ? AND click_date = ?'
+              ).bind(graphId, buttonId, clickDate).first(),
+              env.vegvisr_org.prepare(
+                'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ? AND ip_hash = ? AND click_date = ?'
+              ).bind(graphId, buttonId, ipHash, clickDate).first(),
+            ])
+
+            const ipClicksToday = Number(ipTodayRow?.cnt || 0)
+            const limitReached = ipClicksToday >= dailyLimit
+
+            return new Response(JSON.stringify({
+              success: true,
+              graphId,
+              buttonId,
+              date: clickDate,
+              totalClicks: Number(totalRow?.cnt || 0),
+              todayClicks: Number(todayRow?.cnt || 0),
+              dailyLimit,
+              ipClicksToday,
+              remainingToday: Math.max(0, dailyLimit - ipClicksToday),
+              limitReached,
+              alreadyClickedToday: limitReached,
+            }), { status: 200, headers: jsonHeaders })
+          }
+
+          let metadataStr = null
+          if (body?.metadata !== undefined && body?.metadata !== null) {
+            try {
+              const serialized = typeof body.metadata === 'string' ? body.metadata : JSON.stringify(body.metadata)
+              metadataStr = serialized.slice(0, 1000)
+            } catch {
+              metadataStr = null
+            }
+          }
+
+          const cf = request.cf || {}
+          const ipGeo = {
+            source: 'cloudflare-ip',
+            country: cf.country || null,
+            region: cf.region || null,
+            city: cf.city || null,
+            postalCode: cf.postalCode || null,
+            latitude: cf.latitude ? Number(cf.latitude) : null,
+            longitude: cf.longitude ? Number(cf.longitude) : null,
+            timezone: cf.timezone || null,
+            asn: cf.asn || null,
+            asOrganization: cf.asOrganization || null,
+          }
+
+          const rawBrowserGeo = body?.geo || (typeof body?.metadata === 'object' ? body?.metadata?.geolocation : null) || null
+          let browserGeo = null
+          if (rawBrowserGeo && typeof rawBrowserGeo === 'object') {
+            browserGeo = {
+              source: 'browser-geolocation',
+              status: typeof rawBrowserGeo.status === 'string' ? rawBrowserGeo.status.slice(0, 32) : 'granted',
+              latitude: typeof rawBrowserGeo.latitude === 'number' ? rawBrowserGeo.latitude : null,
+              longitude: typeof rawBrowserGeo.longitude === 'number' ? rawBrowserGeo.longitude : null,
+              accuracy: typeof rawBrowserGeo.accuracy === 'number' ? Math.round(rawBrowserGeo.accuracy) : null,
+            }
+          }
+          const geoStr = JSON.stringify({ ip: ipGeo, browser: browserGeo }).slice(0, 1000)
+
+          const ipBeforeRow = await env.vegvisr_org.prepare(
+            'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ? AND ip_hash = ? AND click_date = ?'
+          ).bind(graphId, buttonId, ipHash, clickDate).first()
+          const ipClicksBefore = Number(ipBeforeRow?.cnt || 0)
+
+          if (ipClicksBefore >= dailyLimit) {
+            const [totalRow, todayRow] = await Promise.all([
+              env.vegvisr_org.prepare(
+                'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ?'
+              ).bind(graphId, buttonId).first(),
+              env.vegvisr_org.prepare(
+                'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ? AND click_date = ?'
+              ).bind(graphId, buttonId, clickDate).first(),
+            ])
+
+            return new Response(JSON.stringify({
+              success: false,
+              alreadyClickedToday: true,
+              limitReached: true,
+              error: `Daily click limit (${dailyLimit}) reached from this IP address`,
+              graphId,
+              buttonId,
+              date: clickDate,
+              totalClicks: Number(totalRow?.cnt || 0),
+              todayClicks: Number(todayRow?.cnt || 0),
+              dailyLimit,
+              ipClicksToday: ipClicksBefore,
+              remainingToday: 0,
+            }), { status: 429, headers: jsonHeaders })
+          }
+
+          await env.vegvisr_org.prepare(
+            `INSERT INTO button_clicks (graph_id, button_id, ip_hash, click_date, metadata, geo, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
+          ).bind(graphId, buttonId, ipHash, clickDate, metadataStr, geoStr).run()
+
+          const ipClicksToday = ipClicksBefore + 1
+          const limitReached = ipClicksToday >= dailyLimit
+
+          const [totalRow, todayRow] = await Promise.all([
+            env.vegvisr_org.prepare(
+              'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ?'
+            ).bind(graphId, buttonId).first(),
+            env.vegvisr_org.prepare(
+              'SELECT COUNT(*) as cnt FROM button_clicks WHERE graph_id = ? AND button_id = ? AND click_date = ?'
+            ).bind(graphId, buttonId, clickDate).first(),
+          ])
+
+          const payload = {
+            success: true,
+            alreadyClickedToday: limitReached,
+            limitReached,
+            graphId,
+            buttonId,
+            date: clickDate,
+            totalClicks: Number(totalRow?.cnt || 0),
+            todayClicks: Number(todayRow?.cnt || 0),
+            dailyLimit,
+            ipClicksToday,
+            remainingToday: Math.max(0, dailyLimit - ipClicksToday),
+          }
+
+          return new Response(JSON.stringify(payload), { status: 200, headers: jsonHeaders })
+        } catch (err) {
+          console.error('[Worker] Error in /button-click:', err)
+          return new Response(JSON.stringify({
+            success: false,
+            error: 'Server error',
+            details: err.message,
+          }), { status: 500, headers: jsonHeaders })
+        }
       }
 
       // VEGR Flows (2026-11-06): flows-worker runs one MCP tool as the flow's owner — read-only,
@@ -8360,6 +8595,18 @@ const restHandler = {
           return new Response(JSON.stringify({ error: 'Server error', details: error.message }), {
             status: 500,
             headers: corsHeaders,
+          })
+        }
+      }
+
+      if (pathname === '/graph-preview' && request.method === 'GET') {
+        try {
+          return await handleGraphPreview(request, env, { validateAuth, hasScope, corsHeaders })
+        } catch (error) {
+          console.error('[Worker] Error building graph preview:', error)
+          return new Response(JSON.stringify({ error: 'Server error', details: error.message }), {
+            status: 500,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
           })
         }
       }

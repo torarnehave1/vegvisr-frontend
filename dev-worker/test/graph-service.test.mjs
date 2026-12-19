@@ -124,15 +124,17 @@ describe('14. reading another user\'s private graph', () => {
     assert.equal(w.code, gs.ERR.FORBIDDEN_GRAPH)
   })
 
-  test('a PUBLISHED graph is readable by another user but still not writable', async () => {
+  test('a PUBLISHED graph is NOT readable via checkAccess by another user without a grant, but IS readable via checkReadAccess (public REST viewer)', async () => {
     const { env } = freshDb()
     const r = await makeGraph(env, alice)
     const pub = await gs.publishGraph(env, { graphId: r.graphId, expectedVersion: r.version, actor: alice })
     assert.equal(pub.ok, true)
     assert.equal(pub.publicationState, 'published')
 
-    assert.equal((await gs.checkAccess(env, bob, r.graphId, 'read')).ok, true)
+    assert.equal((await gs.checkAccess(env, bob, r.graphId, 'read')).code, gs.ERR.FORBIDDEN_GRAPH)
     assert.equal((await gs.checkAccess(env, bob, r.graphId, 'write')).code, gs.ERR.FORBIDDEN_GRAPH)
+    assert.equal((await gs.checkReadAccess(env, bob, r.graphId)).ok, true)
+    assert.equal((await gs.checkReadAccess(env, anon, r.graphId)).ok, true)
   })
 
   test('Superadmin passes both read and write', async () => {

@@ -96,6 +96,15 @@ export const FLOW_WRITE_OWN_TOOLS = {
   // 2026-12-05 (architect): the reading order of the owner's own graph — e.g. a header-image node
   // moved to the top after it was added. Changes no content.
   reorder_nodes: 'graph:write',
+  // 2026-12-16: publish the owner's own graph and manage the owner's World commerce products
+  // (sales/delivery graph links + Stripe test/live sync) inside VEGR Flows.
+  publish_graph: 'graph:publish',
+  world_products_upsert: 'graph:write',
+  world_products_sync_stripe: 'graph:write',
+  world_products_test_buy: 'graph:write',
+  // 2026-12-18: copy an image or PDF from an HTTPS URL (e.g. Canva export) into the owner's own
+  // album — writes only the owner's own album, reaches nobody.
+  photos_upload_from_url: 'graph:write',
 }
 
 /** Tools a flow may run after an approval, with the one scope each needs. */

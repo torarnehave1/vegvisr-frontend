@@ -670,6 +670,78 @@ export async function createContact(env, { actor, world = null, name, email, pho
 }
 
 /**
+ * Add, remove, set, rename, or globally delete ContactHub labels on the caller's OWN contacts
+ * (personal Drizzle table or their World's contacts database) through agent-worker's
+ * /contacts/labels door.
+ */
+export async function updateContactLabels(env, { actor, world = null, action, contactId = null, contactIds = null, label = null, labels = null, fromLabel = null, toLabel = null }) {
+  if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  const clean = (v) => (v == null ? '' : String(v).trim())
+  const act = clean(action).toLowerCase()
+  if (!['add', 'remove', 'set', 'rename', 'delete'].includes(act)) {
+    return fail(ERR.INVALID_INPUT, 'action must be one of: add, remove, set, rename, delete.')
+  }
+  if (!env.AGENT_WORKER?.fetch) {
+    return fail(ERR.INTERNAL_ERROR, 'The AGENT_WORKER service binding is not configured on this worker.')
+  }
+  const token = await callerToken(env, actor)
+  if (!token) {
+    return fail(ERR.FORBIDDEN_GRAPH, 'No credential on your account. Sign in at vegvisr.org once, then try again.')
+  }
+  const w = clean(world).toLowerCase()
+  const payload = {
+    action: act,
+    ...(w ? { world: w } : {}),
+    ...(clean(contactId) ? { contactId: clean(contactId) } : {}),
+    ...(Array.isArray(contactIds) && contactIds.length ? { contactIds: contactIds.map(clean).filter(Boolean) } : {}),
+    ...(clean(label) ? { label: clean(label) } : {}),
+    ...(Array.isArray(labels) ? { labels: labels.map(clean).filter(Boolean) } : typeof labels === 'string' ? { labels: clean(labels) } : {}),
+    ...(clean(fromLabel) ? { fromLabel: clean(fromLabel) } : {}),
+    ...(clean(toLabel) ? { toLabel: clean(toLabel) } : {}),
+  }
+  let res
+  let data
+  try {
+    res = await env.AGENT_WORKER.fetch('https://agent-worker/contacts/labels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+      body: JSON.stringify(payload),
+    })
+    data = await res.json().catch(() => ({}))
+  } catch (e) {
+    console.error('[contacts] agent-worker unreachable:', e.message)
+    return fail(ERR.INTERNAL_ERROR, `Could not reach the contacts service: ${e.message}`)
+  }
+  if (res.status === 403) {
+    return fail(ERR.FORBIDDEN_GRAPH, data?.error || 'You do not have access to modify labels in this ContactHub.')
+  }
+  if (res.status === 404) {
+    return fail(ERR.INVALID_INPUT, data?.error || 'Contact or ContactHub table not found.')
+  }
+  if (!res.ok || data?.success === false) {
+    return fail(ERR.INVALID_INPUT, data?.error || data?.message || `Updating contact labels failed (status ${res.status}).`)
+  }
+  return {
+    ok: true,
+    ...(data.world ? { world: String(data.world) } : {}),
+    action: String(data.action || act),
+    matched: Number(data.matched || 0),
+    updated: Number(data.updated || 0),
+    ...(Array.isArray(data.labels) ? { labels: data.labels.map(String) } : {}),
+    ...(data.fromLabel ? { fromLabel: String(data.fromLabel) } : {}),
+    ...(data.toLabel ? { toLabel: String(data.toLabel) } : {}),
+    ...(data.label ? { label: String(data.label) } : {}),
+    ...(data.contact ? {
+      contact: {
+        id: String(data.contact.id || ''),
+        name: data.contact.name ? String(data.contact.name) : null,
+        labels: Array.isArray(data.contact.labels) ? data.contact.labels.map(String) : [],
+      },
+    } : {}),
+  }
+}
+
+/**
  * ContactHub meeting reports → Enkel endring CMS, through agent-worker's /contacts/report/* doors
  * — the one implementation, which mirrors the Contacts app's "Save report fields" / "Send rapport".
  * Whose book is used, and whether the caller is on the CMS allowlist, is decided there from the
