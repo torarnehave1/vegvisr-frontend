@@ -30,6 +30,7 @@ import {
   listStripeProducts,
   createStripeCheckoutSession,
   verifyAndFulfillStripeSession,
+  createStripeTestPurchase,
   listStripePayments,
 } from './stripe.js'
 
@@ -261,8 +262,8 @@ const stripeApiFetch = async (url, init = {}) => {
   if (u === 'https://commerce.sodesign.no/internal/fulfill' && init.method === 'POST') {
     assert.equal(init.headers['X-Commerce-Service-Key'], 'svc-test-key')
     const b = JSON.parse(init.body)
-    assert.equal(b.sku, 'SOD-HEF-0006')
-    assert.equal(b.email, 'buyer@example.com')
+    assert.ok(['SOD-HEF-0006', 'SOD-OPP-0013'].includes(b.sku))
+    assert.ok(['buyer@example.com', 'slowyou.net@gmail.com'].includes(b.email))
     assert.equal(b.provider, 'stripe')
     return new Response(JSON.stringify({ success: true, fulfilled: b }), { status: 200 })
   }
@@ -294,6 +295,12 @@ const stripeApiFetch = async (url, init = {}) => {
       customer_details: { email: 'buyer@example.com' },
       metadata: { world_id: 'sodesign.no', sku: 'SOD-HEF-0006' },
     }), { status: 200 })
+  }
+  if (u === 'https://api.stripe.com/v1/payment_intents' && init.method === 'POST') {
+    assert.match(String(init.body), /payment_method=pm_card_visa/)
+    assert.match(String(init.body), /confirm=true/)
+    assert.match(String(init.body), /metadata%5Btest_buy%5D=true/)
+    return new Response(JSON.stringify({ id: 'pi_test_999', status: 'succeeded', amount: 7500, currency: 'nok' }), { status: 200 })
   }
   if (u.startsWith('https://api.stripe.com/v1/checkout/sessions?') && init.method === 'GET') {
     return new Response(JSON.stringify({ data: [{ id: 'cs_test_123', status: 'complete', payment_status: 'paid', amount_total: 17500, currency: 'nok', customer_details: { email: 'buyer@example.com' }, created: 1797180000 }] }), { status: 200 })
@@ -328,6 +335,17 @@ assert.equal(sv.sku, 'SOD-HEF-0006')
 assert.equal(sv.fulfillment?.fulfilled, true)
 const spays = await listStripePayments(env, founderUser, { worldId: 'sodesign.no' }, { fetch: stripeApiFetch })
 assert.equal(spays.payments[0].paymentStatus, 'paid')
+
+const tb = await createStripeTestPurchase(
+  { ...env, COMMERCE_SERVICE_KEY: 'svc-test-key' },
+  founderUser,
+  { worldId: 'sodesign.no', sku: 'SOD-OPP-0013', email: 'slowyou.net@gmail.com', amountMinor: 7500, currency: 'nok', name: 'Lett kosegenser' },
+  { fetch: stripeApiFetch },
+)
+assert.equal(tb.mode, 'test')
+assert.equal(tb.paymentIntentId, 'pi_test_999')
+assert.equal(tb.status, 'succeeded')
+assert.equal(tb.fulfillment?.fulfilled, true)
 
 await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no', 'test')
 assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 2)

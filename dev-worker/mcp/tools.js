@@ -10488,19 +10488,48 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'sodesign.no': 'https://commerce.sodesign.no',
   }
 
-  async function resolveCommerceAccess(env, actor, worldInput) {
-    const world = String(worldInput || 'sodesign.no').trim().toLowerCase()
-    const origin = WORLD_COMMERCE_ORIGINS[world]
-    if (!origin) {
-      return { ok: false, error: err(gs.ERR.INVALID_INPUT, `No dedicated commerce worker configured for world "${world}".`) }
+  async function ensureWorldCommerceStoresTable(db) {
+    if (!db) return
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS world_commerce_stores (
+          domain TEXT PRIMARY KEY,
+          commerce_origin TEXT NOT NULL,
+          minside_origin TEXT,
+          sku_prefix TEXT NOT NULL DEFAULT 'PRD',
+          worker_name TEXT,
+          d1_database_id TEXT,
+          d1_database_name TEXT,
+          status TEXT NOT NULL DEFAULT 'registered',
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`
+      )
+      .run()
+  }
+
+  async function resolveCommerceOrigin(env, world) {
+    if (WORLD_COMMERCE_ORIGINS[world]) return WORLD_COMMERCE_ORIGINS[world]
+    if (env?.vegvisr_org) {
+      try {
+        await ensureWorldCommerceStoresTable(env.vegvisr_org)
+        const row = await env.vegvisr_org
+          .prepare('SELECT commerce_origin FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
+          .bind(world)
+          .first()
+        if (row?.commerce_origin) return String(row.commerce_origin).replace(/\/+$/, '')
+      } catch {
+        // Non-fatal
+      }
     }
-    const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
-    if (!key) {
-      return { ok: false, error: err(gs.ERR.INTERNAL_ERROR, 'COMMERCE_SERVICE_KEY secret is not configured on this worker.') }
-    }
+    return null
+  }
+
+  async function isWorldCommerceOwner(env, actor, world) {
     const email = String(actor?.email || '').trim().toLowerCase()
-    let allowed = Boolean(actor?.isSuperadmin) || email === 'torarnehave@gmail.com'
-    if (!allowed && email && env?.vegvisr_org) {
+    if (Boolean(actor?.isSuperadmin) || email === 'torarnehave@gmail.com') return { allowed: true, email: email || 'system' }
+    if (email && env?.vegvisr_org) {
       const wf = await env.vegvisr_org
         .prepare('SELECT founder_email, account_holder_email FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
         .bind(world)
@@ -10508,17 +10537,310 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         .catch(() => null)
       if (wf) {
         const owners = [wf.founder_email, wf.account_holder_email].filter(Boolean).map((e) => String(e).trim().toLowerCase())
-        if (owners.includes(email)) allowed = true
+        if (owners.includes(email)) return { allowed: true, email }
       }
-      if (!allowed && world === 'sodesign.no' && (email === 'stineoksvolddesign@gmail.com' || email === 'post@sodesign.no')) {
-        allowed = true
+      if (world === 'sodesign.no' && (email === 'stineoksvolddesign@gmail.com' || email === 'post@sodesign.no')) {
+        return { allowed: true, email }
       }
     }
-    if (!allowed) {
+    return { allowed: false, email }
+  }
+
+  async function resolveCommerceAccess(env, actor, worldInput) {
+    const world = String(worldInput || 'sodesign.no').trim().toLowerCase()
+    const origin = await resolveCommerceOrigin(env, world)
+    if (!origin) {
+      return {
+        ok: false,
+        error: err(
+          gs.ERR.INVALID_INPUT,
+          `No dedicated commerce worker configured for world "${world}". Run world_commerce_preflight or world_commerce_register first.`
+        ),
+      }
+    }
+    const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+    if (!key) {
+      return { ok: false, error: err(gs.ERR.INTERNAL_ERROR, 'COMMERCE_SERVICE_KEY secret is not configured on this worker.') }
+    }
+    const own = await isWorldCommerceOwner(env, actor, world)
+    if (!own.allowed) {
       return { ok: false, error: err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or the system owner may access commerce CRUD.`) }
     }
-    return { ok: true, world, origin, key, actorEmail: email || 'system' }
+    return { ok: true, world, origin, key, actorEmail: own.email || 'system' }
   }
+
+  async function probeUrlStatus(urlStr) {
+    try {
+      const res = await fetch(urlStr, { method: 'GET', redirect: 'follow' })
+      return { ok: res.ok, status: res.status, url: urlStr }
+    } catch (e) {
+      return { ok: false, status: 0, url: urlStr, error: e?.message || 'unreachable' }
+    }
+  }
+
+  server.registerTool(
+    'world_commerce_preflight',
+    {
+      title: 'Run commerce preflight check for a World',
+      description:
+        'Check whether a World (e.g. "torarnehave.no" or "sodesign.no") is ready for a commerce store: verifies world founder record, apex/editor/branding.json, commerce.<domain>/health, minside.<domain>, world_commerce_stores registration, and Stripe/Vipps payment connections. Returns structured checks, missing items, and exact next steps. Requires graph:read.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain to check, e.g. "torarnehave.no".'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const world = String(args.world || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      const own = await isWorldCommerceOwner(env, actor, world)
+      if (!own.allowed) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or a Superadmin may run commerce preflight.`)
+      }
+
+      const registeredOrigin = await resolveCommerceOrigin(env, world)
+      const commerceOrigin = registeredOrigin || `https://commerce.${world}`
+      const minsideOrigin = `https://minside.${world}`
+
+      const [apex, editor, branding, commerceHealth, minside, founderRow, paymentRows] = await Promise.all([
+        probeUrlStatus(`https://${world}/`),
+        probeUrlStatus(`https://editor.${world}/`),
+        (async () => {
+          try {
+            const r = await fetch(`https://editor.${world}/branding.json`)
+            const j = r.ok ? await r.json().catch(() => null) : null
+            return { ok: Boolean(r.ok && j?.brand), status: r.status, brandName: j?.brand?.name || null }
+          } catch (e) {
+            return { ok: false, status: 0, brandName: null, error: e?.message || 'unreachable' }
+          }
+        })(),
+        (async () => {
+          try {
+            const r = await fetch(`${commerceOrigin}/health`)
+            const j = r.ok ? await r.json().catch(() => null) : null
+            return { ok: Boolean(r.ok && j?.success), status: r.status, products: j?.products ?? null, url: `${commerceOrigin}/health` }
+          } catch (e) {
+            return { ok: false, status: 0, products: null, url: `${commerceOrigin}/health`, error: e?.message || 'unreachable' }
+          }
+        })(),
+        probeUrlStatus(`${minsideOrigin}/`),
+        env?.vegvisr_org
+          ? env.vegvisr_org
+              .prepare('SELECT domain, founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+              .bind(world)
+              .first()
+              .catch(() => null)
+          : Promise.resolve(null),
+        env?.vegvisr_org
+          ? env.vegvisr_org
+              .prepare('SELECT provider, mode, label FROM payment_connections WHERE LOWER(world_id) = ?')
+              .bind(world)
+              .all()
+              .then((r) => r.results || [])
+              .catch(() => [])
+          : Promise.resolve([]),
+      ])
+
+      const hasStripe = paymentRows.some((p) => p.provider === 'stripe')
+      const hasVipps = paymentRows.some((p) => p.provider === 'vipps')
+
+      const checks = {
+        worldFounder: { ok: Boolean(founderRow), founderEmail: founderRow?.founder_email || null, hasCfAccount: Boolean(founderRow?.cf_account_id) },
+        apex,
+        editor,
+        branding,
+        storeRegistered: { ok: Boolean(registeredOrigin), commerceOrigin: registeredOrigin || null },
+        commerceHealth,
+        minside,
+        payments: {
+          ok: hasStripe || hasVipps,
+          stripe: paymentRows.filter((p) => p.provider === 'stripe').map((p) => p.mode || 'test'),
+          vipps: paymentRows.filter((p) => p.provider === 'vipps').map((p) => p.mode || 'test'),
+        },
+      }
+
+      const missing = []
+      const nextSteps = []
+      if (!checks.apex.ok || !checks.editor.ok || !checks.branding.ok) {
+        missing.push('world_brand_proxy')
+        nextSteps.push(`Verify brand proxy and branding.json on editor.${world}`)
+      }
+      if (!checks.commerceHealth.ok) {
+        missing.push('commerce_worker')
+        nextSteps.push(`Deploy commerce worker at ${commerceOrigin} with D1 commerce DB`)
+      }
+      if (!checks.storeRegistered.ok) {
+        missing.push('store_registration')
+        nextSteps.push(`Call world_commerce_register(world: "${world}", commerceOrigin: "${commerceOrigin}")`)
+      }
+      if (!checks.minside.ok) {
+        missing.push('minside_portal')
+        nextSteps.push(`Create subdomain minside.${world} and publish the Min side HTML node with vegvisr-auth`)
+      }
+      if (!checks.payments.ok) {
+        missing.push('payment_connections')
+        nextSteps.push(`Connect Stripe and/or Vipps for ${world} in VEGR.AI Chat Connections`)
+      }
+
+      const ready = missing.length === 0
+      const lines = [
+        `Commerce preflight for ${world}: ${ready ? 'READY' : `MISSING ${missing.length} item(s)`}`,
+        `- Apex (${world}): ${apex.ok ? `OK (${apex.status})` : `FAIL (${apex.status || apex.error})`}`,
+        `- Editor (editor.${world}): ${editor.ok ? `OK (${editor.status})` : `FAIL (${editor.status || editor.error})`}`,
+        `- Branding: ${branding.ok ? `OK (${branding.brandName || 'configured'})` : `MISSING`}`,
+        `- Store registered: ${registeredOrigin ? `YES (${registeredOrigin})` : 'NO'}`,
+        `- Commerce worker (${commerceOrigin}/health): ${commerceHealth.ok ? `OK (${commerceHealth.products ?? 0} products)` : 'NOT LIVE'}`,
+        `- Customer portal (${minsideOrigin}): ${minside.ok ? `OK (${minside.status})` : 'NOT LIVE'}`,
+        `- Payments: Stripe=[${checks.payments.stripe.join(', ') || 'none'}], Vipps=[${checks.payments.vipps.join(', ') || 'none'}]`,
+      ]
+      if (nextSteps.length) {
+        lines.push('', 'Next steps:', ...nextSteps.map((s, i) => `${i + 1}. ${s}`))
+      }
+
+      return ok({ success: true, world, ready, missing, nextSteps, checks }, lines.join('\n'))
+    },
+  )
+
+  server.registerTool(
+    'world_commerce_register',
+    {
+      title: 'Register a World commerce store',
+      description:
+        'Register or update a World commerce worker origin (e.g. https://commerce.torarnehave.no) in the shared world_commerce_stores registry so all world_products_* MCP tools and Vipps/Stripe checkout & fulfillment work automatically for that World. World owner or Superadmin only. Requires graph:write.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
+        commerceOrigin: z.string().min(8).max(200).describe('Base HTTPS URL of the commerce worker, e.g. "https://commerce.torarnehave.no".'),
+        minsideOrigin: z.string().max(200).optional().describe('Optional customer portal URL, e.g. "https://minside.torarnehave.no".'),
+        skuPrefix: z.string().min(2).max(6).optional().describe('2-6 uppercase letter SKU prefix, e.g. "TAH" or "SOD".'),
+        workerName: z.string().max(120).optional().describe('Optional Cloudflare Worker script name.'),
+        d1DatabaseId: z.string().max(120).optional().describe('Optional D1 commerce database UUID.'),
+        d1DatabaseName: z.string().max(120).optional().describe('Optional D1 commerce database name.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const world = String(args.world || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      const own = await isWorldCommerceOwner(env, actor, world)
+      if (!own.allowed) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or a Superadmin may register a commerce store.`)
+      }
+
+      const commerceOrigin = String(args.commerceOrigin || '').trim().replace(/\/+$/, '')
+      if (!/^https:\/\/[a-z0-9.-]+$/i.test(commerceOrigin)) {
+        return err(gs.ERR.INVALID_INPUT, 'commerceOrigin must be a valid https:// origin URL.')
+      }
+      const minsideOrigin = args.minsideOrigin ? String(args.minsideOrigin).trim().replace(/\/+$/, '') : `https://minside.${world}`
+      const skuPrefix = String(args.skuPrefix || world.replace(/[^a-z]/gi, '').slice(0, 3) || 'PRD').toUpperCase()
+      const now = new Date().toISOString()
+
+      const health = await probeUrlStatus(`${commerceOrigin}/health`)
+      const status = health.ok ? 'active' : 'registered'
+
+      await ensureWorldCommerceStoresTable(env.vegvisr_org)
+      await env.vegvisr_org
+        .prepare(
+          `INSERT INTO world_commerce_stores
+            (domain, commerce_origin, minside_origin, sku_prefix, worker_name, d1_database_id, d1_database_name, status, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(domain) DO UPDATE SET
+             commerce_origin = excluded.commerce_origin,
+             minside_origin = excluded.minside_origin,
+             sku_prefix = excluded.sku_prefix,
+             worker_name = COALESCE(excluded.worker_name, world_commerce_stores.worker_name),
+             d1_database_id = COALESCE(excluded.d1_database_id, world_commerce_stores.d1_database_id),
+             d1_database_name = COALESCE(excluded.d1_database_name, world_commerce_stores.d1_database_name),
+             status = excluded.status,
+             updated_at = excluded.updated_at`
+        )
+        .bind(
+          world,
+          commerceOrigin,
+          minsideOrigin,
+          skuPrefix,
+          args.workerName || null,
+          args.d1DatabaseId || null,
+          args.d1DatabaseName || null,
+          status,
+          own.email || 'system',
+          now,
+          now
+        )
+        .run()
+
+      return ok(
+        {
+          success: true,
+          store: { domain: world, commerceOrigin, minsideOrigin, skuPrefix, status, healthOk: health.ok },
+        },
+        `Registered commerce store for ${world} → ${commerceOrigin} (SKU prefix: ${skuPrefix}, status: ${status}). All world_products_* MCP tools and Stripe/Vipps checkout now recognize ${world}.`
+      )
+    },
+  )
+
+  server.registerTool(
+    'world_commerce_list_stores',
+    {
+      title: 'List registered World commerce stores',
+      description:
+        'List all Worlds with a configured commerce storefront (built-in and dynamically registered in world_commerce_stores). Requires graph:read.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const storesMap = new Map()
+      for (const [domain, commerceOrigin] of Object.entries(WORLD_COMMERCE_ORIGINS)) {
+        storesMap.set(domain, {
+          domain,
+          commerceOrigin,
+          minsideOrigin: `https://minside.${domain}`,
+          skuPrefix: domain === 'sodesign.no' ? 'SOD' : 'PRD',
+          status: 'active',
+          source: 'builtin',
+        })
+      }
+      if (env?.vegvisr_org) {
+        try {
+          await ensureWorldCommerceStoresTable(env.vegvisr_org)
+          const rows = (await env.vegvisr_org.prepare('SELECT * FROM world_commerce_stores ORDER BY domain ASC').all()).results || []
+          for (const r of rows) {
+            storesMap.set(r.domain, {
+              domain: r.domain,
+              commerceOrigin: r.commerce_origin,
+              minsideOrigin: r.minside_origin,
+              skuPrefix: r.sku_prefix,
+              workerName: r.worker_name,
+              d1DatabaseName: r.d1_database_name,
+              status: r.status,
+              source: 'registry',
+              updatedAt: r.updated_at,
+            })
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const stores = [...storesMap.values()]
+      const lines = stores.map((s) => `• ${s.domain} → ${s.commerceOrigin} (prefix: ${s.skuPrefix}, status: ${s.status})`)
+      return ok({ success: true, count: stores.length, stores }, `Registered World commerce stores (${stores.length}):\n${lines.join('\n')}`)
+    },
+  )
 
   async function commerceFetch(ctx, path, init = {}) {
     const res = await fetch(`${ctx.origin}${path}`, {
@@ -10535,7 +10857,10 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
   }
 
   server.registerTool(
-    'world_products_list',
+    'world_commerce_preflight',
+  'world_commerce_register',
+  'world_commerce_list_stores',
+  'world_products_list',
     {
       title: 'List products in a World commerce database',
       description:
@@ -11154,6 +11479,209 @@ export function registerWorkerTools(server, getContext, discovered) {
     )
   }
 
+  // ── WhatsApp bridge tools (per-user via user-keys-worker) ───────────────
+  const callWhatsApp = async (env, actor, method, subPath, body = null) => {
+    if (!env.USER_KEYS_WORKER?.fetch) {
+      return { ok: false, error: 'USER_KEYS_WORKER binding is not configured on dev-worker.' }
+    }
+    const sep = subPath.includes('?') ? '&' : '?'
+    const targetUrl = `https://user-keys-worker${subPath}${sep}userId=${encodeURIComponent(actor.userId)}`
+    const res = await env.USER_KEYS_WORKER.fetch(targetUrl, {
+      method,
+      headers: body !== null ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== null ? JSON.stringify(body) : undefined,
+    })
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }))
+    if (!res.ok) return { ok: false, error: data.error || `WhatsApp bridge HTTP ${res.status}`, status: res.status }
+    return { ok: true, data }
+  }
+
+  server.registerTool(
+    'list_whatsapp_chats',
+    {
+      title: 'List WhatsApp chats',
+      description: 'List recent WhatsApp chats from your connected WhatsApp bridge (configured under Tilkoblinger → WhatsApp in vegr.ai).',
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional().describe('Maximum number of chats to return (default 20).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ limit }) => {
+      const { auth, env, props } = getContext()
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const n = limit ?? 20
+      const r = await callWhatsApp(env, actor, 'GET', `/whatsapp/chats?limit=${n}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
+      const chats = r.data.chats || []
+      const lines = chats.length
+        ? chats.map((c) => `• ${c.name || c.chat} (${c.chat}) — ${c.lastText} [${c.lastTimestamp}]`)
+        : ['No WhatsApp chats recorded yet.']
+      return ok({ success: true, chats }, lines.join('\n'))
+    },
+  )
+
+  server.registerTool(
+    'list_whatsapp_messages',
+    {
+      title: 'List WhatsApp messages',
+      description: 'Read or search WhatsApp messages from your connected WhatsApp bridge (configured under Tilkoblinger → WhatsApp in vegr.ai). Saved audio messages come with a "▶ Spill av" link (valid 24 hours) — include those markdown links unchanged in your answer, so the person can play the audio right in the chat.',
+      inputSchema: {
+        chat: z.string().optional().describe('Optional phone number or WhatsApp JID to filter by (e.g. 47515374243903@lid or +4747339259).'),
+        query: z.string().optional().describe('Optional text search query.'),
+        limit: z.number().int().min(1).max(100).optional().describe('Maximum number of messages to return (default 30).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ chat, query, limit }) => {
+      const { auth, env, props } = getContext()
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const qs = new URLSearchParams({ limit: String(limit ?? 30) })
+      if (chat) qs.set('chat', chat)
+      if (query) qs.set('q', query)
+      const r = await callWhatsApp(env, actor, 'GET', `/whatsapp/messages?${qs.toString()}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
+      const msgs = r.data.messages || []
+      const fmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+      const lines = msgs.length
+        ? msgs.map((m) => {
+            const who = m.fromMe ? 'You' : (m.pushName || m.sender)
+            if (m.audio) {
+              const len = m.audio.seconds ? ` ${fmt(m.audio.seconds)}` : ''
+              const play = m.audio.url ? ` [▶ Spill av${len}](${m.audio.url})` : (m.audio.file ? '' : ' (audio not saved)')
+              return `• [${m.timestamp}] ${who}: [audio${len}]${play} (messageId ${m.id})`
+            }
+            return `• [${m.timestamp}] ${who}: ${m.text || `[${m.type}]`} (messageId ${m.id})`
+          })
+        : ['No matching WhatsApp messages found.']
+      return ok({ success: true, messages: msgs, total: r.data.total ?? msgs.length }, lines.join('\n'))
+    },
+  )
+
+  server.registerTool(
+    'list_whatsapp_contacts',
+    {
+      title: 'List WhatsApp contacts',
+      description: 'List or search synced WhatsApp contacts and groups from your connected WhatsApp bridge.',
+      inputSchema: {
+        query: z.string().optional().describe('Optional name, phone number or JID search.'),
+        limit: z.number().int().min(1).max(200).optional().describe('Maximum number of contacts to return (default 50).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ query, limit }) => {
+      const { auth, env, props } = getContext()
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const qs = new URLSearchParams({ limit: String(limit ?? 50) })
+      if (query) qs.set('q', query)
+      const r = await callWhatsApp(env, actor, 'GET', `/whatsapp/contacts?${qs.toString()}`)
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
+      const contacts = r.data.contacts || []
+      const lines = contacts.length
+        ? contacts.map((c) => `• ${c.name || c.id} (${c.phone || c.id})`)
+        : ['No matching WhatsApp contacts found.']
+      return ok({ success: true, contacts, total: r.data.total ?? contacts.length }, lines.join('\n'))
+    },
+  )
+
+  server.registerTool(
+    'whatsapp_audio_to_portfolio',
+    {
+      title: 'Copy a WhatsApp audio message into your audio portfolio',
+      description:
+        'Copy the audio of ONE WhatsApp message (voice note, forwarded audio or audio file) from your ' +
+        'connected WhatsApp bridge into YOUR OWN audio portfolio. Find the messageId with ' +
+        'list_whatsapp_messages (audio messages show as [audio m:ss]). Returns the recordingId — pass it ' +
+        'to transcribe_contact_recording to get the text. Each call adds a new recording, so check ' +
+        'list_recordings first if it may be there already. Requires the graph:write scope.',
+      inputSchema: {
+        messageId: z.string().min(1).describe('The WhatsApp messageId from list_whatsapp_messages.'),
+        name: z.string().max(200).optional().describe('Name in the portfolio, e.g. "2026-12-19 WhatsApp Tor Arne.ogg". Defaults to date, sender and message id.'),
+        tags: z.array(z.string().max(60)).max(10).optional().describe('Tags to file it under ("WhatsApp" is always added).'),
+      },
+      annotations: ADDITIVE_WRITE,
+    },
+    async ({ messageId, name, tags }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const link = await callWhatsApp(env, actor, 'POST', '/whatsapp/media-link', { messageId })
+      if (!link.ok) return err(gs.ERR.INTERNAL_ERROR, link.error)
+      const d = link.data
+      const ext = String(d.fileName || '').split('.').pop() || 'ogg'
+      const who = String(d.sender || 'WhatsApp').replace(/[^\p{L}\p{N} ._-]/gu, '').trim().slice(0, 60) || 'WhatsApp'
+      const finalName = name || `${String(d.timestamp || '').slice(0, 10)} WhatsApp ${who} ${messageId.slice(0, 8)}.${ext}`
+      const allTags = Array.from(new Set(['WhatsApp', ...(tags || [])])).slice(0, 10)
+      const r = await users.importRecordingFromUrl(env, { actor, url: d.url, name: finalName, tags: allTags })
+      if (!r.ok) return fromService(r)
+      const out = { success: true, recordingId: String(r.recordingId || ''), name: String(r.name || finalName), seconds: d.seconds ?? null }
+      return ok(out, `Imported WhatsApp audio "${out.name}" into your audio portfolio — recordingId ${out.recordingId}. Pass it to transcribe_contact_recording to get the text.`)
+    },
+  )
+
+  server.registerTool(
+    'send_whatsapp_voice',
+    {
+      title: 'Send a recording as a WhatsApp voice note',
+      description:
+        'Send ONE of YOUR OWN recordings from the audio portfolio as a WhatsApp voice note (with the ' +
+        'microphone and waveform, like one recorded in the app) via your connected WhatsApp bridge. ' +
+        'recordingId comes from list_recordings, copied exactly. to is a phone number with country code ' +
+        '(e.g. +4747339259) or a WhatsApp chat ID (e.g. 47515374243903@lid). The audio is converted to ' +
+        'OGG/Opus on the bridge. Ask the person to confirm recipient and recording before sending.',
+      inputSchema: {
+        to: z.string().min(1).describe('Recipient phone number (with country code) or WhatsApp chat ID ending in @lid.'),
+        recordingId: z.string().min(1).describe('recordingId from list_recordings, copied exactly.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ to, recordingId }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const list = await users.listRecordings(env, { actor, limit: 200, portfolioOnly: !hasScope(auth, 'contacts:read') })
+      if (!list.ok) return fromService(list)
+      const rec = (Array.isArray(list.recordings) ? list.recordings : []).find((x) => String(x.recordingId) === recordingId.trim())
+      if (!rec) return err(gs.ERR.INVALID_INPUT, `No recording with recordingId ${recordingId} among your 200 newest recordings. Copy it exactly from list_recordings. Nothing was sent.`)
+      const audioUrl = String(rec.audioUrl || rec.audio_url || rec.url || '')
+      if (!/^https:\/\//i.test(audioUrl)) return err(gs.ERR.INTERNAL_ERROR, `Recording ${recordingId} has no downloadable https audio address. Nothing was sent.`)
+      const r = await callWhatsApp(env, actor, 'POST', '/whatsapp/send', { to, audioUrl })
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
+      const name = String(rec.displayName || rec.fileName || recordingId)
+      return ok(
+        { success: true, id: r.data.id || null, to: r.data.to || to, recordingId, seconds: r.data.seconds ?? null },
+        `Sent "${name}" as a WhatsApp voice note to ${r.data.to || to}${r.data.seconds ? ` (${r.data.seconds} s)` : ''} — id ${r.data.id || 'n/a'}.`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'send_whatsapp_message',
+    {
+      title: 'Send WhatsApp message',
+      description: 'Send a WhatsApp message via your connected WhatsApp bridge (configured under Tilkoblinger → WhatsApp in vegr.ai). Accepts a phone number (e.g. +4747339259) or a WhatsApp JID (e.g. 47515374243903@lid).',
+      inputSchema: {
+        to: z.string().min(1).describe('Recipient phone number (with country code, e.g. +4747339259) or WhatsApp JID (e.g. 47515374243903@lid).'),
+        text: z.string().min(1).describe('Message text to send.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ to, text }) => {
+      const { auth, env, props } = getContext()
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const r = await callWhatsApp(env, actor, 'POST', '/whatsapp/send', { to, text })
+      if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
+      return ok({ success: true, id: r.data.id || null, to: r.data.to || to }, `WhatsApp message sent to ${r.data.to || to} (id: ${r.data.id || 'n/a'}).`)
+    },
+  )
+
 }
 
 /** Names of the tools this version registers — used by the tests and the audit log. */
@@ -11321,6 +11849,9 @@ export const TOOL_NAMES = [
   'stripe_create_product',
   'stripe_list_products',
   'stripe_list_payments',
+  'world_commerce_preflight',
+  'world_commerce_register',
+  'world_commerce_list_stores',
   'world_products_list',
   'world_products_get',
   'world_products_upsert',
@@ -11331,4 +11862,10 @@ export const TOOL_NAMES = [
   'world_commerce_grants',
   'world_products_sync_stripe',
   'world_products_test_buy',
+  'list_whatsapp_chats',
+  'list_whatsapp_messages',
+  'list_whatsapp_contacts',
+  'whatsapp_audio_to_portfolio',
+  'send_whatsapp_voice',
+  'send_whatsapp_message',
 ]

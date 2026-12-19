@@ -188,9 +188,27 @@ export const WORLD_COMMERCE_ORIGINS = {
   'sodesign.no': 'https://commerce.sodesign.no',
 }
 
+export async function resolveWorldCommerceOrigin(env, worldId) {
+  const world = normWorld(worldId)
+  if (!world) return null
+  if (WORLD_COMMERCE_ORIGINS[world]) return WORLD_COMMERCE_ORIGINS[world]
+  if (env?.vegvisr_org) {
+    try {
+      const row = await env.vegvisr_org
+        .prepare('SELECT commerce_origin FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
+        .bind(world)
+        .first()
+      if (row?.commerce_origin) return String(row.commerce_origin).replace(/\/+$/, '')
+    } catch {
+      // Table may not exist yet in unit test mocks
+    }
+  }
+  return null
+}
+
 export async function fulfillWorldCommerce(env, { worldId, email, sku, bookletId, provider, providerRef, amountMinor, currency = 'nok' }, deps = {}) {
   const world = normWorld(worldId)
-  const origin = WORLD_COMMERCE_ORIGINS[world]
+  const origin = await resolveWorldCommerceOrigin(env, world)
   if (!origin) return { skipped: true, reason: `no commerce worker for ${world || '(none)'}` }
   const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
   if (!key) return { skipped: true, reason: 'COMMERCE_SERVICE_KEY not configured' }
@@ -237,7 +255,7 @@ export async function createStripeCheckoutSession(env, input, deps = {}) {
     if (!/^bk_[a-zA-Z0-9_-]+$/.test(bookletId)) {
       throw new VippsError('Invalid bookletId format.', 400, 'invalid_input')
     }
-    const origin = WORLD_COMMERCE_ORIGINS[worldId]
+    const origin = await resolveWorldCommerceOrigin(env, worldId)
     if (!origin) throw new VippsError(`No commerce worker configured for world "${worldId}"`, 400, 'invalid_input')
     const fetchFn = deps.fetch || fetch
     const bkRes = await fetchFn(`${origin}/public/booklet/${encodeURIComponent(bookletId)}`)
@@ -408,7 +426,7 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
   }
 
   const skus = skuEntries.map((e) => e.sku)
-  const targetOrigin = WORLD_COMMERCE_ORIGINS[normWorld(session.metadata?.world_id || conn.worldId)] || null
+  const targetOrigin = await resolveWorldCommerceOrigin(env, session.metadata?.world_id || conn.worldId)
   const signedDownloadUrl = fulfillments[0]?.download_url || (bookletId && targetOrigin ? `${targetOrigin}/booklets/${encodeURIComponent(bookletId)}/download` : null)
   return {
     sessionId: session.id,
@@ -426,6 +444,76 @@ export async function verifyAndFulfillStripeSession(env, input, deps = {}) {
     worldId: conn.worldId,
     fulfillment: fulfillments[0] || null,
     fulfillments,
+  }
+}
+
+export async function createStripeTestPurchase(env, user, input, deps = {}) {
+  const worldId = normWorld(input?.worldId)
+  if (!worldId) throw new VippsError('worldId is required.', 400, 'invalid_input')
+  const sku = String(input?.sku || '').trim()
+  if (!sku) throw new VippsError('sku is required.', 400, 'invalid_input')
+  const email = String(input?.email || '').trim().toLowerCase()
+  if (!email || !email.includes('@')) throw new VippsError('Valid buyer email is required.', 400, 'invalid_input')
+  const amountMinor = Number(input?.amountMinor)
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
+    throw new VippsError('amountMinor must be a positive integer in minor units (øre).', 400, 'invalid_input')
+  }
+  const currency = String(input?.currency || 'nok').trim().toLowerCase()
+  const name = String(input?.name || sku).trim().slice(0, 120)
+
+  const conn = await resolveStripeConnection(env, { worldId, ownerEmail: user?.email, mode: 'test' })
+  if (conn.mode !== 'test' || !String(conn.secretKey || '').startsWith('sk_test_')) {
+    throw new VippsError('Test purchase is only allowed with a Stripe test-mode key (sk_test_...).', 400, 'stripe_test_only')
+  }
+
+  const pi = await stripeRequest(
+    conn.secretKey,
+    'POST',
+    '/payment_intents',
+    {
+      amount: amountMinor,
+      currency,
+      payment_method: 'pm_card_visa',
+      confirm: 'true',
+      'automatic_payment_methods[enabled]': 'true',
+      'automatic_payment_methods[allow_redirects]': 'never',
+      receipt_email: email,
+      description: `Testkjøp: ${name} (${sku})`,
+      'metadata[world_id]': conn.worldId,
+      'metadata[sku]': sku,
+      'metadata[buyer_email]': email,
+      'metadata[test_buy]': 'true',
+    },
+    deps,
+  )
+  if (!pi?.id || pi.status !== 'succeeded') {
+    throw new VippsError(`Stripe test payment did not succeed (status: ${pi?.status || 'unknown'}).`, 502, 'stripe_test_buy_failed')
+  }
+
+  const fulfillment = await fulfillWorldCommerce(
+    env,
+    {
+      worldId: conn.worldId,
+      email,
+      sku,
+      provider: 'stripe',
+      providerRef: pi.id,
+      amountMinor,
+      currency,
+    },
+    deps,
+  )
+
+  return {
+    mode: 'test',
+    worldId: conn.worldId,
+    sku,
+    email,
+    paymentIntentId: pi.id,
+    status: pi.status,
+    amountMinor,
+    currency: currency.toUpperCase(),
+    fulfillment,
   }
 }
 

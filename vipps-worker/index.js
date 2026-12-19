@@ -30,8 +30,9 @@ import {
   listStripeProducts,
   createStripeCheckoutSession,
   verifyAndFulfillStripeSession,
+  createStripeTestPurchase,
   fulfillWorldCommerce,
-  WORLD_COMMERCE_ORIGINS,
+  resolveWorldCommerceOrigin,
   listStripePayments,
 } from './stripe.js'
 
@@ -180,21 +181,42 @@ export default {
           const effCfg = resolveConfig(effEnv)
           const data = await getPayment(effEnv, ref)
           const state = derivePaymentState(data)
-          // Idempotent fulfillment on return for custom booklets (also handled on webhook)
-          if ((state === 'AUTHORIZED' || state === 'CAPTURED') && meta?.worldId && /^bk_[a-zA-Z0-9_-]+$/.test(String(meta?.productId || '')) && meta?.buyerEmail) {
-            try {
-              const f = await fulfillWorldCommerce(env, {
-                worldId: meta.worldId,
-                email: meta.buyerEmail,
-                bookletId: meta.productId,
-                provider: 'vipps',
-                providerRef: ref,
-                amountMinor: data?.amount?.value ?? meta.amountMinor ?? null,
-                currency: data?.amount?.currency || meta.currency || 'nok',
-              })
-              console.log(JSON.stringify({ event: 'vipps_return_booklet_fulfill', reference: ref, bookletId: meta.productId, ...f }))
-            } catch (fErr) {
-              console.error(JSON.stringify({ event: 'vipps_return_booklet_fulfill_error', reference: ref, error: fErr?.message }))
+          // Idempotent fulfillment on return for both custom booklets and regular SKUs (also handled on webhook)
+          if ((state === 'AUTHORIZED' || state === 'CAPTURED') && meta?.worldId && meta?.buyerEmail) {
+            const rawProdId = String(meta?.productId || '').trim()
+            if (/^bk_[a-zA-Z0-9_-]+$/.test(rawProdId)) {
+              try {
+                const f = await fulfillWorldCommerce(env, {
+                  worldId: meta.worldId,
+                  email: meta.buyerEmail,
+                  bookletId: rawProdId,
+                  provider: 'vipps',
+                  providerRef: ref,
+                  amountMinor: data?.amount?.value ?? meta.amountMinor ?? null,
+                  currency: data?.amount?.currency || meta.currency || 'nok',
+                })
+                console.log(JSON.stringify({ event: 'vipps_return_booklet_fulfill', reference: ref, bookletId: rawProdId, ...f }))
+              } catch (fErr) {
+                console.error(JSON.stringify({ event: 'vipps_return_booklet_fulfill_error', reference: ref, error: fErr?.message }))
+              }
+            } else {
+              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
+              for (const sku of skus) {
+                try {
+                  const f = await fulfillWorldCommerce(env, {
+                    worldId: meta.worldId,
+                    email: meta.buyerEmail,
+                    sku,
+                    provider: 'vipps',
+                    providerRef: skus.length > 1 ? `${ref}:${sku}` : ref,
+                    amountMinor: skus.length === 1 ? (data?.amount?.value ?? meta.amountMinor ?? null) : null,
+                    currency: data?.amount?.currency || meta.currency || 'nok',
+                  })
+                  console.log(JSON.stringify({ event: 'vipps_return_commerce_fulfill', reference: ref, sku, ...f }))
+                } catch (fErr) {
+                  console.error(JSON.stringify({ event: 'vipps_return_commerce_fulfill_error', reference: ref, sku, error: fErr?.message }))
+                }
+              }
             }
           }
           return renderReturnPage({
@@ -349,6 +371,15 @@ export default {
         return json({ ok: true, ...result })
       }
 
+      if (path === '/vipps/stripe/test-buy' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const result = await createStripeTestPurchase(env, user, body)
+        console.log(JSON.stringify({ event: 'stripe_test_buy', paymentIntentId: result.paymentIntentId, worldId: result.worldId, sku: result.sku, email: result.email, fulfilled: Boolean(result.fulfillment?.fulfilled), actor: user.email }))
+        return json({ ok: true, ...result }, 201)
+      }
+
       if (path === '/vipps/stripe/payments' && request.method === 'GET') {
         const user = await authenticate(request, env)
         if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
@@ -383,7 +414,7 @@ export default {
       if (path === '/vipps/commerce-checkout' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}))
         const worldId = String(body.worldId || '').trim().toLowerCase()
-        const origin = WORLD_COMMERCE_ORIGINS[worldId]
+        const origin = await resolveWorldCommerceOrigin(env, worldId)
         if (!origin) return json({ error: `No commerce worker configured for world "${worldId}"` }, 400)
 
         // Custom booklet Vipps checkout (authoritative price fetched from commerce worker)
