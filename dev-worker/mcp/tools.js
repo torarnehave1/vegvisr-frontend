@@ -10746,34 +10746,42 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const health = await probeUrlStatus(`${commerceOrigin}/health`)
       const status = health.ok ? 'active' : 'registered'
 
+      const founderRow = await env.vegvisr_org
+        .prepare('SELECT cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+        .bind(world)
+        .first()
+        .catch(() => null)
+      const cfAccountId = founderRow?.cf_account_id || ''
+
       await ensureWorldCommerceStoresTable(env.vegvisr_org)
       await env.vegvisr_org
         .prepare(
           `INSERT INTO world_commerce_stores
-            (domain, commerce_origin, minside_origin, sku_prefix, worker_name, d1_database_id, d1_database_name, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (domain, cf_account_id, d1_database_id, d1_database_name, schema_version, status, provisioned_at, updated_at, commerce_origin, minside_origin, sku_prefix, worker_name, created_by)
+           VALUES (?, ?, ?, ?, 3, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(domain) DO UPDATE SET
              commerce_origin = excluded.commerce_origin,
              minside_origin = excluded.minside_origin,
              sku_prefix = excluded.sku_prefix,
              worker_name = COALESCE(excluded.worker_name, world_commerce_stores.worker_name),
-             d1_database_id = COALESCE(excluded.d1_database_id, world_commerce_stores.d1_database_id),
-             d1_database_name = COALESCE(excluded.d1_database_name, world_commerce_stores.d1_database_name),
+             d1_database_id = CASE WHEN excluded.d1_database_id != '' THEN excluded.d1_database_id ELSE world_commerce_stores.d1_database_id END,
+             d1_database_name = CASE WHEN excluded.d1_database_name != '' THEN excluded.d1_database_name ELSE world_commerce_stores.d1_database_name END,
              status = excluded.status,
              updated_at = excluded.updated_at`
         )
         .bind(
           world,
+          cfAccountId,
+          args.d1DatabaseId || '',
+          args.d1DatabaseName || '',
+          status,
+          now,
+          now,
           commerceOrigin,
           minsideOrigin,
           skuPrefix,
           args.workerName || null,
-          args.d1DatabaseId || null,
-          args.d1DatabaseName || null,
-          status,
-          own.email || 'system',
-          now,
-          now
+          own.email || 'system'
         )
         .run()
 
@@ -10857,10 +10865,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
   }
 
   server.registerTool(
-    'world_commerce_preflight',
-  'world_commerce_register',
-  'world_commerce_list_stores',
-  'world_products_list',
+    'world_products_list',
     {
       title: 'List products in a World commerce database',
       description:

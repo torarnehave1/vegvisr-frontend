@@ -1,0 +1,45 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "torarnehave-commerce-worker",
+  "main": "index.js",
+  "account_id": "2039b24f89b7185c7fef6acec98afcb8",
+  "workers_dev": false,
+  "compatibility_date": "2026-12-19",
+  "routes": [
+    {
+      "pattern": "commerce.torarnehave.no",
+      "custom_domain": true
+    }
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "world-commerce-torarnehave",
+      "database_id": "40b57815-98cf-42a0-8526-5ef9d5e616de"
+    },
+    {
+      "binding": "GRAPHS_DB",
+      "database_name": "world-graphs-torarnehave",
+      "database_id": "26d82136-da18-49b2-a4e1-877aabd50273"
+    }
+  ],
+  "vars": {
+    "WORLD_DOMAIN": "torarnehave.no",
+    "SKU_PREFIX": "TAH",
+    "BRAND_NAME": "Tor Arne Håve",
+    "BRAND_SLOGAN": "Vegvisr Connect – Store",
+    "BRAND_ACCENT": "#3b82f6",
+    "BRAND_INK": "#1e293b",
+    "BRAND_BG": "#f8fafc",
+    "CONTACT_EMAIL": "torarnehave@gmail.com",
+    "COMMERCE_ORIGIN": "https://commerce.torarnehave.no",
+    "MINSIDE_ORIGIN": "https://minside.torarnehave.no",
+    "EDITOR_ORIGIN": "https://editor.torarnehave.no",
+    "WORKER_NAME": "torarnehave-commerce-worker",
+    "ADMIN_EMAILS": "torarnehave@gmail.com,torarnehave.no@gmail.com",
+    "DASHBOARD_BASE": "https://dashboard.vegvisr.org"
+  }
+}
