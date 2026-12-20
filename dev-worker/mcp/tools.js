@@ -11159,6 +11159,11 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       window.__VEGVISR_USER = { email: rec.email, role: rec.role };
     }
     try { localStorage.setItem(TS_KEY, String(Number(c.ts))); } catch (e) {}
+  } else if (!c) {
+    var initU = readLocal();
+    if (initU && initU.email && (initU.token || initU.emailVerificationToken)) {
+      writeCookie({ email: initU.email, role: initU.role || null, token: initU.token || initU.emailVerificationToken });
+    }
   }
   var lastKey = authKey(readLocal());
   window.__worldWriteSharedAuth = function (u) {
