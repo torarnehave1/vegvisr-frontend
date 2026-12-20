@@ -11392,6 +11392,35 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
                 } else {
                   actions.push(`Attached custom domain ${commerceOrigin}`)
                 }
+                // Also bind explicit Worker Route `commerce.<world>/*` so it takes precedence over any wildcard `*.<world>/*` brand-proxy route
+                const routesRes = await fetch(
+                  `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/workers/routes`,
+                  { headers: cfHeaders }
+                )
+                const routesJson = await routesRes.json().catch(() => ({}))
+                const routePattern = `commerce.${world}/*`
+                const existingRoute = (routesJson?.result || []).find((r) => r.pattern === routePattern)
+                if (existingRoute && existingRoute.script !== workerName) {
+                  await fetch(
+                    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/workers/routes/${encodeURIComponent(existingRoute.id)}`,
+                    {
+                      method: 'PUT',
+                      headers: { ...cfHeaders, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ pattern: routePattern, script: workerName }),
+                    }
+                  )
+                  actions.push(`Updated Worker Route ${routePattern} → ${workerName}`)
+                } else if (!existingRoute) {
+                  const rCreate = await fetch(
+                    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/workers/routes`,
+                    {
+                      method: 'POST',
+                      headers: { ...cfHeaders, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ pattern: routePattern, script: workerName }),
+                    }
+                  )
+                  if (rCreate.ok) actions.push(`Created Worker Route ${routePattern} → ${workerName}`)
+                }
               }
 
               // 2e. Register in world_commerce_stores with encrypted service key
