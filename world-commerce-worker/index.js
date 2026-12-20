@@ -692,6 +692,16 @@ async function handleAdminCreateProduct(request, env) {
     )
     .run();
 
+  // Auto-register the product's SKU type if not yet defined so Admin SKU Types & storefront pills stay in sync
+  await ensureSkuTypesTable(env);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO sku_types (code, label, description, sort_order, active, created_at, updated_at)
+     VALUES (?, ?, NULL, 100, 1, ?, ?)`
+  )
+    .bind(parsed.type, parsed.type, now, now)
+    .run()
+    .catch(() => {});
+
   if (Array.isArray(d.prices)) {
     for (const pr of d.prices) {
       const label = String(pr.label || 'Standard').trim();
