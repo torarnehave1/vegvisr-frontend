@@ -1560,6 +1560,77 @@ async function handleMyProducts(request, url, env) {
   return jsonResponse({ success: true, email: auth.email, count: products.length, products });
 }
 
+async function handleMyProductDetail(skuRaw, request, url, env) {
+  const auth = await requireAuthenticatedUser(request, env, url);
+  if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+
+  const sku = String(skuRaw || '').trim().toUpperCase();
+  if (!sku) return jsonResponse({ success: false, error: 'SKU required' }, 400);
+
+  const row = await env.DB.prepare(
+    `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id,
+            MAX(g.starts_at) AS granted_at
+     FROM grants g
+     JOIN products p ON p.sku = g.product_ref
+     WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL AND UPPER(p.sku) = ?
+     GROUP BY p.sku
+     LIMIT 1`
+  )
+    .bind(auth.email, sku)
+    .first();
+
+  if (!row) {
+    return jsonResponse({ success: false, error: 'You do not have active access to this product.' }, 403);
+  }
+
+  let graph = null;
+  if (row.graph_id && env.GRAPHS_DB) {
+    try {
+      const gRow = await env.GRAPHS_DB.prepare('SELECT id, data FROM knowledge_graphs WHERE id = ? LIMIT 1')
+        .bind(row.graph_id)
+        .first();
+      if (gRow?.data) {
+        const parsed = typeof gRow.data === 'string' ? JSON.parse(gRow.data) : gRow.data;
+        const rawNodes = Array.isArray(parsed?.nodes) ? parsed.nodes : [];
+        const nodes = rawNodes
+          .filter((n) => n && n.visible !== false)
+          .map((n) => ({
+            id: n.id,
+            label: n.label || '',
+            type: n.type || 'fulltext',
+            info: typeof n.info === 'string' ? n.info : '',
+            path: n.path || null,
+          }));
+        graph = {
+          id: gRow.id,
+          title: parsed?.metadata?.title || row.name,
+          description: parsed?.metadata?.description || null,
+          nodes,
+        };
+      }
+    } catch {}
+  }
+
+  const gMeta = await resolveSingleProductGraph(env, row);
+  const hasPdf = Boolean(gMeta?.has_pdf);
+  return jsonResponse({
+    success: true,
+    email: auth.email,
+    product: {
+      sku: row.sku,
+      type: row.type,
+      name: row.name,
+      family: row.family || null,
+      graph_id: row.graph_id || null,
+      granted_at: row.granted_at,
+      cover_image: gMeta?.cover_image || null,
+      has_pdf: hasPdf,
+      download_url: hasPdf ? await buildSignedProductDownloadPath(row.sku, env, true) : null,
+    },
+    graph,
+  });
+}
+
 async function handleDownloadProductPdf(skuRaw, request, url, env) {
   const parsed = parseSku(skuRaw, env.SKU_PREFIX || 'SOD');
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
@@ -2013,6 +2084,10 @@ export default {
       }
       if (path === '/my/products' && method === 'GET') {
         return handleMyProducts(request, url, env);
+      }
+      const myProductMatch = /^\/my\/products\/([^/]+)$/.exec(path);
+      if (myProductMatch && method === 'GET') {
+        return handleMyProductDetail(decodeURIComponent(myProductMatch[1]), request, url, env);
       }
       const productDownloadMatch = /^\/products\/([^/]+)\/download$/.exec(path);
       if (productDownloadMatch && method === 'GET') {

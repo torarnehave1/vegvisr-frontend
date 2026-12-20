@@ -11163,15 +11163,50 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         html += '<div class="empty">You do not have any products yet. <a class="btn ghost" style="margin-left:10px" href="' + esc(COMMERCE_API) + '/">Visit the Store →</a></div>';
       } else {
         html += '<div class="cards">' + items.map(function(p){
+          var actions = (p.download_url?'<a class="btn" href="'+esc(p.download_url)+'">Download PDF</a> ':'') +
+            (p.graph_id?'<button type="button" class="btn ghost" data-open-sku="'+esc(p.sku)+'">Open Content &rarr;</button>':'');
           return '<div class="card">' + (p.cover_image?'<img src="'+esc(p.cover_image)+'" alt="'+esc(p.name)+'" loading="lazy">':'') +
             '<div class="body"><div class="tag">' + esc(p.type) + ' · ' + esc(p.sku) + '</div><h3>' + esc(p.name) + '</h3>' +
             (p.excerpt?'<div class="meta">'+esc(p.excerpt)+'</div>':'') +
-            '<div style="margin-top:auto;padding-top:10px">' + (p.download_url?'<a class="btn" href="'+esc(p.download_url)+'">Download PDF</a>':'<span class="meta">Access active</span>') + '</div></div></div>';
+            '<div style="margin-top:auto;padding-top:10px;display:flex;gap:8px;flex-wrap:wrap">' + (actions || '<span class="meta">Access active</span>') + '</div></div></div>';
         }).join('') + '</div>';
       }
       html += '<h2>Account</h2><p class="meta">' + esc(u.email) + ' · Passwordless magic-link sign-in.</p>';
       app.innerHTML = html;
+      app.querySelectorAll('[data-open-sku]').forEach(function(btn){
+        btn.addEventListener('click', function(){ openProduct(u, btn.getAttribute('data-open-sku')); });
+      });
     }catch(e){ app.innerHTML = '<p style="color:#b91c1c">Could not load products: ' + esc(e.message) + '</p>'; }
+  }
+  function renderMdSimple(md){
+    return esc(md).replace(/^###\s+(.+)$/gm,'<h4>$1</h4>').replace(/^##\s+(.+)$/gm,'<h3>$1</h3>').replace(/^#\s+(.+)$/gm,'<h2>$1</h2>')
+      .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/\`([^\`]+)\`/g,'<code>$1</code>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>').replace(/\n\n+/g,'</p><p>').replace(/\n/g,'<br>');
+  }
+  async function openProduct(u, sku){
+    app.innerHTML = '<p class="lead">Loading content…</p>';
+    try{
+      var res = await fetch(COMMERCE_API + '/my/products/' + encodeURIComponent(sku), { headers: { Authorization: 'Bearer ' + u.token, 'X-Actor-Email': u.email } });
+      var data = await res.json().catch(function(){return{};});
+      if(!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      var p = data.product || {}; var g = data.graph;
+      var html = '<p><button type="button" id="back-to-products" class="btn ghost">&larr; Back to My Products</button></p>' +
+        '<div class="tag">' + esc(p.type) + ' · ' + esc(p.sku) + '</div><h1>' + esc(p.name) + '</h1>' +
+        (p.download_url?'<p style="margin:14px 0"><a class="btn" href="'+esc(p.download_url)+'">Download PDF</a></p>':'');
+      if(g && Array.isArray(g.nodes) && g.nodes.length){
+        html += g.nodes.map(function(n){
+          return '<article class="card" style="margin-top:16px;padding:20px">' +
+            (n.label?'<h2 style="margin:0 0 10px">'+esc(n.label)+'</h2>':'') +
+            (n.path && /^https?:\/\//.test(n.path)?'<img src="'+esc(n.path)+'" alt="" style="max-width:100%;border-radius:10px;margin-bottom:12px">':'') +
+            '<div><p>' + renderMdSimple(n.info || '') + '</p></div></article>';
+        }).join('');
+      } else {
+        html += '<div class="empty">No content nodes added to this product yet.</div>';
+      }
+      app.innerHTML = html;
+      var back = document.getElementById('back-to-products');
+      if(back) back.addEventListener('click', function(){ load(u); });
+    }catch(e){ app.innerHTML = '<p style="color:#b91c1c">Could not open product: ' + esc(e.message) + '</p><p><button type="button" id="back-to-products" class="btn ghost">&larr; Back</button></p>'; var b=document.getElementById('back-to-products'); if(b) b.addEventListener('click', function(){ load(u); }); }
   }
   window.addEventListener('vegvisr-auth-changed', function(){ var u=readUser(); if(u) load(u); });
   var tries=0; (function wait(){ var u=readUser(); if(u){load(u);return;} if(tries++<120) setTimeout(wait,500); })();
