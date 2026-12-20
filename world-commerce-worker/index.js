@@ -1908,8 +1908,8 @@ async function handleInternalFulfill(request, env) {
       has_pdf: hasPdf,
       pdf_url: resolved?.pdf_url || null,
       download_url: downloadUrl,
-      product_page_url: `https://commerce.sodesign.no/p/${encodeURIComponent(parsed.sku)}`,
-      min_side_url: 'https://minside.sodesign.no/',
+      product_page_url: `${getWorldConfig(env).commerceOrigin}/p/${encodeURIComponent(parsed.sku)}`,
+      min_side_url: `${getWorldConfig(env).minsideOrigin}/`,
     },
   });
 }

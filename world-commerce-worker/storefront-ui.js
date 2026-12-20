@@ -337,7 +337,51 @@ export function renderStorefrontHtml(initialSku, cfg) {
     if (out.url) location.href = out.url;
   });
 
+  function showBanner(html, kind) {
+    var el = document.getElementById('status-banner');
+    if (!el) return;
+    el.className = 'notice' + (kind ? ' ' + kind : '');
+    el.innerHTML = html;
+    el.classList.remove('hidden');
+  }
+
+  async function checkStripeReturn() {
+    var sp = new URLSearchParams(location.search);
+    var st = sp.get('stripe');
+    var sessionId = sp.get('session_id');
+    if (st === 'cancelled') {
+      showBanner('Payment was cancelled. Your items are still in the cart.', 'warn');
+      return;
+    }
+    if (st === 'success' && sessionId) {
+      showBanner('Confirming payment and unlocking your access…', '');
+      try {
+        var r = await fetch(VIPPS_API + '/stripe/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: sessionId, worldId: WORLD })
+        });
+        var d = await r.json().catch(function () { return {}; });
+        if (r.ok && d.paid) {
+          saveCart([]);
+          var skuList = (d.skus && d.skus.length ? d.skus : (d.sku ? [d.sku] : [])).join(', ');
+          showBanner(
+            'Payment confirmed' + (skuList ? ' for <strong>' + esc(skuList) + '</strong>' : '') +
+            '. Your access is now unlocked! <a class="btn primary sm" style="margin-left:10px" href="' + esc(MINSIDE) + '/">Go to My Page →</a>',
+            'ok'
+          );
+          try { history.replaceState(null, '', location.pathname); } catch (_) {}
+        } else {
+          showBanner('Could not confirm payment yet: ' + esc(d.error || 'please refresh in a moment.'), 'warn');
+        }
+      } catch (e) {
+        showBanner('Error confirming payment: ' + esc(e.message), 'warn');
+      }
+    }
+  }
+
   renderCart();
+  checkStripeReturn();
   loadSkuTypes().then(function () {
     if (INITIAL_SKU) loadDetail(INITIAL_SKU);
     else loadCatalog();

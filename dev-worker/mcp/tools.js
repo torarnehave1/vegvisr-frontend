@@ -10667,13 +10667,22 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
           const siteRec = env?.HTML_PAGES
             ? await env.HTML_PAGES.get(`site:minside.${world}`, 'json').catch(() => null)
             : null
-          const probe = await probeUrlStatus(`${minsideOrigin}/`)
-          const published = Boolean(siteRec?.graphId)
+          let status = 0
+          let isFallback = false
+          try {
+            const r = await fetch(`${minsideOrigin}/`, { redirect: 'follow' })
+            status = r.status
+            if (r.ok) {
+              const txt = await r.text().catch(() => '')
+              isFallback = txt.includes('<title>@vegvisr.org</title>') || !txt.trim()
+            }
+          } catch {}
+          const published = Boolean(siteRec?.graphId) || (status >= 200 && status < 400 && !isFallback)
           return {
-            ok: published && probe.ok,
+            ok: published,
             published,
             graphId: siteRec?.graphId || null,
-            status: probe.status,
+            status,
             url: `${minsideOrigin}/`,
           }
         })(),
@@ -11090,18 +11099,22 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<script type="module" src="https://api.vegvisr.org/components/vegvisr-auth.js"></script>
+<script src="https://api.vegvisr.org/components/vegvisr-auth.js" defer></script>
 <style>
   :root { --bg:#f8fafc; --surface:#fff; --ink:#1e293b; --muted:#64748b; --line:#e2e8f0; --accent:${safeAccent}; --soft:#eff6ff; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--ink); font-family:'Inter',system-ui,sans-serif; font-size:15.5px; line-height:1.55; }
   a { color:var(--accent); text-decoration:none; }
   header.top { background:#fff; border-bottom:1px solid var(--line); }
-  .bar { max-width:1080px; margin:0 auto; padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  .bar { max-width:1080px; margin:0 auto; padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
   .brand { display:flex; align-items:center; gap:10px; color:var(--ink); font-weight:700; font-size:18px; }
   .dot { width:32px; height:32px; border-radius:8px; background:var(--accent); color:#fff; display:inline-flex; align-items:center; justify-content:center; font-weight:700; }
-  nav.top { display:flex; gap:18px; font-weight:500; font-size:14.5px; padding-right:180px; }
+  nav.top { display:flex; align-items:center; gap:18px; font-weight:500; font-size:14.5px; }
   nav.top a { color:var(--ink); }
+  .auth-slot { display:inline-flex; align-items:center; gap:8px; }
+  .auth-slot[data-vegvisr-auth-state="signedin"] { background:var(--soft); border:1px solid var(--line); border-radius:999px; padding:4px 6px 4px 12px; font-size:13.5px; color:var(--ink); }
+  .auth-slot .vegvisr-auth-email { max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .auth-slot .vegvisr-auth-logout { border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:999px; padding:5px 12px; font:600 13px/1 inherit; cursor:pointer; }
   main { max-width:1080px; margin:0 auto; padding:28px 20px 64px; }
   h1 { font-size:clamp(26px,4vw,34px); margin:0 0 6px; }
   h2 { font-size:21px; margin:32px 0 14px; }
@@ -11112,7 +11125,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
   .card .body { padding:14px 16px 16px; display:flex; flex-direction:column; gap:6px; flex:1; }
   .tag { font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--accent); }
   .meta { font-size:13.5px; color:var(--muted); }
-  .btn { display:inline-flex; align-items:center; justify-content:center; background:var(--accent); color:#fff; border:0; border-radius:9px; padding:9px 16px; font-weight:600; font-size:14px; }
+  .btn { display:inline-flex; align-items:center; justify-content:center; background:var(--accent); color:#fff; border:0; border-radius:9px; padding:9px 16px; font-weight:600; font-size:14px; cursor:pointer; }
   .btn.ghost { background:transparent; color:var(--accent); border:1px solid var(--accent); }
   .empty { background:#fff; border:1px dashed var(--line); border-radius:14px; padding:24px; color:var(--muted); }
   footer { text-align:center; color:var(--muted); font-size:13.5px; padding:24px; border-top:1px solid var(--line); }
@@ -11121,12 +11134,19 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 <body>
 <header class="top"><div class="bar">
   <a class="brand" href="/"><span class="dot">${initial}</span><span>${safeBrand} · My Page</span></a>
-  <nav class="top"><a href="${commerceOrigin}/">Store</a><a href="https://${world}/">Home</a></nav>
+  <nav class="top"><a href="${commerceOrigin}/">Store</a><a href="https://${world}/">Home</a><div data-vegvisr-auth-bar class="auth-slot"></div></nav>
 </div></header>
 <main id="app"><p class="lead">Sign in to view your purchases and downloads.</p></main>
 <footer>${safeBrand} · <a href="mailto:${safeEmail}">${safeEmail}</a></footer>
 <script>
 (function(){
+  if (!document.querySelector('vegvisr-auth')) {
+    var authEl = document.createElement('vegvisr-auth');
+    authEl.setAttribute('require-auth', '');
+    authEl.setAttribute('app-name', ${JSON.stringify(`${safeBrand} – My Page`)});
+    authEl.setAttribute('brand', 'auto');
+    document.body.appendChild(authEl);
+  }
   var COMMERCE_API = ${JSON.stringify(commerceOrigin)};
   var app = document.getElementById('app');
   function readUser(){
@@ -11155,10 +11175,10 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       app.innerHTML = html;
     }catch(e){ app.innerHTML = '<p style="color:#b91c1c">Could not load products: ' + esc(e.message) + '</p>'; }
   }
+  window.addEventListener('vegvisr-auth-changed', function(){ var u=readUser(); if(u) load(u); });
   var tries=0; (function wait(){ var u=readUser(); if(u){load(u);return;} if(tries++<120) setTimeout(wait,500); })();
 })();
 </script>
-<vegvisr-auth require-auth app-name="${safeBrand} – My Page" brand="auto"></vegvisr-auth>
 </body>
 </html>`
   }
