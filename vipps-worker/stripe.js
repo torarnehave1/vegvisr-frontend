@@ -188,29 +188,52 @@ export const WORLD_COMMERCE_ORIGINS = {
   'sodesign.no': 'https://commerce.sodesign.no',
 }
 
-export async function resolveWorldCommerceOrigin(env, worldId) {
+async function decryptWorldServiceKey(env, encPayload) {
+  const master = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+  if (!master || !encPayload) return null
+  const [ivB64, ctB64] = String(encPayload).split(':')
+  if (!ivB64 || !ctB64) return null
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`vegvisr-world-commerce-key-v1:${master}`))
+  const key = await crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['decrypt'])
+  const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, key, fromB64(ctB64))
+  return new TextDecoder().decode(pt).trim() || null
+}
+
+export async function resolveWorldCommerceStore(env, worldId) {
   const world = normWorld(worldId)
   if (!world) return null
-  if (WORLD_COMMERCE_ORIGINS[world]) return WORLD_COMMERCE_ORIGINS[world]
+  let origin = WORLD_COMMERCE_ORIGINS[world] || null
+  let serviceKey = String(env?.COMMERCE_SERVICE_KEY || '').trim() || null
   if (env?.vegvisr_org) {
     try {
       const row = await env.vegvisr_org
-        .prepare('SELECT commerce_origin FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
+        .prepare('SELECT commerce_origin, service_key_enc FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
         .bind(world)
         .first()
-      if (row?.commerce_origin) return String(row.commerce_origin).replace(/\/+$/, '')
+      if (row?.commerce_origin) origin = String(row.commerce_origin).replace(/\/+$/, '')
+      if (row?.service_key_enc) {
+        const dec = await decryptWorldServiceKey(env, row.service_key_enc).catch(() => null)
+        if (dec) serviceKey = dec
+      }
     } catch {
-      // Table may not exist yet in unit test mocks
+      // Table or column may not exist in unit test mocks
     }
   }
-  return null
+  return origin ? { world, origin, serviceKey } : null
+}
+
+export async function resolveWorldCommerceOrigin(env, worldId) {
+  const store = await resolveWorldCommerceStore(env, worldId)
+  return store?.origin || null
 }
 
 export async function fulfillWorldCommerce(env, { worldId, email, sku, bookletId, provider, providerRef, amountMinor, currency = 'nok' }, deps = {}) {
   const world = normWorld(worldId)
-  const origin = await resolveWorldCommerceOrigin(env, world)
-  if (!origin) return { skipped: true, reason: `no commerce worker for ${world || '(none)'}` }
-  const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+  const store = await resolveWorldCommerceStore(env, world)
+  if (!store?.origin) return { skipped: true, reason: `no commerce worker for ${world || '(none)'}` }
+  const origin = store.origin
+  const key = store.serviceKey
   if (!key) return { skipped: true, reason: 'COMMERCE_SERVICE_KEY not configured' }
   const cleanBookletId = bookletId ? String(bookletId).trim() : ''
   const cleanSku = sku ? String(sku).trim() : ''

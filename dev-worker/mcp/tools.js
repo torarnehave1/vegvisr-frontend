@@ -10509,21 +10509,53 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       .run()
   }
 
-  async function resolveCommerceOrigin(env, world) {
-    if (WORLD_COMMERCE_ORIGINS[world]) return WORLD_COMMERCE_ORIGINS[world]
+  async function deriveWorldCommerceAesKey(env) {
+    const master = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+    if (!master) return null
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`vegvisr-world-commerce-key-v1:${master}`))
+    return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+  }
+
+  async function encryptWorldServiceKey(env, plainKey) {
+    const key = await deriveWorldCommerceAesKey(env)
+    if (!key) throw new Error('COMMERCE_SERVICE_KEY master secret is not configured on dev-worker.')
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(String(plainKey)))
+    const toB64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)))
+    return `${toB64(iv)}:${toB64(ct)}`
+  }
+
+  async function decryptWorldServiceKey(env, encPayload) {
+    const key = await deriveWorldCommerceAesKey(env)
+    if (!key || !encPayload) return null
+    const [ivB64, ctB64] = String(encPayload).split(':')
+    if (!ivB64 || !ctB64) return null
+    const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, key, fromB64(ctB64))
+    return new TextDecoder().decode(pt).trim() || null
+  }
+
+  async function resolveCommerceStoreRow(env, world) {
+    let origin = WORLD_COMMERCE_ORIGINS[world] || null
+    let row = null
     if (env?.vegvisr_org) {
       try {
         await ensureWorldCommerceStoresTable(env.vegvisr_org)
-        const row = await env.vegvisr_org
-          .prepare('SELECT commerce_origin FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
+        row = await env.vegvisr_org
+          .prepare('SELECT * FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1')
           .bind(world)
           .first()
-        if (row?.commerce_origin) return String(row.commerce_origin).replace(/\/+$/, '')
+        if (row?.commerce_origin) origin = String(row.commerce_origin).replace(/\/+$/, '')
       } catch {
         // Non-fatal
       }
     }
-    return null
+    return { origin, row }
+  }
+
+  async function resolveCommerceOrigin(env, world) {
+    const { origin } = await resolveCommerceStoreRow(env, world)
+    return origin
   }
 
   async function isWorldCommerceOwner(env, actor, world) {
@@ -10548,7 +10580,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 
   async function resolveCommerceAccess(env, actor, worldInput) {
     const world = String(worldInput || 'sodesign.no').trim().toLowerCase()
-    const origin = await resolveCommerceOrigin(env, world)
+    const { origin, row } = await resolveCommerceStoreRow(env, world)
     if (!origin) {
       return {
         ok: false,
@@ -10558,7 +10590,11 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         ),
       }
     }
-    const key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+    let key = String(env?.COMMERCE_SERVICE_KEY || '').trim()
+    if (row?.service_key_enc) {
+      const dec = await decryptWorldServiceKey(env, row.service_key_enc).catch(() => null)
+      if (dec) key = dec
+    }
     if (!key) {
       return { ok: false, error: err(gs.ERR.INTERNAL_ERROR, 'COMMERCE_SERVICE_KEY secret is not configured on this worker.') }
     }
@@ -10917,6 +10953,115 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       return ok(
         { success: true, world: access.world, code, sku_types: res.data?.sku_types || [] },
         `Saved SKU type ${code} ("${args.label}") for ${access.world}.`
+      )
+    },
+  )
+
+  server.registerTool(
+    'world_commerce_rotate_key',
+    {
+      title: 'Generate or rotate a World COMMERCE_SERVICE_KEY',
+      description:
+        'Generate a new 256-bit per-World COMMERCE_SERVICE_KEY, push it directly to that World commerce Worker on Cloudflare, store it encrypted in world_commerce_stores (used automatically by MCP tools and vipps-worker), and verify it live. Safe to run anytime if a key is forgotten or needs rotation. World owner or Superadmin only. Requires graph:write.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
+        workerName: z.string().max(120).optional().describe('Optional Cloudflare Worker name override (defaults to stored worker_name).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const world = String(args.world || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      const own = await isWorldCommerceOwner(env, actor, world)
+      if (!own.allowed) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or a Superadmin may rotate COMMERCE_SERVICE_KEY.`)
+      }
+
+      const { origin, row } = await resolveCommerceStoreRow(env, world)
+      if (!origin || !row) {
+        return err(gs.ERR.INVALID_INPUT, `World "${world}" is not registered in world_commerce_stores yet. Run world_commerce_register first.`)
+      }
+
+      const workerName = String(args.workerName || row.worker_name || `${world.split('.')[0]}-commerce-worker`).trim()
+
+      // Find founder's Cloudflare account ID + API token from world_founders + config
+      const wf = await env.vegvisr_org
+        .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+        .bind(world)
+        .first()
+        .catch(() => null)
+      const cfAccountId = String(row.cf_account_id || wf?.cf_account_id || '').trim()
+      const candidateEmails = [...new Set([wf?.account_holder_email, wf?.founder_email, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+      let cfApiToken = null
+      for (const em of candidateEmails) {
+        const cfgRow = await env.vegvisr_org
+          .prepare('SELECT cf_account_id, cf_api_token FROM config WHERE LOWER(email) = ? LIMIT 1')
+          .bind(em)
+          .first()
+          .catch(() => null)
+        if (cfgRow?.cf_api_token && (!cfAccountId || !cfgRow.cf_account_id || cfgRow.cf_account_id === cfAccountId)) {
+          cfApiToken = String(cfgRow.cf_api_token).trim()
+          break
+        }
+      }
+      if (!cfAccountId || !cfApiToken) {
+        return err(
+          gs.ERR.INTERNAL_ERROR,
+          `Missing Cloudflare account ID or API token in config for ${world} (checked: ${candidateEmails.join(', ')}).`
+        )
+      }
+
+      // Generate cryptographically random 256-bit key
+      const rawBytes = crypto.getRandomValues(new Uint8Array(32))
+      const hex = Array.from(rawBytes, (b) => b.toString(16).padStart(2, '0')).join('')
+      const newKey = `csk_${hex}`
+      const keyHint = `${newKey.slice(0, 8)}…${newKey.slice(-4)}`
+
+      // 1. Push secret directly to the World's Cloudflare Worker
+      const cfRes = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(workerName)}/secrets`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${cfApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ name: 'COMMERCE_SERVICE_KEY', text: newKey, type: 'secret_text' }),
+        }
+      )
+      const cfData = await cfRes.json().catch(() => ({}))
+      if (!cfRes.ok || cfData?.success === false) {
+        const cfMsg = cfData?.errors?.[0]?.message || `Cloudflare API HTTP ${cfRes.status}`
+        return err(gs.ERR.INTERNAL_ERROR, `Failed to push COMMERCE_SERVICE_KEY to ${workerName}: ${cfMsg}`)
+      }
+
+      // 2. Store encrypted key in world_commerce_stores
+      const encKey = await encryptWorldServiceKey(env, newKey)
+      const now = new Date().toISOString()
+      await env.vegvisr_org
+        .prepare('UPDATE world_commerce_stores SET service_key_enc = ?, key_rotated_at = ?, worker_name = ?, updated_at = ? WHERE LOWER(domain) = ?')
+        .bind(encKey, now, workerName, now, world)
+        .run()
+
+      // 3. Verify live authentication against the World's commerce worker
+      let verified = false
+      try {
+        const vRes = await fetch(`${origin}/admin/sku-types`, {
+          headers: { 'X-Commerce-Service-Key': newKey, 'X-Actor-Email': own.email || 'system' },
+        })
+        verified = vRes.ok
+      } catch {
+        verified = false
+      }
+
+      return ok(
+        { success: true, world, workerName, keyHint, rotatedAt: now, pushedToCloudflare: true, verified },
+        `Rotated COMMERCE_SERVICE_KEY (${keyHint}) for ${world} on worker ${workerName}. Stored encrypted in world_commerce_stores and ${verified ? 'verified live.' : 'pushed to Cloudflare (allow a few seconds for edge propagation).'}`
       )
     },
   )
@@ -11928,6 +12073,7 @@ export const TOOL_NAMES = [
   'world_commerce_preflight',
   'world_commerce_register',
   'world_commerce_list_stores',
+  'world_commerce_rotate_key',
   'world_sku_types_list',
   'world_sku_types_set',
   'world_products_list',
