@@ -71,6 +71,7 @@ export function renderAdminHtml(cfg) {
     <button class="tab" data-tab="orders">Orders &amp; Purchases</button>
     <button class="tab" data-tab="grants">Access (Grants)</button>
     <button class="tab" data-tab="memberships">Memberships</button>
+    <button class="tab" data-tab="admins">Admins</button>
   </div>
 
   <section id="tab-products">
@@ -158,6 +159,29 @@ export function renderAdminHtml(cfg) {
       <thead><tr><th>Email</th><th>Plan</th><th>Status</th><th>Provider</th><th>Period End</th></tr></thead>
       <tbody id="mem-tbody"><tr><td colspan="5" class="muted">Click Load Memberships…</td></tr></tbody>
     </table></div></div>
+  </section>
+
+  <section id="tab-admins" class="hidden">
+    <div id="adm-form-card" class="card" style="padding:14px;margin-bottom:14px">
+      <strong style="display:block;margin-bottom:8px">Add World Admin (stored in ${cfg.domain}'s own D1)</strong>
+      <div class="toolbar" style="margin:0">
+        <input id="adm-email" type="email" placeholder="admin@email.com" style="min-width:210px">
+        <input id="adm-name" type="text" placeholder="Name (optional)" style="flex:1;min-width:180px">
+        <select id="adm-role">
+          <option value="admin">admin</option>
+          <option value="editor">editor</option>
+          <option value="viewer">viewer</option>
+        </select>
+        <button id="btn-add-admin" class="btn primary" type="button">Add Admin</button>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:14px"><div class="table-wrap"><table>
+      <thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Added By</th><th>Updated</th><th></th></tr></thead>
+      <tbody id="adm-tbody"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+    </table></div></div>
+    <div class="card" style="padding:12px 14px;font-size:13.5px;color:var(--muted)">
+      <strong>Primary owners (from worker config):</strong> <span id="adm-primary" class="mono">–</span>
+    </div>
   </section>
 </main>
 
@@ -354,18 +378,65 @@ export function renderAdminHtml(cfg) {
     } catch (e) { showBanner(e.message, 'err'); }
   }
 
+  async function loadAdmins() {
+    try {
+      var data = await api('/admin/admins');
+      var canManage = Boolean(data.canManage);
+      document.getElementById('adm-form-card').classList.toggle('hidden', !canManage);
+      document.getElementById('adm-primary').textContent = (data.primaryAdmins || []).join(', ') || '–';
+      var tb = document.getElementById('adm-tbody');
+      tb.innerHTML = (data.admins || []).length
+        ? data.admins.map(function (a) {
+            var rmBtn = canManage
+              ? '<button class="btn sm danger" data-rm-admin="' + esc(a.email) + '" type="button">Remove</button>'
+              : '';
+            return '<tr><td>' + esc(a.email) + '</td><td>' + esc(a.name || '–') + '</td><td><span class="pill active">' + esc(a.role || 'admin') + '</span></td><td>' + esc(a.addedBy || '–') + '</td><td class="mono">' + esc((a.updatedAt || '').slice(0, 16)) + '</td><td>' + rmBtn + '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="6" class="muted">No additional World admins yet.</td></tr>';
+      tb.querySelectorAll('[data-rm-admin]').forEach(function (b) {
+        b.addEventListener('click', async function () {
+          var em = b.getAttribute('data-rm-admin');
+          if (!confirm('Remove admin ' + em + '?')) return;
+          try {
+            await api('/admin/admins/' + encodeURIComponent(em), { method: 'DELETE' });
+            showBanner('Removed admin ' + em, 'ok');
+            loadAdmins();
+          } catch (e) { showBanner(e.message, 'err'); }
+        });
+      });
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
+  async function addAdmin() {
+    var email = document.getElementById('adm-email').value.trim();
+    var name = document.getElementById('adm-name').value.trim();
+    var role = document.getElementById('adm-role').value || 'admin';
+    if (!email) { showBanner('Email is required', 'err'); return; }
+    try {
+      await api('/admin/admins', {
+        method: 'POST',
+        body: JSON.stringify({ email: email, name: name || null, role: role })
+      });
+      document.getElementById('adm-email').value = '';
+      document.getElementById('adm-name').value = '';
+      showBanner('Added admin ' + email, 'ok');
+      loadAdmins();
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
   document.querySelectorAll('.tab').forEach(function (tab) {
     tab.addEventListener('click', function () {
       document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
       tab.classList.add('active');
       var id = tab.getAttribute('data-tab');
-      ['products', 'skutypes', 'orders', 'grants', 'memberships'].forEach(function (name) {
+      ['products', 'skutypes', 'orders', 'grants', 'memberships', 'admins'].forEach(function (name) {
         document.getElementById('tab-' + name).classList.toggle('hidden', name !== id);
       });
       if (id === 'skutypes') loadSkuTypes();
       if (id === 'orders') loadOrders();
       if (id === 'grants') loadGrants();
       if (id === 'memberships') loadMemberships();
+      if (id === 'admins') loadAdmins();
     });
   });
 
@@ -377,6 +448,7 @@ export function renderAdminHtml(cfg) {
   document.getElementById('btn-create-grant').addEventListener('click', createGrant);
   document.getElementById('g-active-only').addEventListener('change', loadGrants);
   document.getElementById('btn-load-mem').addEventListener('click', loadMemberships);
+  document.getElementById('btn-add-admin').addEventListener('click', addAdmin);
 
   function boot() {
     var u = readUser();
