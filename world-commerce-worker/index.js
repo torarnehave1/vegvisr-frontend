@@ -1530,7 +1530,6 @@ async function handleMyProducts(request, url, env) {
          FROM grants g
          JOIN products p ON p.sku = g.product_ref
          WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL
-           AND p.type IN ('OPP', 'HEF', 'SAM', 'GRA')
          GROUP BY p.sku
          ORDER BY granted_at DESC
          LIMIT 100`
@@ -1548,6 +1547,7 @@ async function handleMyProducts(request, url, env) {
         type: r.type,
         name: r.name,
         family: r.family || null,
+        graph_id: r.graph_id || null,
         granted_at: r.granted_at,
         cover_image: g?.cover_image || null,
         excerpt: g?.excerpt || null,
