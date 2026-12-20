@@ -11722,6 +11722,9 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         family: z.string().max(120).nullable().optional().describe('Product family name.'),
         graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr paid deliverable graph ID (auto-created on new SKU if omitted).'),
         sales_graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr public sales presentation graph ID (auto-created on new SKU if omitted).'),
+        cover_image_url: z.string().max(500).optional().describe('Optional cover image URL (from Photos album) to embed in the auto-created Sales Page graph.'),
+        pdf_url: z.string().max(500).optional().describe('Optional deliverable PDF URL (from Photos album) to embed in the auto-created Delivery graph.'),
+        sales_description: z.string().max(4000).optional().describe('Optional sales copy for the auto-created Sales Page graph.'),
         auto_create_graphs: z.boolean().optional().describe('Default true on new SKUs: auto-creates missing Sales Page and Delivery graphs in the World.'),
         recommended_skus: z.union([z.array(z.string()), z.string()]).nullable().optional().describe('Recommended cross-sell SKUs (array or comma-separated string, e.g. ["SOD-OPP-0002","SOD-OPP-0003"]).'),
         status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
@@ -11730,7 +11733,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         legacy_ids: z.union([z.string(), z.record(z.any())]).nullable().optional().describe('Legacy IDs JSON object or string.'),
         prices: z.array(z.object({
           label: z.string().min(1).max(80),
-          amount_minor: z.number().int().min(0),
+          amount_minor: z.coerce.number().int().min(0),
           currency: z.string().min(3).max(3).optional(),
           billing: z.enum(['once', 'monthly', 'halfyear', 'yearly']).optional(),
           stripe_price_id: z.string().max(120).nullable().optional(),
@@ -11760,8 +11763,16 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         const skuType = skuParts.length >= 2 ? skuParts[1] : 'PRD'
         const worldTag = access.world.split('.')[0].toUpperCase().replace(/[^A-Z0-9]/g, '')
         const shouldAutoCreate = args.auto_create_graphs !== false
+        const coverImg = args.cover_image_url && /^https?:\/\//i.test(String(args.cover_image_url).trim()) ? String(args.cover_image_url).trim() : null
+        const pdfLink = args.pdf_url && /^https?:\/\//i.test(String(args.pdf_url).trim()) ? String(args.pdf_url).trim() : null
+        const salesBody = String(args.sales_description || '').trim() || `Public sales presentation for **${skuUpper}**.\n\nEdit this node in Vegvisr Editor to add your product description, cover image (from a Photos album), and highlights.`
 
         if (shouldAutoCreate && !payload.sales_graph_id) {
+          const salesMd = [
+            coverImg ? `![${args.name}](${coverImg})` : null,
+            `## ${args.name}`,
+            salesBody,
+          ].filter(Boolean).join('\n\n')
           const sRes = await gs.createGraph(env, {
             title: `${skuUpper} – ${args.name} (Sales Page)`,
             description: `Public sales page for ${args.name} (${skuUpper}) on ${access.world}.`,
@@ -11772,7 +11783,8 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
                 id: 'sales',
                 label: args.name,
                 type: 'fulltext',
-                info: `## ${args.name}\n\nPublic sales presentation for **${skuUpper}**.\n\nEdit this node in Vegvisr Editor to add your product description, cover image (from a Photos album), and highlights.`,
+                info: salesMd,
+                ...(coverImg ? { path: coverImg } : {}),
               },
             ],
             actor,
@@ -11787,6 +11799,9 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
           }
         }
         if (shouldAutoCreate && !payload.graph_id) {
+          const deliveryMd = pdfLink
+            ? `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nYour downloadable file is attached below (available to download anytime on My Page):\n\n[Download ${args.name} PDF](${pdfLink})`
+            : `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nEdit this node in Vegvisr Editor to add your deliverable content, course materials, or a Photos album \`.pdf\` download link (available to download anytime on My Page).`
           const dRes = await gs.createGraph(env, {
             title: `${skuUpper} – ${args.name} (Delivery)`,
             description: `Buyer deliverable content for ${args.name} (${skuUpper}) on ${access.world} (unlocked on My Page after purchase).`,
@@ -11797,7 +11812,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
                 id: 'delivery',
                 label: `${args.name} – Buyer Content`,
                 type: 'fulltext',
-                info: `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nEdit this node in Vegvisr Editor to add your deliverable content, course materials, or a Photos album \`.pdf\` download link (available to download anytime on My Page).`,
+                info: deliveryMd,
               },
             ],
             actor,
