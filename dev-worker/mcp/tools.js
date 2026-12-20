@@ -30,6 +30,7 @@ import * as images from '../images-service.js'
 import * as sites from '../published-domains.js'
 import * as publish from '../publish-service.js'
 import * as componentOption from '../component-option-service.js'
+import { WORLD_COMMERCE_BUNDLE_CODE, WORLD_COMMERCE_SCHEMA_SQL } from './world-commerce-bundle.js'
 import { NODE_TYPES, DEFAULT_NODE_TYPE, suggestNodeType } from '../node-types.js'
 import {
   REGISTRY_GRAPH_ID, REGISTRY_NODE_TYPE, TYPE_NAME, WORLD_TYPES_TAG, invalidateNodeTypeCache,
@@ -10727,14 +10728,11 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         missing.push('world_brand_proxy')
         nextSteps.push(`Verify brand proxy and branding.json on editor.${world}`)
       }
-      if (!checks.commerceHealth.ok) {
-        missing.push('commerce_worker')
-        nextSteps.push(`Deploy commerce worker at ${commerceOrigin} with D1 commerce DB`)
-      }
-      if (!checks.storeRegistered.ok || !checks.minside.ok) {
+      if (!checks.commerceHealth.ok || !checks.storeRegistered.ok || !checks.minside.ok) {
+        if (!checks.commerceHealth.ok) missing.push('commerce_worker')
         if (!checks.storeRegistered.ok) missing.push('store_registration')
         if (!checks.minside.ok) missing.push('minside_portal')
-        nextSteps.push(`Call world_commerce_setup_store(world: "${world}") to automatically register the store, set up COMMERCE_SERVICE_KEY, and create & publish minside.${world} in one step`)
+        nextSteps.push(`Call world_commerce_setup_store(world: "${world}") to automatically provision the D1 database, deploy commerce.${world}, generate COMMERCE_SERVICE_KEY, register the store, and publish minside.${world} in one step`)
       }
       if (!checks.payments.ok) {
         missing.push('payment_connections')
@@ -11236,18 +11234,195 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         if (bJson?.theme?.editor?.accent) accent = bJson.theme.editor.accent
       } catch {}
 
-      // 2. Check commerce.<world>/health & ensure registration
-      const health = await probeUrlStatus(`${commerceOrigin}/health`)
+      // 2. Check commerce.<world>/health — if not live, auto-provision D1 + Worker + Custom Domain + Key!
+      let health = await probeUrlStatus(`${commerceOrigin}/health`)
       const { row: existingStore } = await resolveCommerceStoreRow(env, world)
       const skuPrefix = String(args.skuPrefix || existingStore?.sku_prefix || world.replace(/[^a-z]/gi, '').slice(0, 3) || 'PRD').toUpperCase()
       const now = new Date().toISOString()
 
-      if (health.ok && !existingStore?.commerce_origin) {
-        const wf = await env.vegvisr_org
-          .prepare('SELECT cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-          .bind(world)
-          .first()
-          .catch(() => null)
+      const wfRow = await env.vegvisr_org
+        .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+        .bind(world)
+        .first()
+        .catch(() => null)
+      const contactEmail = String(wfRow?.account_holder_email || wfRow?.founder_email || own.email || `post@${world}`).trim().toLowerCase()
+
+      if (!health.ok) {
+        const cfAccountId = String(existingStore?.cf_account_id || wfRow?.cf_account_id || '').trim()
+        const candidateEmails = [...new Set([wfRow?.account_holder_email, wfRow?.founder_email, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+        let cfApiToken = null
+        for (const em of candidateEmails) {
+          const cfgRow = await env.vegvisr_org
+            .prepare('SELECT cf_account_id, cf_api_token FROM config WHERE LOWER(email) = ? LIMIT 1')
+            .bind(em)
+            .first()
+            .catch(() => null)
+          if (cfgRow?.cf_api_token && (!cfAccountId || !cfgRow.cf_account_id || cfgRow.cf_account_id === cfAccountId)) {
+            cfApiToken = String(cfgRow.cf_api_token).trim()
+            break
+          }
+        }
+        if (!cfAccountId || !cfApiToken) {
+          warnings.push(`Cannot auto-provision ${commerceOrigin}: missing Cloudflare account ID or API token in config for ${world}.`)
+        } else {
+          const cfHeaders = { Authorization: `Bearer ${cfApiToken}` }
+          const slug = world.split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, '')
+          const commerceDbName = `world-commerce-${slug}`
+          const graphsDbName = `world-graphs-${slug}`
+          const workerName = String(existingStore?.worker_name || `${slug}-commerce-worker`).trim()
+
+          // 2a. List existing D1 DBs & create world-commerce-<slug> if missing
+          const listRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/d1/database?per_page=100`, { headers: cfHeaders })
+          const listJson = await listRes.json().catch(() => ({}))
+          const dbs = Array.isArray(listJson?.result) ? listJson.result : []
+          let commerceDb = dbs.find((d) => d.name === commerceDbName)
+          const graphsDb = dbs.find((d) => d.name === graphsDbName)
+
+          if (!commerceDb) {
+            const createRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/d1/database`, {
+              method: 'POST',
+              headers: { ...cfHeaders, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: commerceDbName, primary_location_hint: 'weur' }),
+            })
+            const createJson = await createRes.json().catch(() => ({}))
+            if (!createRes.ok || createJson?.success === false || !createJson?.result?.uuid) {
+              warnings.push(`Failed to create D1 database ${commerceDbName}: ${createJson?.errors?.[0]?.message || `HTTP ${createRes.status}`}`)
+            } else {
+              commerceDb = createJson.result
+              actions.push(`Created D1 database ${commerceDbName} (${commerceDb.uuid})`)
+            }
+          } else {
+            actions.push(`Found existing D1 database ${commerceDbName} (${commerceDb.uuid})`)
+          }
+
+          if (commerceDb?.uuid) {
+            // 2b. Apply schema.sql statement-by-statement (idempotent CREATE TABLE IF NOT EXISTS)
+            const stmts = WORLD_COMMERCE_SCHEMA_SQL
+              .split(/;\s*(?:\r?\n|$)/)
+              .map((s) => s.replace(/--[^\r\n]*/g, '').trim())
+              .filter(Boolean)
+            let schemaErrors = 0
+            for (const sql of stmts) {
+              const qRes = await fetch(
+                `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/d1/database/${encodeURIComponent(commerceDb.uuid)}/query`,
+                {
+                  method: 'POST',
+                  headers: { ...cfHeaders, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ sql }),
+                }
+              )
+              if (!qRes.ok) schemaErrors++
+            }
+            if (schemaErrors === 0) actions.push(`Applied commerce schema (${stmts.length} statements) to ${commerceDbName}`)
+            else warnings.push(`Schema apply had ${schemaErrors} error(s) on ${commerceDbName}`)
+
+            // 2c. Generate fresh 256-bit COMMERCE_SERVICE_KEY and deploy Worker with bindings
+            const rawBytes = crypto.getRandomValues(new Uint8Array(32))
+            const serviceKey = `csk_${Array.from(rawBytes, (b) => b.toString(16).padStart(2, '0')).join('')}`
+            const adminEmails = [...new Set([wfRow?.founder_email, wfRow?.account_holder_email, own.email, 'torarnehave@gmail.com'].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+
+            const bindings = [
+              { type: 'd1', name: 'DB', id: commerceDb.uuid },
+              ...(graphsDb?.uuid ? [{ type: 'd1', name: 'GRAPHS_DB', id: graphsDb.uuid }] : []),
+              { type: 'plain_text', name: 'WORLD_DOMAIN', text: world },
+              { type: 'plain_text', name: 'SKU_PREFIX', text: skuPrefix },
+              { type: 'plain_text', name: 'BRAND_NAME', text: brandName },
+              { type: 'plain_text', name: 'BRAND_SLOGAN', text: `${brandName} – Store` },
+              { type: 'plain_text', name: 'BRAND_ACCENT', text: accent },
+              { type: 'plain_text', name: 'BRAND_INK', text: '#1e293b' },
+              { type: 'plain_text', name: 'BRAND_BG', text: '#f8fafc' },
+              { type: 'plain_text', name: 'CONTACT_EMAIL', text: contactEmail },
+              { type: 'plain_text', name: 'COMMERCE_ORIGIN', text: commerceOrigin },
+              { type: 'plain_text', name: 'MINSIDE_ORIGIN', text: minsideOrigin },
+              { type: 'plain_text', name: 'EDITOR_ORIGIN', text: `https://editor.${world}` },
+              { type: 'plain_text', name: 'WORKER_NAME', text: workerName },
+              { type: 'plain_text', name: 'ADMIN_EMAILS', text: adminEmails.join(',') },
+              { type: 'plain_text', name: 'DASHBOARD_BASE', text: 'https://dashboard.vegvisr.org' },
+              { type: 'secret_text', name: 'COMMERCE_SERVICE_KEY', text: serviceKey },
+            ]
+
+            const form = new FormData()
+            form.append(
+              'metadata',
+              JSON.stringify({
+                main_module: 'index.js',
+                compatibility_date: '2024-12-01',
+                compatibility_flags: ['nodejs_compat'],
+                bindings,
+              })
+            )
+            form.append('index.js', new Blob([WORLD_COMMERCE_BUNDLE_CODE], { type: 'application/javascript+module' }), 'index.js')
+
+            const deployRes = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(workerName)}`,
+              { method: 'PUT', headers: cfHeaders, body: form }
+            )
+            const deployJson = await deployRes.json().catch(() => ({}))
+            if (!deployRes.ok || deployJson?.success === false) {
+              warnings.push(`Failed to deploy worker ${workerName}: ${deployJson?.errors?.[0]?.message || `HTTP ${deployRes.status}`}`)
+            } else {
+              actions.push(`Deployed ${workerName} with DB + ${graphsDb?.uuid ? 'GRAPHS_DB + ' : ''}encrypted COMMERCE_SERVICE_KEY`)
+
+              // 2d. Attach custom domain commerce.<world>
+              const zoneRes = await fetch(
+                `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(world)}&account.id=${encodeURIComponent(cfAccountId)}`,
+                { headers: cfHeaders }
+              )
+              const zoneJson = await zoneRes.json().catch(() => ({}))
+              const zoneId = zoneJson?.result?.[0]?.id
+              if (!zoneId) {
+                warnings.push(`Could not find Cloudflare zone for ${world} to attach commerce.${world}`)
+              } else {
+                const domRes = await fetch(
+                  `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/workers/domains`,
+                  {
+                    method: 'PUT',
+                    headers: { ...cfHeaders, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      hostname: `commerce.${world}`,
+                      service: workerName,
+                      environment: 'production',
+                      zone_id: zoneId,
+                    }),
+                  }
+                )
+                const domJson = await domRes.json().catch(() => ({}))
+                if (!domRes.ok || domJson?.success === false) {
+                  warnings.push(`Failed to attach custom domain commerce.${world}: ${domJson?.errors?.[0]?.message || `HTTP ${domRes.status}`}`)
+                } else {
+                  actions.push(`Attached custom domain ${commerceOrigin}`)
+                }
+              }
+
+              // 2e. Register in world_commerce_stores with encrypted service key
+              const encKey = await encryptWorldServiceKey(env, serviceKey)
+              await ensureWorldCommerceStoresTable(env.vegvisr_org)
+              await env.vegvisr_org
+                .prepare(
+                  `INSERT INTO world_commerce_stores
+                    (domain, cf_account_id, d1_database_id, d1_database_name, schema_version, status, provisioned_at, updated_at, commerce_origin, minside_origin, sku_prefix, worker_name, created_by, service_key_enc, key_rotated_at)
+                   VALUES (?, ?, ?, ?, 3, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(domain) DO UPDATE SET
+                     cf_account_id=excluded.cf_account_id,
+                     d1_database_id=excluded.d1_database_id,
+                     d1_database_name=excluded.d1_database_name,
+                     commerce_origin=excluded.commerce_origin,
+                     minside_origin=excluded.minside_origin,
+                     sku_prefix=excluded.sku_prefix,
+                     worker_name=excluded.worker_name,
+                     service_key_enc=excluded.service_key_enc,
+                     key_rotated_at=excluded.key_rotated_at,
+                     status='active',
+                     updated_at=excluded.updated_at`
+                )
+                .bind(world, cfAccountId, commerceDb.uuid, commerceDbName, now, now, commerceOrigin, minsideOrigin, skuPrefix, workerName, own.email || 'system', encKey, now)
+                .run()
+              actions.push(`Registered ${world} → ${commerceOrigin} (prefix ${skuPrefix})`)
+              health = await probeUrlStatus(`${commerceOrigin}/health`)
+            }
+          }
+        }
+      } else if (!existingStore?.commerce_origin) {
         await ensureWorldCommerceStoresTable(env.vegvisr_org)
         await env.vegvisr_org
           .prepare(
@@ -11256,23 +11431,31 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
              VALUES (?, ?, '', '', 3, 'active', ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(domain) DO UPDATE SET commerce_origin=excluded.commerce_origin, minside_origin=excluded.minside_origin, sku_prefix=excluded.sku_prefix, status='active', updated_at=excluded.updated_at`
           )
-          .bind(world, wf?.cf_account_id || '', now, now, commerceOrigin, minsideOrigin, skuPrefix, `${world.split('.')[0]}-commerce-worker`, own.email || 'system')
+          .bind(world, wfRow?.cf_account_id || '', now, now, commerceOrigin, minsideOrigin, skuPrefix, `${world.split('.')[0]}-commerce-worker`, own.email || 'system')
           .run()
         actions.push(`Registered ${world} → ${commerceOrigin} (prefix ${skuPrefix})`)
-      } else if (!health.ok) {
-        warnings.push(`Commerce worker at ${commerceOrigin}/health is not live yet (HTTP ${health.status || 0}).`)
       } else {
         actions.push(`Commerce store already live & registered (${commerceOrigin})`)
       }
 
-      // 3. Ensure minside.<world> subdomain + blank branded My Page graph + publish
+      // 3. Ensure minside.<world> subdomain + blank branded My Page graph + publish (skip if already live & non-fallback)
       let minsideGraphId = null
       let minsideLive = false
       const siteRec = env.HTML_PAGES ? await env.HTML_PAGES.get(`site:${minsideHost}`, 'json').catch(() => null) : null
-      if (siteRec?.graphId) {
-        minsideGraphId = siteRec.graphId
+      let minsideAlreadyLive = Boolean(siteRec?.graphId)
+      if (!minsideAlreadyLive) {
+        try {
+          const mr = await fetch(`${minsideOrigin}/`, { redirect: 'follow' })
+          if (mr.ok) {
+            const mt = await mr.text().catch(() => '')
+            if (mt.trim() && !mt.includes('<title>@vegvisr.org</title>')) minsideAlreadyLive = true
+          }
+        } catch {}
+      }
+      if (minsideAlreadyLive) {
+        minsideGraphId = siteRec?.graphId || null
         minsideLive = true
-        actions.push(`Customer portal ${minsideOrigin} already published (graph ${minsideGraphId})`)
+        actions.push(`Customer portal ${minsideOrigin} already live${minsideGraphId ? ` (graph ${minsideGraphId})` : ''}`)
       } else {
         const subRes = await publish.createSubdomain(env, { subdomain: 'minside', rootDomain: world, actor })
         if (!subRes.ok && !/already/i.test(String(subRes.error || subRes.message || ''))) {
