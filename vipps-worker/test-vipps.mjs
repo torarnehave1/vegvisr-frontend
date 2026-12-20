@@ -496,6 +496,7 @@ assert.equal((await listPaymentConnections(env, founderUser)).connections.length
     }
     if (u === 'https://apitest.vipps.no/epayment/v1/payments' && method === 'POST') {
       const b = JSON.parse(String(init.body || '{}'))
+      assert.equal(b.customer?.phoneNumber, '4791234567')
       return new Response(
         JSON.stringify({ reference: b.reference, redirectUrl: `https://landing.vipps.no/test?token=tok_redirect_abc` }),
         { status: 201 },

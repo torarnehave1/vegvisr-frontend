@@ -148,7 +148,12 @@ async function vippsRequest(env, method, path, { body, idempotencyKey } = {}, de
   let data = {}
   try { data = text ? JSON.parse(text) : {} } catch { data = { raw: text } }
   if (!res.ok) {
-    throw new VippsError(data?.detail || data?.title || `Vipps API error (HTTP ${res.status})`, res.status, 'vipps_api_error', data)
+    const extra = Array.isArray(data?.extraDetails) && data.extraDetails.length
+      ? data.extraDetails.map((d) => `${d?.name || 'field'}: ${d?.reason || ''}`).join('; ')
+      : ''
+    const baseMsg = data?.detail || data?.title || `Vipps API error (HTTP ${res.status})`
+    const msg = extra && /extraDetails/i.test(baseMsg) ? extra : extra ? `${baseMsg} (${extra})` : baseMsg
+    throw new VippsError(msg, res.status, 'vipps_api_error', data)
   }
   return data
 }
@@ -193,6 +198,12 @@ export function safeBackUrl(raw) {
   }
 }
 
+export function normalizeVippsPhoneNumber(raw) {
+  let digits = String(raw || '').replace(/\D/g, '')
+  if (digits.length === 8) digits = `47${digits}`
+  return digits
+}
+
 /** POST /epayment/v1/payments — create a payment session and record it in D1. */
 export async function createPayment(env, input, deps = {}) {
   const cfg = resolveConfig(env)
@@ -211,6 +222,7 @@ export async function createPayment(env, input, deps = {}) {
     returnUrl += (returnUrl.includes('?') ? '&' : '?') + `reference=${encodeURIComponent(reference)}`
   }
   const userFlow = input?.userFlow === 'PUSH_MESSAGE' ? 'PUSH_MESSAGE' : 'WEB_REDIRECT'
+  const normPhone = input?.customerPhoneNumber ? normalizeVippsPhoneNumber(input.customerPhoneNumber) : ''
   const payload = {
     amount: { currency, value: amountMinor },
     paymentMethod: { type: 'WALLET' },
@@ -218,7 +230,7 @@ export async function createPayment(env, input, deps = {}) {
     returnUrl,
     userFlow,
     paymentDescription,
-    ...(input?.customerPhoneNumber ? { customer: { phoneNumber: String(input.customerPhoneNumber).replace(/\D/g, '') } } : {}),
+    ...(normPhone ? { customer: { phoneNumber: normPhone } } : {}),
   }
   const idempotencyKey = String(input?.idempotencyKey || reference).slice(0, 50)
   const data = await vippsRequest(env, 'POST', '/epayment/v1/payments', { body: payload, idempotencyKey }, deps)
@@ -421,9 +433,8 @@ export async function forceApprovePayment(env, reference, { phoneNumber, token }
   const ref = String(reference || '').trim()
   if (!ref) throw new VippsError('reference is required.', 400, 'invalid_input')
 
-  let digits = String(phoneNumber || '').replace(/\D/g, '')
-  if (digits.length === 8) digits = `47${digits}`
-  if (!digits || digits.length < 10) {
+  const digits = normalizeVippsPhoneNumber(phoneNumber)
+  if (!digits || digits.length < 9) {
     throw new VippsError('Valid Vipps test user phoneNumber (e.g. "4791234567") is required for force-approve.', 400, 'invalid_input')
   }
 
