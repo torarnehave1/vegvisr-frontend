@@ -10663,7 +10663,20 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
             return { ok: false, status: 0, products: null, url: `${commerceOrigin}/health`, error: e?.message || 'unreachable' }
           }
         })(),
-        probeUrlStatus(`${minsideOrigin}/`),
+        (async () => {
+          const siteRec = env?.HTML_PAGES
+            ? await env.HTML_PAGES.get(`site:minside.${world}`, 'json').catch(() => null)
+            : null
+          const probe = await probeUrlStatus(`${minsideOrigin}/`)
+          const published = Boolean(siteRec?.graphId)
+          return {
+            ok: published && probe.ok,
+            published,
+            graphId: siteRec?.graphId || null,
+            status: probe.status,
+            url: `${minsideOrigin}/`,
+          }
+        })(),
         env?.vegvisr_org
           ? env.vegvisr_org
               .prepare('SELECT domain, founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
