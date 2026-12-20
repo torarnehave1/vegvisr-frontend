@@ -10559,19 +10559,37 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     return origin
   }
 
+  async function loadWorldFoundersInfo(env, world) {
+    if (!env?.vegvisr_org) return { rows: [], emails: [], cfAccountId: '', primaryEmail: '' }
+    const res = await env.vegvisr_org
+      .prepare('SELECT domain, founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ?')
+      .bind(world)
+      .all()
+      .catch(() => ({ results: [] }))
+    const rows = Array.isArray(res?.results) ? res.results : []
+    const emails = [
+      ...new Set(
+        rows
+          .flatMap((r) => [r.account_holder_email, r.founder_email])
+          .filter(Boolean)
+          .map((e) => String(e).trim().toLowerCase())
+      ),
+    ]
+    const cfRow = rows.find((r) => r.cf_account_id) || rows[0] || null
+    return {
+      rows,
+      emails,
+      cfAccountId: String(cfRow?.cf_account_id || '').trim(),
+      primaryEmail: emails[0] || '',
+    }
+  }
+
   async function isWorldCommerceOwner(env, actor, world) {
     const email = String(actor?.email || '').trim().toLowerCase()
     if (Boolean(actor?.isSuperadmin) || email === 'torarnehave@gmail.com') return { allowed: true, email: email || 'system' }
     if (email && env?.vegvisr_org) {
-      const wf = await env.vegvisr_org
-        .prepare('SELECT founder_email, account_holder_email FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-        .bind(world)
-        .first()
-        .catch(() => null)
-      if (wf) {
-        const owners = [wf.founder_email, wf.account_holder_email].filter(Boolean).map((e) => String(e).trim().toLowerCase())
-        if (owners.includes(email)) return { allowed: true, email }
-      }
+      const wfInfo = await loadWorldFoundersInfo(env, world)
+      if (wfInfo.emails.includes(email)) return { allowed: true, email }
       if (world === 'sodesign.no' && (email === 'stineoksvolddesign@gmail.com' || email === 'post@sodesign.no')) {
         return { allowed: true, email }
       }
@@ -10687,13 +10705,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
             url: `${minsideOrigin}/`,
           }
         })(),
-        env?.vegvisr_org
-          ? env.vegvisr_org
-              .prepare('SELECT domain, founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-              .bind(world)
-              .first()
-              .catch(() => null)
-          : Promise.resolve(null),
+        loadWorldFoundersInfo(env, world),
         env?.vegvisr_org
           ? env.vegvisr_org
               .prepare('SELECT provider, mode, label FROM payment_connections WHERE LOWER(world_id) = ?')
@@ -10708,7 +10720,12 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const hasVipps = paymentRows.some((p) => p.provider === 'vipps')
 
       const checks = {
-        worldFounder: { ok: Boolean(founderRow), founderEmail: founderRow?.founder_email || null, hasCfAccount: Boolean(founderRow?.cf_account_id) },
+        worldFounder: {
+          ok: Boolean(founderRow?.rows?.length),
+          founderEmail: founderRow?.primaryEmail || null,
+          founderEmails: founderRow?.emails || [],
+          hasCfAccount: Boolean(founderRow?.cfAccountId),
+        },
         apex,
         editor,
         branding,
@@ -10799,12 +10816,8 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const health = await probeUrlStatus(`${commerceOrigin}/health`)
       const status = health.ok ? 'active' : 'registered'
 
-      const founderRow = await env.vegvisr_org
-        .prepare('SELECT cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-        .bind(world)
-        .first()
-        .catch(() => null)
-      const cfAccountId = founderRow?.cf_account_id || ''
+      const founderInfo = await loadWorldFoundersInfo(env, world)
+      const cfAccountId = founderInfo.cfAccountId || ''
 
       await ensureWorldCommerceStoresTable(env.vegvisr_org)
       await env.vegvisr_org
@@ -11007,13 +11020,9 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const workerName = String(args.workerName || row.worker_name || `${world.split('.')[0]}-commerce-worker`).trim()
 
       // Find founder's Cloudflare account ID + API token from world_founders + config
-      const wf = await env.vegvisr_org
-        .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-        .bind(world)
-        .first()
-        .catch(() => null)
-      const cfAccountId = String(row.cf_account_id || wf?.cf_account_id || '').trim()
-      const candidateEmails = [...new Set([wf?.account_holder_email, wf?.founder_email, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+      const wfInfo = await loadWorldFoundersInfo(env, world)
+      const cfAccountId = String(row.cf_account_id || wfInfo.cfAccountId || '').trim()
+      const candidateEmails = [...new Set([...wfInfo.emails, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
       let cfApiToken = null
       for (const em of candidateEmails) {
         const cfgRow = await env.vegvisr_org
@@ -11097,6 +11106,75 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script>
+(function () {
+  var WORLD = ${JSON.stringify(world)};
+  var COOKIE = 'vegvisr_world_auth_v1';
+  var TS_KEY = 'vegvisr_world_auth_ts_' + WORLD;
+  function domainAttr() {
+    var h = (location.hostname || '').toLowerCase();
+    var suffix = '.' + WORLD.toLowerCase();
+    return (h === WORLD.toLowerCase() || h.slice(-suffix.length) === suffix) ? '; Domain=' + suffix : '';
+  }
+  function readCookie() {
+    try {
+      var parts = String(document.cookie || '').split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i].trim();
+        if (p.indexOf(COOKIE + '=') === 0) return JSON.parse(decodeURIComponent(p.slice(COOKIE.length + 1)));
+      }
+    } catch (e) {}
+    return null;
+  }
+  function writeCookie(u) {
+    try {
+      var ts = Number(u && u.ts) || Date.now();
+      var payload = u && u.email && u.token
+        ? { email: String(u.email).trim().toLowerCase(), role: u.role || null, token: String(u.token), ts: ts }
+        : { out: 1, ts: ts };
+      document.cookie = COOKIE + '=' + encodeURIComponent(JSON.stringify(payload))
+        + domainAttr() + '; Path=/; Max-Age=2592000; SameSite=Lax; Secure';
+      localStorage.setItem(TS_KEY, String(ts));
+    } catch (e) {}
+  }
+  function readLocal() {
+    try {
+      var u = JSON.parse(localStorage.getItem('vegvisr_user') || 'null');
+      if (u && u.email) return u;
+    } catch (e) {}
+    return null;
+  }
+  function authKey(u) {
+    return (u && u.email && u.token) ? (String(u.email).trim().toLowerCase() + '|' + String(u.token)) : 'out';
+  }
+  var c = readCookie();
+  var localTs = Number(localStorage.getItem(TS_KEY) || '0') || 0;
+  if (c && Number(c.ts) > localTs) {
+    if (c.out) {
+      try { localStorage.removeItem('vegvisr_user'); localStorage.removeItem('user'); localStorage.removeItem('userStore'); } catch (e) {}
+      window.__VEGVISR_USER = null;
+    } else if (c.email && c.token) {
+      var rec = { email: c.email, role: c.role || null, token: c.token };
+      try { localStorage.setItem('vegvisr_user', JSON.stringify(rec)); } catch (e) {}
+      window.__VEGVISR_USER = { email: rec.email, role: rec.role };
+    }
+    try { localStorage.setItem(TS_KEY, String(Number(c.ts))); } catch (e) {}
+  }
+  var lastKey = authKey(readLocal());
+  window.__worldWriteSharedAuth = function (u) {
+    writeCookie(u);
+    lastKey = authKey(u);
+  };
+  window.addEventListener('vegvisr-auth-changed', function () {
+    var cur = readLocal();
+    var k = authKey(cur);
+    if (k !== lastKey) {
+      writeCookie(cur);
+      lastKey = k;
+    }
+  });
+})();
+</script>
 <script src="https://api.vegvisr.org/components/vegvisr-auth.js" defer></script>
 <style>
   :root { --bg:#f8fafc; --surface:#fff; --ink:#1e293b; --muted:#64748b; --line:#e2e8f0; --accent:${safeAccent}; --soft:#eff6ff; }
@@ -11275,16 +11353,12 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       const skuPrefix = String(args.skuPrefix || existingStore?.sku_prefix || world.replace(/[^a-z]/gi, '').slice(0, 3) || 'PRD').toUpperCase()
       const now = new Date().toISOString()
 
-      const wfRow = await env.vegvisr_org
-        .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-        .bind(world)
-        .first()
-        .catch(() => null)
-      const contactEmail = String(wfRow?.account_holder_email || wfRow?.founder_email || own.email || `post@${world}`).trim().toLowerCase()
+      const wfInfo = await loadWorldFoundersInfo(env, world)
+      const contactEmail = String(wfInfo.primaryEmail || own.email || `post@${world}`).trim().toLowerCase()
 
       if (!health.ok) {
-        const cfAccountId = String(existingStore?.cf_account_id || wfRow?.cf_account_id || '').trim()
-        const candidateEmails = [...new Set([wfRow?.account_holder_email, wfRow?.founder_email, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+        const cfAccountId = String(existingStore?.cf_account_id || wfInfo.cfAccountId || '').trim()
+        const candidateEmails = [...new Set([...wfInfo.emails, own.email].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
         let cfApiToken = null
         for (const em of candidateEmails) {
           const cfgRow = await env.vegvisr_org
@@ -11354,7 +11428,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
             // 2c. Generate fresh 256-bit COMMERCE_SERVICE_KEY and deploy Worker with bindings
             const rawBytes = crypto.getRandomValues(new Uint8Array(32))
             const serviceKey = `csk_${Array.from(rawBytes, (b) => b.toString(16).padStart(2, '0')).join('')}`
-            const adminEmails = [...new Set([wfRow?.founder_email, wfRow?.account_holder_email, own.email, 'torarnehave@gmail.com'].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+            const adminEmails = [...new Set([...wfInfo.emails, own.email, 'torarnehave@gmail.com'].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
 
             const bindings = [
               { type: 'd1', name: 'DB', id: commerceDb.uuid },
@@ -11495,7 +11569,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
              VALUES (?, ?, '', '', 3, 'active', ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(domain) DO UPDATE SET commerce_origin=excluded.commerce_origin, minside_origin=excluded.minside_origin, sku_prefix=excluded.sku_prefix, status='active', updated_at=excluded.updated_at`
           )
-          .bind(world, wfRow?.cf_account_id || '', now, now, commerceOrigin, minsideOrigin, skuPrefix, `${world.split('.')[0]}-commerce-worker`, own.email || 'system')
+          .bind(world, wfInfo.cfAccountId || '', now, now, commerceOrigin, minsideOrigin, skuPrefix, `${world.split('.')[0]}-commerce-worker`, own.email || 'system')
           .run()
         actions.push(`Registered ${world} → ${commerceOrigin} (prefix ${skuPrefix})`)
       } else {
@@ -11683,14 +11757,10 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
           continue
         }
 
-        const wf = await env.vegvisr_org
-          .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
-          .bind(w)
-          .first()
-          .catch(() => null)
-        const cfAccountId = String(row.cf_account_id || wf?.cf_account_id || '').trim()
+        const wfInfo = await loadWorldFoundersInfo(env, w)
+        const cfAccountId = String(row.cf_account_id || wfInfo.cfAccountId || '').trim()
         const workerName = String(row.worker_name || `${w.split('.')[0]}-commerce-worker`).trim()
-        const candidateEmails = [...new Set([wf?.account_holder_email, wf?.founder_email, actorEmail].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+        const candidateEmails = [...new Set([...wfInfo.emails, actorEmail].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
         let cfApiToken = null
         for (const em of candidateEmails) {
           const cfgRow = await env.vegvisr_org

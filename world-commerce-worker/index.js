@@ -1,6 +1,5 @@
-// sodesign-commerce-worker — Direct D1 commerce API for sodesign.no
-// Deployed in Stine Oksvold Design's Cloudflare account (b68bda52e04081f0cbc04df338a44019)
-// with direct env.DB binding to world-commerce-sodesign (fb7cba57-4c92-4024-bfc6-8f22092c8541).
+// world-commerce-worker — Universal, domain-neutral D1 commerce Worker for any Vegvisr World
+// Deployed per-World with env.DB (world-commerce-<slug>) and env.GRAPHS_DB (world-graphs-<slug>).
 //
 // Routes:
 //   GET  /health
@@ -23,8 +22,8 @@
 
 import { renderAdminHtml } from './admin-ui.js';
 import { renderStorefrontHtml } from './storefront-ui.js';
-import { EMBED_JS } from './embed-js.js';
-import { getWorldConfig, applyWorldTemplate } from './world-config.js';
+import { renderEmbedJs } from './embed-js.js';
+import { getWorldConfig } from './world-config.js';
 import {
   ensureBookletTable,
   calculateBookletPrice,
@@ -480,7 +479,7 @@ async function handlePublicCatalog(url, env) {
   });
 
   return jsonResponse(
-    { success: true, world: env.WORLD_DOMAIN || 'sodesign.no', count: items.length, products: items },
+    { success: true, world: getWorldConfig(env).domain, count: items.length, products: items },
     200,
     { 'Cache-Control': 'public, max-age=60' }
   );
@@ -541,7 +540,7 @@ async function loadRecommendedProducts(env, product, limit = 4) {
 }
 
 async function handlePublicProduct(sku, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const row = await env.DB.prepare(
@@ -620,7 +619,7 @@ async function handleAdminListProducts(url, env) {
 }
 
 async function handleAdminGetProduct(sku, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const row = await env.DB.prepare(
@@ -643,7 +642,7 @@ async function handleAdminCreateProduct(request, env) {
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
   const d = body.data || {};
 
-  const prefix = env.SKU_PREFIX || 'SOD';
+  const prefix = getWorldConfig(env).skuPrefix;
   const parsed = parseSku(d.sku, prefix);
   if (!parsed) {
     return jsonResponse({ success: false, error: `Invalid SKU: must match ${prefix}-<TYPE>-NNNN (e.g. ${prefix}-PRD-0001)` }, 400);
@@ -742,7 +741,7 @@ async function handleAdminCreateProduct(request, env) {
 }
 
 async function handleAdminUpdateProduct(sku, request, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const existing = await env.DB.prepare('SELECT * FROM products WHERE sku = ?').bind(parsed.sku).first();
@@ -803,7 +802,7 @@ async function handleAdminUpdateProduct(sku, request, env) {
 }
 
 async function handleAdminArchiveProduct(sku, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const existing = await env.DB.prepare('SELECT sku FROM products WHERE sku = ?').bind(parsed.sku).first();
@@ -815,7 +814,7 @@ async function handleAdminArchiveProduct(sku, env) {
 }
 
 async function handleAdminUpsertPrice(sku, labelRaw, request, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
   const label = decodeURIComponent(labelRaw || '').trim();
   if (!label) return jsonResponse({ success: false, error: 'price label is required' }, 400);
@@ -869,7 +868,7 @@ async function handleAdminUpsertPrice(sku, labelRaw, request, env) {
 }
 
 async function handleAdminDeactivatePrice(sku, labelRaw, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
   const label = decodeURIComponent(labelRaw || '').trim();
   if (!label) return jsonResponse({ success: false, error: 'price label is required' }, 400);
@@ -888,7 +887,7 @@ async function handleAdminDeactivatePrice(sku, labelRaw, env) {
 }
 
 async function handleAdminSyncStripe(sku, request, env) {
-  const parsed = parseSku(sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(sku, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const authHeader = request.headers.get('Authorization') || '';
@@ -925,7 +924,7 @@ async function handleAdminSyncStripe(sku, request, env) {
       description: d.description || `${row.name} (${row.sku})`,
       amountMinor: targetPrice.amount_minor,
       currency: String(targetPrice.currency || 'nok').toUpperCase(),
-      worldId: env.WORLD_DOMAIN || 'sodesign.no',
+      worldId: getWorldConfig(env).domain,
       ...(d.mode ? { mode: d.mode } : {}),
     }),
   });
@@ -1003,7 +1002,7 @@ async function handleAdminListPurchases(url, env) {
 
 async function handleAdminListGrants(url, env) {
   const email = (url.searchParams.get('email') || '').trim().toLowerCase();
-  const ref = (url.searchParams.get('product_ref') || '').trim();
+  const ref = (url.searchParams.get('product_ref') || url.searchParams.get('sku') || '').trim();
   const activeOnly = url.searchParams.get('active_only') === '1' || url.searchParams.get('active_only') === 'true';
   const limit = clampLimit(url.searchParams.get('limit'), 100, 500);
 
@@ -1138,10 +1137,11 @@ async function handleAdminListBooklets(url, env) {
 
 // ---- Custom booklet builder handlers -------------------------------------------------------------
 
-async function loadOppGraphsBySku(graphsDb, rows) {
+async function loadOppGraphsBySku(graphsDb, rows, skuPrefix = 'PRD') {
   const byGraphId = new Map();
   const bySku = new Map();
   if (!graphsDb) return { byGraphId, bySku };
+  const safePrefix = String(skuPrefix || 'PRD').replace(/[^A-Z0-9]/gi, '').toUpperCase() || 'PRD';
 
   const explicitIds = [
     ...new Set(
@@ -1165,15 +1165,18 @@ async function loadOppGraphsBySku(graphsDb, rows) {
       }
     }
 
-    // Also discover SOD-OPP-* graphs in the world by title so pilot graphs work immediately
+    // Also discover <PREFIX>-OPP-* graphs in the world by title
+    const likePattern = `%${safePrefix}-OPP-%`;
     const pilotRes = await graphsDb
-      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE '%SOD-OPP-%' LIMIT 100`)
+      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE ? LIMIT 100`)
+      .bind(likePattern)
       .all();
+    const skuRe = new RegExp(`\\b(${safePrefix}-OPP-\\d{4})\\b`, 'i');
     for (const row of pilotRes.results || []) {
       const extracted = extractPatternFromGraph(row);
       if (!extracted) continue;
       byGraphId.set(row.id, extracted);
-      const skuMatch = /\b(SOD-OPP-\d{4})\b/i.exec(String(row.title || ''));
+      const skuMatch = skuRe.exec(String(row.title || ''));
       const skuKey = extracted.sku || (skuMatch ? skuMatch[1].toUpperCase() : null);
       if (skuKey && !bySku.has(skuKey)) {
         bySku.set(skuKey, extracted);
@@ -1211,7 +1214,7 @@ async function resolveBookletPatterns(env, requestedSkus = null) {
 
   const [prices, { byGraphId, bySku }] = await Promise.all([
     loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
-    loadOppGraphsBySku(env.GRAPHS_DB, rows),
+    loadOppGraphsBySku(env.GRAPHS_DB, rows, getWorldConfig(env).skuPrefix),
   ]);
 
   const enrichedAll = attachPrices(rows, prices).map((prod) => {
@@ -1276,7 +1279,7 @@ async function handlePublicBookletPatterns(env) {
   return jsonResponse(
     {
       success: true,
-      world: env.WORLD_DOMAIN || 'sodesign.no',
+      world: getWorldConfig(env).domain,
       count: publicPatterns.length,
       tiers: samplePricing.tiers,
       addons: BOOKLET_ADDONS,
@@ -1290,7 +1293,7 @@ async function handlePublicBookletPatterns(env) {
 async function handlePublicBookletPrice(request, env) {
   const body = await readJson(request);
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
-  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  const skus = normalizeBookletSkus(body.data?.skus, getWorldConfig(env).skuPrefix);
   const addons = Array.isArray(body.data?.addons) ? body.data.addons : [];
   if (!skus.length) {
     return jsonResponse({ success: true, pricing: calculateBookletPrice([], addons) });
@@ -1306,7 +1309,7 @@ async function handlePublicBookletPrice(request, env) {
 async function handlePublicBookletPreviewPdf(request, env) {
   const body = await readJson(request);
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
-  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  const skus = normalizeBookletSkus(body.data?.skus, getWorldConfig(env).skuPrefix);
   if (!skus.length) {
     return jsonResponse({ success: false, error: 'Velg minst én oppskrift for forhåndsvisning' }, 400);
   }
@@ -1341,7 +1344,7 @@ async function handlePublicBookletCheckout(request, env) {
   const body = await readJson(request);
   if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
 
-  const skus = normalizeBookletSkus(body.data?.skus, env.SKU_PREFIX || 'SOD');
+  const skus = normalizeBookletSkus(body.data?.skus, getWorldConfig(env).skuPrefix);
   if (!skus.length) {
     return jsonResponse({ success: false, error: 'Velg minst én oppskrift' }, 400);
   }
@@ -1632,7 +1635,7 @@ async function handleMyProductDetail(skuRaw, request, url, env) {
 }
 
 async function handleDownloadProductPdf(skuRaw, request, url, env) {
-  const parsed = parseSku(skuRaw, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
   if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
 
   const product = await env.DB.prepare(
@@ -1654,7 +1657,7 @@ async function handleDownloadProductPdf(skuRaw, request, url, env) {
       const auth = await requireAuthenticatedUser(request, env, url);
       if (!auth.ok) {
         return jsonResponse(
-          { success: false, error: 'Gyldig nedlastingstoken eller innlogging kreves for å laste ned oppskriften' },
+          { success: false, error: 'Valid download token or sign-in required to download this file' },
           401
         );
       }
@@ -1664,7 +1667,7 @@ async function handleDownloadProductPdf(skuRaw, request, url, env) {
         .bind(auth.email, parsed.sku)
         .first();
       if (!grant) {
-        return jsonResponse({ success: false, error: 'Ingen aktiv tilgang til denne oppskriften' }, 403);
+        return jsonResponse({ success: false, error: 'No active access to this product' }, 403);
       }
     }
   }
@@ -1917,7 +1920,7 @@ async function handleInternalFulfill(request, env) {
   }
 
   const email = String(d.email || '').trim().toLowerCase();
-  const parsed = parseSku(d.sku, env.SKU_PREFIX || 'SOD');
+  const parsed = parseSku(d.sku, getWorldConfig(env).skuPrefix);
   const provider = String(d.provider || '').trim().toLowerCase();
   const providerRef = String(d.provider_ref || '').trim();
 
@@ -2106,7 +2109,7 @@ export default {
       // Embeddable commerce context script for Vegvisr graph landing pages
       if (path === '/embed.js' && method === 'GET') {
         const cfg = getWorldConfig(env);
-        return new Response(applyWorldTemplate(EMBED_JS, cfg), {
+        return new Response(renderEmbedJs(cfg), {
           status: 200,
           headers: {
             ...CORS_HEADERS,

@@ -33,6 +33,7 @@ import {
   createStripeTestPurchase,
   listStripePayments,
 } from './stripe.js'
+import vippsWorker from './index.js'
 
 function d1() {
   const db = new DatabaseSync(':memory:')
@@ -351,5 +352,109 @@ await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no', 'test')
 assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 2)
 await deletePaymentConnection(env, founderUser, 'stripe', 'sodesign.no', 'prod')
 assert.equal((await listPaymentConnections(env, founderUser)).connections.length, 1)
+
+// ── 2–5 letter SKU types in Vipps return & webhook fulfillment (e.g. COACH, PROG, AI, TES) ──
+{
+  const fulfilledReturn = []
+  const fulfilledWebhook = []
+  const realFetch = globalThis.fetch
+
+  // Register vegr.ai in world_commerce_stores
+  await env.vegvisr_org
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS world_commerce_stores (
+        domain TEXT PRIMARY KEY,
+        commerce_origin TEXT NOT NULL,
+        minside_origin TEXT,
+        sku_prefix TEXT,
+        worker_name TEXT,
+        d1_database_id TEXT,
+        d1_database_name TEXT,
+        cf_account_id TEXT,
+        service_key_enc TEXT,
+        key_rotated_at TEXT,
+        status TEXT NOT NULL DEFAULT 'registered',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run()
+  await env.vegvisr_org
+    .prepare(
+      `INSERT OR REPLACE INTO world_commerce_stores (domain, commerce_origin, status, created_at, updated_at)
+       VALUES ('vegr.ai', 'https://commerce.vegr.ai', 'active', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')`
+    )
+    .run()
+
+  // Seed payment metadata rows for both return and webhook tests with 2-, 3-, 4-, 5-letter SKU types
+  await env.vegvisr_org
+    .prepare(
+      `INSERT OR REPLACE INTO vipps_payments (reference, msn, world_id, product_id, buyer_email, amount_minor, currency, back_url, created_at)
+       VALUES ('ref-ret-1', '123456', 'vegr.ai', 'VEG-COACH-0001,VEG-PROG-0002,VEG-AI-0003,VEG-TES-0005', 'slowyou.net@gmail.com', 5000, 'NOK', 'https://commerce.vegr.ai/', '2026-12-20T00:00:00Z')`
+    )
+    .run()
+  await env.vegvisr_org
+    .prepare(
+      `INSERT OR REPLACE INTO vipps_payments (reference, msn, world_id, product_id, buyer_email, amount_minor, currency, back_url, created_at)
+       VALUES ('ref-wh-1', '123456', 'vegr.ai', 'TAH-COACH-0001,VEG-BOOK-0004', 'slowyou.net@gmail.com', 9000, 'NOK', 'https://commerce.vegr.ai/', '2026-12-20T00:00:00Z')`
+    )
+    .run()
+
+  globalThis.fetch = async (input, init = {}) => {
+    const u = String(typeof input === 'string' ? input : input.url)
+    if (u === 'https://apitest.vipps.no/accesstoken/get') {
+      return new Response(JSON.stringify({ access_token: 'tok-sku-test', expires_in: 3600 }), { status: 200 })
+    }
+    if (u === 'https://apitest.vipps.no/epayment/v1/payments/ref-ret-1') {
+      return new Response(JSON.stringify({ reference: 'ref-ret-1', state: 'AUTHORIZED', amount: { value: 5000, currency: 'NOK' } }), { status: 200 })
+    }
+    if (u === 'https://commerce.vegr.ai/internal/fulfill') {
+      const body = JSON.parse(String(init.body || '{}'))
+      if (String(body.provider_ref || '').startsWith('ref-ret-1')) fulfilledReturn.push(body.sku)
+      if (String(body.provider_ref || '').startsWith('ref-wh-1')) fulfilledWebhook.push(body.sku)
+      return new Response(JSON.stringify({ success: true, order_id: 'o1', grant_id: 'g1' }), { status: 200 })
+    }
+    return realFetch(input, init)
+  }
+
+  try {
+    clearTokenCache()
+    const testEnv = { ...env, COMMERCE_SERVICE_KEY: 'svc-test-key' }
+
+    // Return endpoint fulfills all 4 custom-length SKU types (5, 4, 2, 3 letters)
+    const retRes = await vippsWorker.fetch(new Request('https://api.vegvisr.org/vipps/return?reference=ref-ret-1'), testEnv)
+    assert.equal(retRes.status, 200)
+    assert.deepEqual(fulfilledReturn, ['VEG-COACH-0001', 'VEG-PROG-0002', 'VEG-AI-0003', 'VEG-TES-0005'])
+
+    // Webhook endpoint fulfills 5-letter & 4-letter SKU types
+    const whBody = JSON.stringify({ reference: 'ref-wh-1', name: 'epayments.payment.authorized.v1', state: 'AUTHORIZED' })
+    const contentHashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(whBody))
+    const contentHash = btoa(String.fromCharCode(...new Uint8Array(contentHashBuf)))
+    const dateStr = new Date().toUTCString()
+    const host = 'api.vegvisr.org'
+    const signedString = `POST\n/vipps/webhook\n${dateStr};${host};${contentHash}`
+    const hmacKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(testEnv.VIPPS_WEBHOOK_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const sigBuf = await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(signedString))
+    const sigB64 = btoa(String.fromCharCode(...new Uint8Array(sigBuf)))
+
+    const whRes = await vippsWorker.fetch(
+      new Request('https://api.vegvisr.org/vipps/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-ms-date': dateStr,
+          'x-ms-content-sha256': contentHash,
+          Authorization: `HMAC-SHA256 SignedHeaders=x-ms-date;host;x-ms-content-sha256&Signature=${sigB64}`,
+        },
+        body: whBody,
+      }),
+      testEnv
+    )
+    assert.equal(whRes.status, 200)
+    assert.deepEqual(fulfilledWebhook, ['TAH-COACH-0001', 'VEG-BOOK-0004'])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
 
 console.log('test-vipps: all passed')

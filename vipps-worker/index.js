@@ -200,7 +200,7 @@ export default {
                 console.error(JSON.stringify({ event: 'vipps_return_booklet_fulfill_error', reference: ref, error: fErr?.message }))
               }
             } else {
-              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
+              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{2,5}-\d{4}$/.test(s))
               for (const sku of skus) {
                 try {
                   const f = await fulfillWorldCommerce(env, {
@@ -260,7 +260,7 @@ export default {
               })
               console.log(JSON.stringify({ event: 'vipps_commerce_booklet_fulfill', reference: res.reference, bookletId: rawProdId, ...f }))
             } else {
-              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{3}-\d{4}$/.test(s))
+              const skus = rawProdId.split(',').map((s) => s.trim()).filter((s) => /^[A-Z]{2,6}-[A-Z]{2,5}-\d{4}$/.test(s))
               if (meta?.worldId && skus.length > 0 && meta?.buyerEmail) {
                 for (const sku of skus) {
                   const f = await fulfillWorldCommerce(env, {
