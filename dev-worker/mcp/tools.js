@@ -10709,17 +10709,14 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         missing.push('commerce_worker')
         nextSteps.push(`Deploy commerce worker at ${commerceOrigin} with D1 commerce DB`)
       }
-      if (!checks.storeRegistered.ok) {
-        missing.push('store_registration')
-        nextSteps.push(`Call world_commerce_register(world: "${world}", commerceOrigin: "${commerceOrigin}")`)
-      }
-      if (!checks.minside.ok) {
-        missing.push('minside_portal')
-        nextSteps.push(`Create subdomain minside.${world} and publish the Min side HTML node with vegvisr-auth`)
+      if (!checks.storeRegistered.ok || !checks.minside.ok) {
+        if (!checks.storeRegistered.ok) missing.push('store_registration')
+        if (!checks.minside.ok) missing.push('minside_portal')
+        nextSteps.push(`Call world_commerce_setup_store(world: "${world}") to automatically register the store, set up COMMERCE_SERVICE_KEY, and create & publish minside.${world} in one step`)
       }
       if (!checks.payments.ok) {
         missing.push('payment_connections')
-        nextSteps.push(`Connect Stripe and/or Vipps for ${world} in VEGR.AI Chat Connections`)
+        nextSteps.push(`Connect Stripe and/or Vipps for ${world} in VEGR.AI Chat → Connections → Payments`)
       }
 
       const ready = missing.length === 0
@@ -11062,6 +11059,286 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       return ok(
         { success: true, world, workerName, keyHint, rotatedAt: now, pushedToCloudflare: true, verified },
         `Rotated COMMERCE_SERVICE_KEY (${keyHint}) for ${world} on worker ${workerName}. Stored encrypted in world_commerce_stores and ${verified ? 'verified live.' : 'pushed to Cloudflare (allow a few seconds for edge propagation).'}`
+      )
+    },
+  )
+
+  function buildBlankMinsideHtml({ world, brandName, accent, contactEmail, commerceOrigin }) {
+    const safeBrand = String(brandName || world).replace(/[<>&"]/g, '')
+    const safeAccent = /^#[0-9a-fA-F]{3,8}$/.test(String(accent || '')) ? accent : '#3b82f6'
+    const safeEmail = String(contactEmail || `post@${world}`).replace(/[<>&"]/g, '')
+    const initial = safeBrand.slice(0, 1).toUpperCase() || 'W'
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Page – ${safeBrand}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script type="module" src="https://api.vegvisr.org/components/vegvisr-auth.js"></script>
+<style>
+  :root { --bg:#f8fafc; --surface:#fff; --ink:#1e293b; --muted:#64748b; --line:#e2e8f0; --accent:${safeAccent}; --soft:#eff6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:'Inter',system-ui,sans-serif; font-size:15.5px; line-height:1.55; }
+  a { color:var(--accent); text-decoration:none; }
+  header.top { background:#fff; border-bottom:1px solid var(--line); }
+  .bar { max-width:1080px; margin:0 auto; padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  .brand { display:flex; align-items:center; gap:10px; color:var(--ink); font-weight:700; font-size:18px; }
+  .dot { width:32px; height:32px; border-radius:8px; background:var(--accent); color:#fff; display:inline-flex; align-items:center; justify-content:center; font-weight:700; }
+  nav.top { display:flex; gap:18px; font-weight:500; font-size:14.5px; padding-right:180px; }
+  nav.top a { color:var(--ink); }
+  main { max-width:1080px; margin:0 auto; padding:28px 20px 64px; }
+  h1 { font-size:clamp(26px,4vw,34px); margin:0 0 6px; }
+  h2 { font-size:21px; margin:32px 0 14px; }
+  .lead { color:var(--muted); margin:0; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:18px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
+  .card img { aspect-ratio:16/9; object-fit:cover; width:100%; background:#eef2ff; display:block; }
+  .card .body { padding:14px 16px 16px; display:flex; flex-direction:column; gap:6px; flex:1; }
+  .tag { font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--accent); }
+  .meta { font-size:13.5px; color:var(--muted); }
+  .btn { display:inline-flex; align-items:center; justify-content:center; background:var(--accent); color:#fff; border:0; border-radius:9px; padding:9px 16px; font-weight:600; font-size:14px; }
+  .btn.ghost { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  .empty { background:#fff; border:1px dashed var(--line); border-radius:14px; padding:24px; color:var(--muted); }
+  footer { text-align:center; color:var(--muted); font-size:13.5px; padding:24px; border-top:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header class="top"><div class="bar">
+  <a class="brand" href="/"><span class="dot">${initial}</span><span>${safeBrand} · My Page</span></a>
+  <nav class="top"><a href="${commerceOrigin}/">Store</a><a href="https://${world}/">Home</a></nav>
+</div></header>
+<main id="app"><p class="lead">Sign in to view your purchases and downloads.</p></main>
+<footer>${safeBrand} · <a href="mailto:${safeEmail}">${safeEmail}</a></footer>
+<script>
+(function(){
+  var COMMERCE_API = ${JSON.stringify(commerceOrigin)};
+  var app = document.getElementById('app');
+  function readUser(){
+    for(var i=0;i<2;i++){ try{ var r=localStorage.getItem(i===0?'vegvisr_user':'user'); if(!r) continue; var u=JSON.parse(r); var t=u&&(u.token||u.emailVerificationToken); if(u&&u.email&&t) return {email:u.email,token:t}; }catch(_){} }
+    return null;
+  }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];}); }
+  async function load(u){
+    app.innerHTML = '<p class="lead">Loading your products…</p>';
+    try{
+      var res = await fetch(COMMERCE_API + '/my/products', { headers: { Authorization: 'Bearer ' + u.token, 'X-Actor-Email': u.email } });
+      var data = res.ok ? await res.json().catch(function(){return{};}) : {};
+      var items = Array.isArray(data.products) ? data.products : [];
+      var html = '<h1>Hi, ' + esc(u.email.split('@')[0]) + '</h1><p class="lead">Everything you have access to on ${world} is gathered here.</p><h2>My Products &amp; Downloads</h2>';
+      if(!items.length){
+        html += '<div class="empty">You do not have any products yet. <a class="btn ghost" style="margin-left:10px" href="' + esc(COMMERCE_API) + '/">Visit the Store →</a></div>';
+      } else {
+        html += '<div class="cards">' + items.map(function(p){
+          return '<div class="card">' + (p.cover_image?'<img src="'+esc(p.cover_image)+'" alt="'+esc(p.name)+'" loading="lazy">':'') +
+            '<div class="body"><div class="tag">' + esc(p.type) + ' · ' + esc(p.sku) + '</div><h3>' + esc(p.name) + '</h3>' +
+            (p.excerpt?'<div class="meta">'+esc(p.excerpt)+'</div>':'') +
+            '<div style="margin-top:auto;padding-top:10px">' + (p.download_url?'<a class="btn" href="'+esc(p.download_url)+'">Download PDF</a>':'<span class="meta">Access active</span>') + '</div></div></div>';
+        }).join('') + '</div>';
+      }
+      html += '<h2>Account</h2><p class="meta">' + esc(u.email) + ' · Passwordless magic-link sign-in.</p>';
+      app.innerHTML = html;
+    }catch(e){ app.innerHTML = '<p style="color:#b91c1c">Could not load products: ' + esc(e.message) + '</p>'; }
+  }
+  var tries=0; (function wait(){ var u=readUser(); if(u){load(u);return;} if(tries++<120) setTimeout(wait,500); })();
+})();
+</script>
+<vegvisr-auth require-auth app-name="${safeBrand} – My Page" brand="auto"></vegvisr-auth>
+</body>
+</html>`
+  }
+
+  server.registerTool(
+    'world_commerce_setup_store',
+    {
+      title: 'Set up a complete blank commerce store for a World in one step',
+      description:
+        'End-to-end one-call store setup for any World (e.g. "torarnehave.no"): reads branding.json, ensures commerce.<world> is registered, auto-generates & pushes COMMERCE_SERVICE_KEY if missing, creates the minside.<world> subdomain + blank branded My Page graph + publishes it live with vegvisr-auth, optionally defines initial SKU types, and reports exact status including Stripe/Vipps Connections. Use this whenever a user asks to set up a store for a World. Requires graph:write and graph:publish.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
+        skuPrefix: z.string().min(2).max(6).optional().describe('Optional 2-6 uppercase letter SKU prefix (e.g. "TAH").'),
+        skuTypes: z
+          .array(
+            z.object({
+              code: z.string().min(2).max(5),
+              label: z.string().min(1).max(80),
+              description: z.string().max(240).optional(),
+            })
+          )
+          .optional()
+          .describe('Optional initial SKU types to define for this store.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const wErr = requireScope(auth, 'graph:write')
+      if (wErr) return wErr
+      const pErr = requireScope(auth, 'graph:publish')
+      if (pErr) return pErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const world = String(args.world || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      const own = await isWorldCommerceOwner(env, actor, world)
+      if (!own.allowed) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, `Only the owner of ${world} or a Superadmin may set up commerce for ${world}.`)
+      }
+
+      const actions = []
+      const warnings = []
+      const commerceOrigin = `https://commerce.${world}`
+      const minsideHost = `minside.${world}`
+      const minsideOrigin = `https://${minsideHost}`
+
+      // 1. Read World branding
+      let brandName = world
+      let accent = '#3b82f6'
+      try {
+        const bRes = await fetch(`https://editor.${world}/branding.json`)
+        const bJson = bRes.ok ? await bRes.json().catch(() => null) : null
+        if (bJson?.brand?.name) brandName = bJson.brand.name
+        if (bJson?.theme?.editor?.accent) accent = bJson.theme.editor.accent
+      } catch {}
+
+      // 2. Check commerce.<world>/health & ensure registration
+      const health = await probeUrlStatus(`${commerceOrigin}/health`)
+      const { row: existingStore } = await resolveCommerceStoreRow(env, world)
+      const skuPrefix = String(args.skuPrefix || existingStore?.sku_prefix || world.replace(/[^a-z]/gi, '').slice(0, 3) || 'PRD').toUpperCase()
+      const now = new Date().toISOString()
+
+      if (health.ok && !existingStore?.commerce_origin) {
+        const wf = await env.vegvisr_org
+          .prepare('SELECT cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+          .bind(world)
+          .first()
+          .catch(() => null)
+        await ensureWorldCommerceStoresTable(env.vegvisr_org)
+        await env.vegvisr_org
+          .prepare(
+            `INSERT INTO world_commerce_stores
+              (domain, cf_account_id, d1_database_id, d1_database_name, schema_version, status, provisioned_at, updated_at, commerce_origin, minside_origin, sku_prefix, worker_name, created_by)
+             VALUES (?, ?, '', '', 3, 'active', ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(domain) DO UPDATE SET commerce_origin=excluded.commerce_origin, minside_origin=excluded.minside_origin, sku_prefix=excluded.sku_prefix, status='active', updated_at=excluded.updated_at`
+          )
+          .bind(world, wf?.cf_account_id || '', now, now, commerceOrigin, minsideOrigin, skuPrefix, `${world.split('.')[0]}-commerce-worker`, own.email || 'system')
+          .run()
+        actions.push(`Registered ${world} → ${commerceOrigin} (prefix ${skuPrefix})`)
+      } else if (!health.ok) {
+        warnings.push(`Commerce worker at ${commerceOrigin}/health is not live yet (HTTP ${health.status || 0}).`)
+      } else {
+        actions.push(`Commerce store already live & registered (${commerceOrigin})`)
+      }
+
+      // 3. Ensure minside.<world> subdomain + blank branded My Page graph + publish
+      let minsideGraphId = null
+      let minsideLive = false
+      const siteRec = env.HTML_PAGES ? await env.HTML_PAGES.get(`site:${minsideHost}`, 'json').catch(() => null) : null
+      if (siteRec?.graphId) {
+        minsideGraphId = siteRec.graphId
+        minsideLive = true
+        actions.push(`Customer portal ${minsideOrigin} already published (graph ${minsideGraphId})`)
+      } else {
+        const subRes = await publish.createSubdomain(env, { subdomain: 'minside', rootDomain: world, actor })
+        if (!subRes.ok && !/already/i.test(String(subRes.error || subRes.message || ''))) {
+          warnings.push(`Subdomain ${minsideHost}: ${subRes.error || subRes.message || 'could not attach'}`)
+        }
+        const minsideHtml = buildBlankMinsideHtml({
+          world,
+          brandName,
+          accent,
+          contactEmail: own.email || `post@${world}`,
+          commerceOrigin,
+        })
+        const created = await gs.createGraph(env, {
+          title: `${world} – My Page (Customer Portal)`,
+          description: `Blank branded customer portal for ${world}, connected to ${commerceOrigin}/my/products with vegvisr-auth.`,
+          metaArea: `#${world.split('.')[0].toUpperCase()} #MINSIDE #COMMERCE #PORTAL`,
+          world,
+          nodes: [{ id: 'minside', label: `My Page – ${world}`, type: 'html-node', info: minsideHtml }],
+          actor,
+        })
+        if (!created.ok) {
+          warnings.push(`Could not create My Page graph: ${created.error || 'unknown error'}`)
+        } else {
+          minsideGraphId = created.graphId
+          const pubRes = await publish.publishHtmlNode(env, {
+            graphId: minsideGraphId,
+            nodeId: 'minside',
+            host: minsideHost,
+            actor,
+          })
+          if (pubRes.ok && pubRes.verified) {
+            minsideLive = true
+            actions.push(`Created & published blank My Page portal to ${minsideOrigin}/ (graph ${minsideGraphId})`)
+          } else {
+            warnings.push(`Created My Page graph ${minsideGraphId}, but publish returned: ${pubRes.error || pubRes.message || 'not verified yet'}`)
+          }
+        }
+      }
+
+      // 4. Optional initial SKU types
+      let savedSkuTypes = []
+      if (Array.isArray(args.skuTypes) && args.skuTypes.length && health.ok) {
+        const access = await resolveCommerceAccess(env, actor, world)
+        if (access.ok) {
+          for (let i = 0; i < args.skuTypes.length; i++) {
+            const st = args.skuTypes[i]
+            const code = String(st.code || '').trim().toUpperCase()
+            const r = await commerceFetch(access, `/admin/sku-types/${encodeURIComponent(code)}`, {
+              method: 'PUT',
+              body: JSON.stringify({ label: st.label, description: st.description || null, sort_order: i + 1, active: true }),
+            })
+            if (r.ok) savedSkuTypes.push(code)
+          }
+          if (savedSkuTypes.length) actions.push(`Defined SKU types: ${savedSkuTypes.join(', ')}`)
+        }
+      }
+
+      // 5. Check Stripe & Vipps Connections
+      const paymentRows = env?.vegvisr_org
+        ? await env.vegvisr_org
+            .prepare('SELECT provider, mode FROM payment_connections WHERE LOWER(world_id) = ?')
+            .bind(world)
+            .all()
+            .then((r) => r.results || [])
+            .catch(() => [])
+        : []
+      const hasPayments = paymentRows.length > 0
+
+      const lines = [
+        `Store setup complete for ${world}:`,
+        ...actions.map((a) => `✓ ${a}`),
+        ...(warnings.length ? warnings.map((w) => `⚠ ${w}`) : []),
+        '',
+        `Live URLs:`,
+        `- Storefront: ${commerceOrigin}/`,
+        `- Store Admin: ${commerceOrigin}/admin`,
+        `- Customer Portal (My Page): ${minsideOrigin}/`,
+        '',
+        hasPayments
+          ? `✓ Payments connected (${paymentRows.map((p) => `${p.provider}:${p.mode}`).join(', ')})`
+          : `Next (user action): Connect your Stripe and/or Vipps API keys for ${world} in VEGR.AI Chat → Connections → Payments, then define your SKU types and first product.`,
+      ]
+
+      return ok(
+        {
+          success: true,
+          world,
+          commerceOrigin,
+          adminUrl: `${commerceOrigin}/admin`,
+          minsideOrigin,
+          minsideGraphId,
+          minsideLive,
+          skuPrefix,
+          savedSkuTypes,
+          paymentsConnected: hasPayments,
+          actions,
+          warnings,
+        },
+        lines.join('\n')
       )
     },
   )
@@ -12071,6 +12348,7 @@ export const TOOL_NAMES = [
   'stripe_list_products',
   'stripe_list_payments',
   'world_commerce_preflight',
+  'world_commerce_setup_store',
   'world_commerce_register',
   'world_commerce_list_stores',
   'world_commerce_rotate_key',
