@@ -21,9 +21,8 @@
 //   GET  /admin/memberships?email=&status=&limit=
 //   POST /internal/fulfill
 
-import { ADMIN_HTML } from './admin-ui.js';
+import { renderAdminHtml } from './admin-ui.js';
 import { renderStorefrontHtml } from './storefront-ui.js';
-import { renderBookletBuilderHtml } from './booklet-ui.js';
 import { EMBED_JS } from './embed-js.js';
 import { getWorldConfig, applyWorldTemplate } from './world-config.js';
 import {
@@ -40,10 +39,42 @@ import {
   MAX_BOOKLET_PATTERNS,
 } from './booklet.js';
 
-export const SKU_TYPES = ['MED', 'KUR', 'PROG', 'OPP', 'HEF', 'SAM', 'GRA'];
 export const STATUSES = ['draft', 'active', 'buyers_only', 'ended'];
 export const BILLINGS = ['once', 'monthly', 'halfyear', 'yearly'];
-const SKU_RE = /^([A-Z]{2,6})-([A-Z]{3,4})-(\d{4})$/;
+const SKU_RE = /^([A-Z]{2,6})-([A-Z]{2,5})-(\d{4})$/;
+const SKU_TYPE_CODE_RE = /^[A-Z]{2,5}$/;
+
+let skuTypesTableEnsured = false;
+async function ensureSkuTypesTable(db) {
+  if (skuTypesTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS sku_types (
+        code TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        description TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run();
+  skuTypesTableEnsured = true;
+}
+
+export function resetSkuTypesTableCacheForTest() {
+  skuTypesTableEnsured = false;
+}
+
+async function listSkuTypes(db, activeOnly = false) {
+  await ensureSkuTypesTable(db);
+  const where = activeOnly ? 'WHERE active = 1' : '';
+  const res = await db
+    .prepare(`SELECT code, label, description, sort_order, active, created_at, updated_at FROM sku_types ${where} ORDER BY sort_order ASC, code ASC`)
+    .all();
+  return (res.results || []).map((r) => ({ ...r, active: Boolean(r.active) }));
+}
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -66,7 +97,6 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
 export function parseSku(sku, expectedPrefix = null) {
   const m = SKU_RE.exec(String(sku || '').trim());
   if (!m) return null;
-  if (!SKU_TYPES.includes(m[2])) return null;
   if (expectedPrefix && m[1] !== expectedPrefix) return null;
   return { sku: m[0], prefix: m[1], type: m[2], number: m[3] };
 }
@@ -413,7 +443,7 @@ async function handlePublicCatalog(url, env) {
   const where = ["status = 'active'"];
   const params = [];
   if (type) {
-    if (!SKU_TYPES.includes(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
+    if (!SKU_TYPE_CODE_RE.test(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
     where.push('type = ?');
     params.push(type);
   }
@@ -551,7 +581,7 @@ async function handleAdminListProducts(url, env) {
   const where = ['1 = 1'];
   const params = [];
   if (type) {
-    if (!SKU_TYPES.includes(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
+    if (!SKU_TYPE_CODE_RE.test(type)) return jsonResponse({ success: false, error: `Invalid type: ${type}` }, 400);
     where.push('p.type = ?');
     params.push(type);
   }
@@ -616,7 +646,7 @@ async function handleAdminCreateProduct(request, env) {
   const prefix = env.SKU_PREFIX || 'SOD';
   const parsed = parseSku(d.sku, prefix);
   if (!parsed) {
-    return jsonResponse({ success: false, error: `Invalid SKU: must match ${prefix}-(${SKU_TYPES.join('|')})-NNNN` }, 400);
+    return jsonResponse({ success: false, error: `Invalid SKU: must match ${prefix}-<TYPE>-NNNN (e.g. ${prefix}-PRD-0001)` }, 400);
   }
 
   const name = String(d.name || '').trim();
@@ -1939,6 +1969,10 @@ export default {
       }
 
       // Public catalog
+      if (path === '/public/sku-types' && method === 'GET') {
+        const sku_types = await listSkuTypes(env.DB, true);
+        return jsonResponse({ success: true, world: getWorldConfig(env).domain, count: sku_types.length, sku_types });
+      }
       if (path === '/public/catalog' && method === 'GET') {
         return handlePublicCatalog(url, env);
       }
@@ -1979,18 +2013,6 @@ export default {
         return handleDownloadBookletPdf(decodeURIComponent(bookletDownloadMatch[1]), request, url, env);
       }
 
-      // Custom booklet builder UI (served at /hefte)
-      if (path === '/hefte' && method === 'GET') {
-        const cfg = getWorldConfig(env);
-        return new Response(applyWorldTemplate(renderBookletBuilderHtml(), cfg), {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'public, max-age=60',
-          },
-        });
-      }
-
       // Internal fulfillment
       if (path === '/internal/fulfill' && method === 'POST') {
         return handleInternalFulfill(request, env);
@@ -2012,7 +2034,7 @@ export default {
       // Public Storefront UI (served at / and /p/:sku)
       if (path === '/' && method === 'GET') {
         const cfg = getWorldConfig(env);
-        return new Response(applyWorldTemplate(renderStorefrontHtml(null), cfg), {
+        return new Response(renderStorefrontHtml(null, cfg), {
           status: 200,
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -2023,7 +2045,7 @@ export default {
       const storefrontProdMatch = /^\/p\/([^/]+)$/.exec(path);
       if (storefrontProdMatch && method === 'GET') {
         const cfg = getWorldConfig(env);
-        return new Response(applyWorldTemplate(renderStorefrontHtml(decodeURIComponent(storefrontProdMatch[1])), cfg), {
+        return new Response(renderStorefrontHtml(decodeURIComponent(storefrontProdMatch[1]), cfg), {
           status: 200,
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -2035,7 +2057,7 @@ export default {
       // Owner Admin UI (served at /admin)
       if (path === '/admin' && method === 'GET') {
         const cfg = getWorldConfig(env);
-        return new Response(applyWorldTemplate(ADMIN_HTML, cfg), {
+        return new Response(renderAdminHtml(cfg), {
           status: 200,
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -2048,6 +2070,51 @@ export default {
       if (path.startsWith('/admin/')) {
         const auth = await requireAdmin(request, env);
         if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+
+        if (path === '/admin/sku-types' && method === 'GET') {
+          const sku_types = await listSkuTypes(env.DB, false);
+          return jsonResponse({ success: true, count: sku_types.length, sku_types });
+        }
+        const skuTypeMatch = /^\/admin\/sku-types\/([^/]+)$/.exec(path);
+        if (skuTypeMatch && method === 'PUT') {
+          const code = decodeURIComponent(skuTypeMatch[1]).trim().toUpperCase();
+          if (!SKU_TYPE_CODE_RE.test(code)) {
+            return jsonResponse({ success: false, error: 'SKU type code must be 2-5 uppercase letters (e.g. PRD, KUR, PROG)' }, 400);
+          }
+          const body = await readJson(request);
+          if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+          const d = body.data || {};
+          const label = String(d.label || '').trim();
+          if (!label) return jsonResponse({ success: false, error: 'label is required' }, 400);
+          const description = d.description ? String(d.description).trim() : null;
+          const sortOrder = Number.isInteger(Number(d.sort_order)) ? Number(d.sort_order) : 0;
+          const active = d.active === false || d.active === 0 ? 0 : 1;
+          const now = new Date().toISOString();
+          await ensureSkuTypesTable(env.DB);
+          await env.DB.prepare(
+            `INSERT INTO sku_types (code, label, description, sort_order, active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(code) DO UPDATE SET
+               label = excluded.label,
+               description = excluded.description,
+               sort_order = excluded.sort_order,
+               active = excluded.active,
+               updated_at = excluded.updated_at`
+          )
+            .bind(code, label, description, sortOrder, active, now, now)
+            .run();
+          const sku_types = await listSkuTypes(env.DB, false);
+          return jsonResponse({ success: true, code, sku_types });
+        }
+        if (skuTypeMatch && method === 'DELETE') {
+          const code = decodeURIComponent(skuTypeMatch[1]).trim().toUpperCase();
+          await ensureSkuTypesTable(env.DB);
+          await env.DB.prepare('UPDATE sku_types SET active = 0, updated_at = ? WHERE code = ?')
+            .bind(new Date().toISOString(), code)
+            .run();
+          const sku_types = await listSkuTypes(env.DB, false);
+          return jsonResponse({ success: true, code, sku_types });
+        }
 
         if (path === '/admin/products' && method === 'GET') {
           return handleAdminListProducts(url, env);

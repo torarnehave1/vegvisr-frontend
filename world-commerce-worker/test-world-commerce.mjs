@@ -61,14 +61,14 @@ async function callJson(path, opts = {}) {
   assert.equal(br.body.theme.editor.accent, '#3b82f6');
 }
 
-// 2. All UI pages render with Tor Arne Håve branding and valid inline JS
+// 2. All UI pages render as a clean blank store (zero knitting or sodesign copy) with valid inline JS
 {
-  for (const path of ['/', '/p/TAH-OPP-0001', '/hefte', '/admin']) {
+  for (const path of ['/', '/p/TAH-PRD-0001', '/admin']) {
     const res = await worker.fetch(new Request(`https://commerce.torarnehave.no${path}`), env);
     assert.equal(res.status, 200, `${path} should be 200`);
     const html = await res.text();
     assert.match(html, /Tor Arne Håve/, `${path} should include brand name`);
-    assert.ok(!html.includes('sodesign.no'), `${path} must not leak sodesign.no`);
+    assert.ok(!/sodesign\.no|Stine Oksvold|strikke|hefte/i.test(html), `${path} must not contain knitting/sodesign copy`);
     for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
       new Function(m[1]);
     }
@@ -80,32 +80,53 @@ async function callJson(path, opts = {}) {
   new Function(embJs);
 }
 
-// 3. Create PROG and OPP products with TAH prefix + verify public catalog
+// 3. Per-store SKU Types CRUD + creating products with custom SKU types
 {
-  const prog = await callJson('/admin/products', {
+  const put1 = await callJson('/admin/sku-types/PRD', {
+    method: 'PUT',
+    headers: svcHeaders,
+    body: JSON.stringify({ label: 'Digital Product', description: 'Guides, templates, downloads', sort_order: 1 }),
+  });
+  assert.equal(put1.status, 200);
+
+  const put2 = await callJson('/admin/sku-types/COACH', {
+    method: 'PUT',
+    headers: svcHeaders,
+    body: JSON.stringify({ label: '1-1 Coaching', description: 'Personal sessions', sort_order: 2 }),
+  });
+  assert.equal(put2.status, 200);
+
+  const pubTypes = await callJson('/public/sku-types');
+  assert.equal(pubTypes.status, 200);
+  assert.equal(pubTypes.body.count, 2);
+  assert.equal(pubTypes.body.sku_types[0].code, 'PRD');
+  assert.equal(pubTypes.body.sku_types[1].code, 'COACH');
+
+  const prod = await callJson('/admin/products', {
     method: 'POST',
     headers: svcHeaders,
     body: JSON.stringify({
-      sku: 'TAH-PROG-0001',
-      name: 'Systems Thinking Program',
+      sku: 'TAH-PRD-0001',
+      name: 'Systems Thinking Starter Pack',
+      status: 'active',
+      prices: [{ label: 'Standard', amount_minor: 29000, currency: 'nok', billing: 'once' }],
+    }),
+  });
+  assert.equal(prod.status, 200);
+  assert.equal(prod.body.product.type, 'PRD');
+
+  const coach = await callJson('/admin/products', {
+    method: 'POST',
+    headers: svcHeaders,
+    body: JSON.stringify({
+      sku: 'TAH-COACH-0001',
+      name: '1-1 Architecture Session',
       status: 'active',
       prices: [{ label: 'Standard', amount_minor: 99000, currency: 'nok', billing: 'once' }],
     }),
   });
-  assert.equal(prog.status, 200);
-  assert.equal(prog.body.product.type, 'PROG');
-
-  const opp = await callJson('/admin/products', {
-    method: 'POST',
-    headers: svcHeaders,
-    body: JSON.stringify({
-      sku: 'TAH-OPP-0001',
-      name: 'Vegvisr Starter Guide',
-      status: 'active',
-      prices: [{ label: 'Standard', amount_minor: 15000, currency: 'nok', billing: 'once' }],
-    }),
-  });
-  assert.equal(opp.status, 200);
+  assert.equal(coach.status, 200);
+  assert.equal(coach.body.product.type, 'COACH');
 
   const cat = await callJson('/public/catalog');
   assert.equal(cat.status, 200);

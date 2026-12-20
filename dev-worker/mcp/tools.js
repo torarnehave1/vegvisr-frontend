@@ -10850,6 +10850,77 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     },
   )
 
+  server.registerTool(
+    'world_sku_types_list',
+    {
+      title: 'List SKU types defined for a World commerce store',
+      description:
+        'List all SKU type definitions (code, label, description, active) configured for a World commerce store (e.g. torarnehave.no). Requires graph:read.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const res = await commerceFetch(access, '/admin/sku-types', { method: 'GET' })
+      if (!res.ok) return err(gs.ERR.INTERNAL_ERROR, res.data?.error || `Failed to list SKU types (HTTP ${res.status})`)
+      const list = res.data?.sku_types || []
+      const summary = list.length
+        ? list.map((t) => `• ${t.code} — ${t.label}${t.description ? ` (${t.description})` : ''}${t.active ? '' : ' [inactive]'}`).join('\n')
+        : 'No SKU types defined yet for this store.'
+      return ok({ success: true, world: access.world, count: list.length, sku_types: list }, `SKU types for ${access.world}:\n${summary}`)
+    },
+  )
+
+  server.registerTool(
+    'world_sku_types_set',
+    {
+      title: 'Define or update a SKU type for a World commerce store',
+      description:
+        'Create or update a SKU type code (2-5 uppercase letters, e.g. PRD, KUR, PROG, COACH, BOOK, MED) with its display label and description in a World commerce store. World owner or Superadmin only. Requires graph:write.',
+      inputSchema: {
+        world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
+        code: z.string().min(2).max(5).describe('2-5 uppercase letter SKU type code, e.g. "PRD", "COACH", "PROG".'),
+        label: z.string().min(1).max(80).describe('Human-readable category label shown in the store, e.g. "Digital Product".'),
+        description: z.string().max(240).optional().describe('Optional description of this SKU type.'),
+        sortOrder: z.number().int().optional().describe('Optional display sort order (default 0).'),
+        active: z.boolean().optional().describe('Whether this SKU type is active (default true).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const access = await resolveCommerceAccess(env, actor, args.world)
+      if (!access.ok) return access.error
+      const code = String(args.code || '').trim().toUpperCase()
+      const res = await commerceFetch(access, `/admin/sku-types/${encodeURIComponent(code)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          label: args.label,
+          description: args.description || null,
+          sort_order: args.sortOrder ?? 0,
+          active: args.active !== false,
+        }),
+      })
+      if (!res.ok) return err(gs.ERR.INVALID_INPUT, res.data?.error || `Failed to save SKU type ${code} (HTTP ${res.status})`)
+      return ok(
+        { success: true, world: access.world, code, sku_types: res.data?.sku_types || [] },
+        `Saved SKU type ${code} ("${args.label}") for ${access.world}.`
+      )
+    },
+  )
+
   async function commerceFetch(ctx, path, init = {}) {
     const res = await fetch(`${ctx.origin}${path}`, {
       ...init,
@@ -11857,6 +11928,8 @@ export const TOOL_NAMES = [
   'world_commerce_preflight',
   'world_commerce_register',
   'world_commerce_list_stores',
+  'world_sku_types_list',
+  'world_sku_types_set',
   'world_products_list',
   'world_products_get',
   'world_products_upsert',
