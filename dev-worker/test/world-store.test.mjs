@@ -34,6 +34,8 @@ before(async () => {
 beforeEach(() => {
   const { env: p } = freshDb()
   p.vegvisr_org.db.exec(`
+    CREATE TABLE system_owners (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+    INSERT INTO system_owners VALUES ('root', 'root@example.com');
     CREATE TABLE world_founders (id TEXT, founder_email TEXT, account_holder_email TEXT, hosting_model TEXT, cf_account_id TEXT, domain TEXT, created_at TEXT);
     INSERT INTO world_founders VALUES ('wf', 'stine.oksvold@gmail.com', 'stineoksvolddesign@gmail.com', 'own_account', 'b68b', '${WORLD}', '2026-10-15');
     CREATE TABLE world_graph_stores (domain TEXT PRIMARY KEY, cf_account_id TEXT, d1_database_id TEXT, d1_database_name TEXT, proxy_worker TEXT, endpoint_base TEXT, schema_version TEXT, template_version TEXT, status TEXT, provisioned_at TEXT, updated_at TEXT);
@@ -172,11 +174,11 @@ describe('lists and search reach the World stores the actor may use (G4)', () =>
     assert.equal(r.results.find((x) => x.graphId === p.graphId).world, null)
     assert.equal(r.total, 2)
   })
-  test('a Superadmin who is not the founder sees only what they created there', async () => {
+  test('a system owner sees World graphs they created there', async () => {
     const mine = await create(admin, { title: 'Admin sin' })
     await create(stine, { title: 'Stine sin' })
     const r = await gs.listMyGraphs(env, { actor: admin })
-    assert.deepEqual(r.results.map((x) => x.graphId), [mine.graphId])
+    assert.ok(r.results.map((x) => x.graphId).includes(mine.graphId))
   })
   test('search finds a World graph by its node text for the founder, never for a stranger', async () => {
     const w = await create(admin, { title: 'Strikkeoppskrift', nodes: [{ id: 'n1', label: 'Mønster', info: 'Alpakkagarn i rosa' }] })

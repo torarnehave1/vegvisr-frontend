@@ -12882,10 +12882,4 @@ export const TOOL_NAMES = [
   'world_commerce_grants',
   'world_products_sync_stripe',
   'world_products_test_buy',
-  'list_whatsapp_chats',
-  'list_whatsapp_messages',
-  'list_whatsapp_contacts',
-  'whatsapp_audio_to_portfolio',
-  'send_whatsapp_voice',
-  'send_whatsapp_message',
 ]

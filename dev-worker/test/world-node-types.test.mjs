@@ -46,6 +46,8 @@ beforeEach(() => {
   invalidateNodeTypeCache()
   const { env: p, raw } = freshDb()
   p.vegvisr_org.db.exec(`
+    CREATE TABLE system_owners (email TEXT PRIMARY KEY);
+    INSERT INTO system_owners VALUES ('owner@example.com');
     CREATE TABLE world_founders (id TEXT, founder_email TEXT, account_holder_email TEXT, hosting_model TEXT, cf_account_id TEXT, domain TEXT, created_at TEXT);
     INSERT INTO world_founders VALUES ('a', 'founder@example.com', NULL, 'own_account', 'acc', '${WORLD}', '2026-10-18');
     INSERT INTO world_founders VALUES ('b', 'other@example.com', NULL, 'own_account', 'acc2', '${OTHER}', '2026-10-18');

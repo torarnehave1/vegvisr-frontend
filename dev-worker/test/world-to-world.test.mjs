@@ -31,6 +31,8 @@ before(async () => {
 beforeEach(() => {
   const { env: p } = freshDb()
   p.vegvisr_org.db.exec(`
+    CREATE TABLE system_owners (email TEXT PRIMARY KEY);
+    INSERT INTO system_owners VALUES ('root@example.com');
     CREATE TABLE world_founders (id TEXT, founder_email TEXT, account_holder_email TEXT, hosting_model TEXT, cf_account_id TEXT, domain TEXT, created_at TEXT);
     INSERT INTO world_founders VALUES ('wa', 'stine.oksvold@gmail.com', 'stineoksvolddesign@gmail.com', 'own_account', 'aaaa', '${A}', '2026-10-15');
     INSERT INTO world_founders VALUES ('wb', 'post@vegr.ai', 'post@vegr.ai', 'own_account', 'bbbb', '${B}', '2026-09-23');

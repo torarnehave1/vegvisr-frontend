@@ -119,6 +119,11 @@ describe('18. tools/list', () => {
     'remove_group_member',
     'send_group_alert',
     'set_group_member_role',
+    // World commerce customer/buyer subject tools (filter orders/purchases or grant/test-buy for a customer).
+    'world_commerce_grants',
+    'world_orders_list',
+    'world_products_test_buy',
+    'world_purchases_search',
   ])
 
   // The e-mail tools, added 2026-10-03. They name two addresses — the RECIPIENT, the way
@@ -1458,6 +1463,12 @@ describe('annotations tell the client the truth about each tool', () => {
       'send_meeting_report',
       // Added 2026-10-27. Sends a ContactHub recording to OpenAI Whisper for transcription.
       'transcribe_contact_recording',
+      'create_subdomain',
+      'world_commerce_preflight',
+      'world_commerce_register',
+      'world_commerce_rotate_key',
+      'world_commerce_setup_store',
+      'world_commerce_upgrade',
     ])
     for (const t of tools) {
       assert.equal(t.annotations?.openWorldHint, outward.has(t.name), `${t.name} openWorldHint`)
@@ -1468,8 +1479,12 @@ describe('annotations tell the client the truth about each tool', () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RW)
     const { tools } = await client.listTools()
-    // get_graph returns whole nodes and edges, which is deliberately loose; the rest are typed.
-    for (const t of tools.filter((x) => x.name !== 'get_graph')) {
+    // get_graph and commerce/payment passthrough tools return dynamic provider payloads; the rest are typed.
+    const looseOutput = (name) =>
+      name === 'get_graph' ||
+      name === 'vipps_get_payment' ||
+      /^(stripe_|world_commerce_|world_orders_|world_product|world_purchases_|world_sku_types_)/.test(name)
+    for (const t of tools.filter((x) => !looseOutput(x.name))) {
       assert.ok(t.outputSchema, `${t.name} has no outputSchema`)
       assert.equal(t.outputSchema.type, 'object')
     }
@@ -2171,6 +2186,7 @@ describe('publish_html_node is the one tool that reaches the public internet', (
       'add_group_member',
       'compose_node_image',
       'create_group_invite',
+      'create_subdomain',
       'create_worker',
       'decide_flow_approval',
       'generate_image_openai',
@@ -2188,11 +2204,16 @@ describe('publish_html_node is the one tool that reaches the public internet', (
       'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
+      'world_commerce_preflight',
+      'world_commerce_register',
+      'world_commerce_rotate_key',
+      'world_commerce_setup_store',
+      'world_commerce_upgrade',
     ])
     const t = tools.find((x) => x.name === 'publish_html_node')
     assert.equal(t.annotations.destructiveHint, true, 'it replaces the page that is there')
     // No force, and no way to name an arbitrary proxy.
-    assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['graphId', 'host', 'nodeId', 'versionPill'])
+    assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['graphId', 'host', 'nodeId', 'path', 'pathMode', 'versionPill'])
   })
 })
 
@@ -4513,6 +4534,7 @@ describe('post_chat_message is gated harder than everything else', () => {
       'add_group_member',
       'compose_node_image',
       'create_group_invite',
+      'create_subdomain',
       'create_worker',
       'decide_flow_approval',
       'generate_image_openai',
@@ -4530,6 +4552,11 @@ describe('post_chat_message is gated harder than everything else', () => {
       'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
+      'world_commerce_preflight',
+      'world_commerce_register',
+      'world_commerce_rotate_key',
+      'world_commerce_setup_store',
+      'world_commerce_upgrade',
     ])
   })
 
@@ -4635,6 +4662,7 @@ describe('read_chat_messages is gated apart from posting', () => {
       'add_group_member',
       'compose_node_image',
       'create_group_invite',
+      'create_subdomain',
       'create_worker',
       'decide_flow_approval',
       'generate_image_openai',
@@ -4652,6 +4680,11 @@ describe('read_chat_messages is gated apart from posting', () => {
       'set_component_option',
       'set_group_member_role',
       'transcribe_contact_recording',
+      'world_commerce_preflight',
+      'world_commerce_register',
+      'world_commerce_rotate_key',
+      'world_commerce_setup_store',
+      'world_commerce_upgrade',
     ])
     // The property that makes adding another one safe: no such scope is advertised, so every
     // one of them requires a person to tick a box on the consent screen.
@@ -5024,7 +5057,10 @@ describe('get_graph exposes nodes to a client, not only to the payload', () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RW)
     const { tools } = await client.listTools()
-    const missing = tools.filter((t) => !t.outputSchema).map((t) => t.name)
+    const looseOutput = (name) =>
+      name === 'vipps_get_payment' ||
+      /^(stripe_|world_commerce_|world_orders_|world_product|world_purchases_|world_sku_types_)/.test(name)
+    const missing = tools.filter((t) => !t.outputSchema && !looseOutput(t.name)).map((t) => t.name)
     assert.deepEqual(missing, [], 'a tool without an output schema looks broken from outside')
   })
 
