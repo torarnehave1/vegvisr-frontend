@@ -11623,6 +11623,162 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     },
   )
 
+  server.registerTool(
+    'world_commerce_upgrade',
+    {
+      title: 'Upgrade World commerce Worker(s) to the latest bundle',
+      description:
+        'Push the latest bundled world-commerce-worker code and additive D1 schema to one World (e.g. "vegr.ai") or "all" registered standard World commerce stores in world_commerce_stores, while preserving each World\'s D1 bindings, branding vars, and encrypted COMMERCE_SERVICE_KEY. Skips custom specialized workers like sodesign.no when world="all". World owner or Superadmin only ("all" requires Superadmin). Requires graph:write.',
+      inputSchema: {
+        world: z
+          .string()
+          .min(3)
+          .max(120)
+          .describe('Target World domain (e.g. "vegr.ai", "torarnehave.no") or "all" to upgrade every standard registered store.'),
+        force: z
+          .boolean()
+          .optional()
+          .describe('Only needed if explicitly upgrading a specialized custom store like sodesign.no (default false).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+
+      const target = String(args.world || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      const actorEmail = String(actor.email || '').trim().toLowerCase()
+      const isSuper = Boolean(actor.isSuperadmin) || actorEmail === 'torarnehave@gmail.com'
+
+      if (target === 'all' && !isSuper) {
+        return err(gs.ERR.FORBIDDEN_GRAPH, 'Only a Superadmin may upgrade all registered World commerce stores at once.')
+      }
+
+      await ensureWorldCommerceStoresTable(env.vegvisr_org)
+      const allRows = (
+        await env.vegvisr_org.prepare('SELECT * FROM world_commerce_stores ORDER BY domain ASC').all()
+      ).results || []
+
+      const rows = target === 'all'
+        ? allRows.filter((r) => String(r.domain || '').toLowerCase() !== 'sodesign.no' && String(r.worker_name || '') !== 'sodesign-commerce-worker')
+        : allRows.filter((r) => String(r.domain || '').toLowerCase() === target)
+
+      if (!rows.length) {
+        return err(gs.ERR.INVALID_INPUT, target === 'all' ? 'No standard World commerce stores registered.' : `Store "${target}" is not registered in world_commerce_stores.`)
+      }
+
+      const results = []
+      for (const row of rows) {
+        const w = String(row.domain || '').toLowerCase()
+        const own = await isWorldCommerceOwner(env, actor, w)
+        if (!own.allowed) {
+          results.push({ world: w, ok: false, error: 'Forbidden (not owner or Superadmin)' })
+          continue
+        }
+        if ((w === 'sodesign.no' || row.worker_name === 'sodesign-commerce-worker') && !args.force) {
+          results.push({ world: w, ok: false, skipped: true, error: 'Specialized custom worker (pass force: true to overwrite)' })
+          continue
+        }
+
+        const wf = await env.vegvisr_org
+          .prepare('SELECT founder_email, account_holder_email, cf_account_id FROM world_founders WHERE LOWER(domain) = ? LIMIT 1')
+          .bind(w)
+          .first()
+          .catch(() => null)
+        const cfAccountId = String(row.cf_account_id || wf?.cf_account_id || '').trim()
+        const workerName = String(row.worker_name || `${w.split('.')[0]}-commerce-worker`).trim()
+        const candidateEmails = [...new Set([wf?.account_holder_email, wf?.founder_email, actorEmail].filter(Boolean).map((e) => String(e).trim().toLowerCase()))]
+        let cfApiToken = null
+        for (const em of candidateEmails) {
+          const cfgRow = await env.vegvisr_org
+            .prepare('SELECT cf_account_id, cf_api_token FROM config WHERE LOWER(email) = ? LIMIT 1')
+            .bind(em)
+            .first()
+            .catch(() => null)
+          if (cfgRow?.cf_api_token && (!cfAccountId || !cfgRow.cf_account_id || cfgRow.cf_account_id === cfAccountId)) {
+            cfApiToken = String(cfgRow.cf_api_token).trim()
+            break
+          }
+        }
+        if (!cfAccountId || !cfApiToken) {
+          results.push({ world: w, workerName, ok: false, error: 'Missing Cloudflare account ID or API token in config' })
+          continue
+        }
+
+        const cfHeaders = { Authorization: `Bearer ${cfApiToken}` }
+        // 1. Apply additive schema if d1_database_id is known
+        let schemaApplied = false
+        if (row.d1_database_id) {
+          const stmts = WORLD_COMMERCE_SCHEMA_SQL
+            .split(/;\s*(?:\r?\n|$)/)
+            .map((s) => s.replace(/--[^\r\n]*/g, '').trim())
+            .filter(Boolean)
+          let errs = 0
+          for (const sql of stmts) {
+            const qr = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/d1/database/${encodeURIComponent(row.d1_database_id)}/query`,
+              { method: 'POST', headers: { ...cfHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ sql }) }
+            )
+            if (!qr.ok) errs++
+          }
+          schemaApplied = errs === 0
+        }
+
+        // 2. Read existing bindings and push latest bundle preserving secrets
+        const setRes = await fetch(
+          `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(workerName)}/settings`,
+          { headers: cfHeaders }
+        )
+        const setJson = await setRes.json().catch(() => ({}))
+        if (!setRes.ok || setJson?.success === false) {
+          results.push({ world: w, workerName, ok: false, error: `Could not read worker settings: ${setJson?.errors?.[0]?.message || `HTTP ${setRes.status}`}` })
+          continue
+        }
+        const bindings = (setJson.result?.bindings || []).filter((b) => b.type !== 'secret_text')
+        const form = new FormData()
+        form.append(
+          'metadata',
+          JSON.stringify({
+            main_module: 'index.js',
+            compatibility_date: '2024-12-01',
+            compatibility_flags: ['nodejs_compat'],
+            bindings,
+            keep_bindings: ['secret_text'],
+          })
+        )
+        form.append('index.js', new Blob([WORLD_COMMERCE_BUNDLE_CODE], { type: 'application/javascript+module' }), 'index.js')
+
+        const upRes = await fetch(
+          `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(workerName)}`,
+          { method: 'PUT', headers: cfHeaders, body: form }
+        )
+        const upJson = await upRes.json().catch(() => ({}))
+        if (!upRes.ok || upJson?.success === false) {
+          results.push({ world: w, workerName, ok: false, error: upJson?.errors?.[0]?.message || `HTTP ${upRes.status}` })
+          continue
+        }
+
+        const origin = row.commerce_origin || `https://commerce.${w}`
+        const health = await probeUrlStatus(`${origin}/health`)
+        results.push({ world: w, workerName, origin, ok: true, schemaApplied, healthOk: health.ok, healthStatus: health.status })
+      }
+
+      const upgraded = results.filter((r) => r.ok).length
+      const lines = [
+        `Upgraded ${upgraded}/${results.length} World commerce Worker(s):`,
+        ...results.map((r) =>
+          r.ok
+            ? `✓ ${r.world} (${r.workerName}) → ${r.origin} · health ${r.healthOk ? 'OK' : `HTTP ${r.healthStatus}`}`
+            : `✗ ${r.world}: ${r.error}`
+        ),
+      ]
+      return ok({ success: upgraded === results.length, upgraded, total: results.length, results }, lines.join('\n'))
+    },
+  )
+
   async function commerceFetch(ctx, path, init = {}) {
     const res = await fetch(`${ctx.origin}${path}`, {
       ...init,
@@ -12710,6 +12866,7 @@ export const TOOL_NAMES = [
   'stripe_list_payments',
   'world_commerce_preflight',
   'world_commerce_setup_store',
+  'world_commerce_upgrade',
   'world_commerce_register',
   'world_commerce_list_stores',
   'world_commerce_rotate_key',
