@@ -12,6 +12,7 @@ import {
   getStoredPaymentMeta,
   capturePayment,
   cancelPayment,
+  forceApprovePayment,
   listWebhooks,
   registerWebhook,
   handleWebhook,
@@ -369,6 +370,171 @@ export default {
         const result = await verifyAndFulfillStripeSession(env, body)
         console.log(JSON.stringify({ event: 'stripe_session_verified', sessionId: result.sessionId, paid: result.paid, sku: result.sku, fulfilled: Boolean(result.fulfillment?.fulfilled) }))
         return json({ ok: true, ...result })
+      }
+
+      if (path === '/vipps/test-buy' && request.method === 'POST') {
+        const user = await authenticate(request, env)
+        if (!user) return json({ error: 'Unauthorized — send X-API-Token.' }, 401)
+        const body = await request.json().catch(() => ({}))
+        const worldId = String(body.worldId || '').trim().toLowerCase()
+        const sku = String(body.sku || '').trim()
+        const email = String(body.email || body.buyerEmail || '').trim().toLowerCase()
+        const amountMinor = Math.round(Number(body.amountMinor))
+        const currency = String(body.currency || 'NOK').trim().toUpperCase()
+        const name = String(body.name || sku).trim().slice(0, 100)
+        const phoneNumber = String(body.phoneNumber || '').trim()
+        if (!worldId) return json({ error: 'worldId is required.' }, 400)
+        if (!sku) return json({ error: 'sku is required.' }, 400)
+        if (!email || !email.includes('@')) return json({ error: 'Valid buyer email is required.' }, 400)
+        if (!Number.isFinite(amountMinor) || amountMinor <= 0) return json({ error: 'Positive amountMinor is required.' }, 400)
+
+        const callerEmail = String(user.email || '').trim().toLowerCase()
+        const isSuper = String(user.role || '').toLowerCase() === 'superadmin' || callerEmail === 'torarnehave@gmail.com'
+        if (!isSuper && env.vegvisr_org) {
+          const wfRows = (await env.vegvisr_org
+            .prepare('SELECT founder_email, account_holder_email FROM world_founders WHERE LOWER(domain) = ?1')
+            .bind(worldId)
+            .all()
+            .catch(() => ({ results: [] }))).results || []
+          const owners = wfRows.flatMap((r) => [r.founder_email, r.account_holder_email]).filter(Boolean).map((e) => String(e).trim().toLowerCase())
+          const connOwner = await env.vegvisr_org
+            .prepare("SELECT owner_email FROM payment_connections WHERE provider = 'vipps' AND world_id = ?1 AND lower(owner_email) = ?2 LIMIT 1")
+            .bind(worldId, callerEmail)
+            .first()
+            .catch(() => null)
+          if (!owners.includes(callerEmail) && !connOwner) {
+            return json({ error: `Forbidden: only the owner of ${worldId} or Superadmin may run Vipps test-buy.` }, 403)
+          }
+        }
+
+        const effEnv = await resolveVippsEnvForWorld(env, worldId, { mode: 'test' })
+        const effCfg = resolveConfig(effEnv)
+        if (effCfg.vippsEnv !== 'test' || !effCfg.apiBase.includes('apitest')) {
+          return json({ error: 'Vipps test-buy requires a Vipps Test (Merchant Test) connection.' }, 400)
+        }
+
+        const backUrl = body.backUrl || `https://commerce.${worldId}/p/${encodeURIComponent(sku)}`
+        const created = await createPayment(effEnv, {
+          amountMinor,
+          currency,
+          description: `Testkjøp: ${name} (${sku})`,
+          productId: sku,
+          worldId,
+          buyerEmail: email,
+          backUrl,
+          ...(phoneNumber ? { customerPhoneNumber: phoneNumber } : {}),
+        })
+
+        let token = null
+        try {
+          if (created.redirectUrl) token = new URL(created.redirectUrl).searchParams.get('token')
+        } catch {}
+
+        if (!phoneNumber) {
+          return json(
+            {
+              ok: false,
+              needsAppApproval: true,
+              mode: 'test',
+              provider: 'vipps',
+              worldId,
+              sku,
+              email,
+              reference: created.reference,
+              redirectUrl: created.redirectUrl,
+              error: 'No Vipps test phoneNumber provided — open redirectUrl to approve in the Vipps Test app, or pass phoneNumber for automatic force-approve.',
+            },
+            409,
+          )
+        }
+
+        try {
+          await forceApprovePayment(effEnv, created.reference, { phoneNumber, token })
+        } catch (faErr) {
+          console.error(JSON.stringify({ event: 'vipps_test_buy_force_approve_failed', worldId, sku, reference: created.reference, error: faErr?.message }))
+          return json(
+            {
+              ok: false,
+              needsAppApproval: true,
+              mode: 'test',
+              provider: 'vipps',
+              worldId,
+              sku,
+              email,
+              reference: created.reference,
+              redirectUrl: created.redirectUrl,
+              error: faErr?.message || 'Vipps force-approve failed (test user must approve at least one payment in the Vipps Test app first).',
+              ...(faErr?.details ? { details: faErr.details } : {}),
+            },
+            409,
+          )
+        }
+
+        let state = 'CREATED'
+        let paymentData = null
+        for (let attempt = 0; attempt < 4; attempt++) {
+          paymentData = await getPayment(effEnv, created.reference)
+          state = derivePaymentState(paymentData)
+          if (state === 'AUTHORIZED' || state === 'CAPTURED') break
+          await new Promise((r) => setTimeout(r, 400))
+        }
+        if (state !== 'AUTHORIZED' && state !== 'CAPTURED') {
+          return json(
+            {
+              ok: false,
+              mode: 'test',
+              provider: 'vipps',
+              worldId,
+              sku,
+              email,
+              reference: created.reference,
+              redirectUrl: created.redirectUrl,
+              state,
+              error: `Vipps payment did not reach AUTHORIZED state after force-approve (state: ${state}).`,
+            },
+            502,
+          )
+        }
+
+        let captured = false
+        if (state === 'AUTHORIZED') {
+          try {
+            await capturePayment(effEnv, created.reference, { amountMinor, currency })
+            captured = true
+            state = 'CAPTURED'
+          } catch (capErr) {
+            console.error(JSON.stringify({ event: 'vipps_test_buy_capture_warn', reference: created.reference, error: capErr?.message }))
+          }
+        }
+
+        const fulfillment = await fulfillWorldCommerce(env, {
+          worldId,
+          email,
+          sku,
+          provider: 'vipps',
+          providerRef: created.reference,
+          amountMinor,
+          currency: currency.toLowerCase(),
+        })
+        console.log(JSON.stringify({ event: 'vipps_test_buy', reference: created.reference, worldId, sku, email, state, captured, fulfilled: Boolean(fulfillment?.fulfilled), actor: user.email }))
+        return json(
+          {
+            ok: true,
+            mode: 'test',
+            provider: 'vipps',
+            worldId,
+            sku,
+            email,
+            reference: created.reference,
+            redirectUrl: created.redirectUrl,
+            state,
+            captured,
+            amountMinor,
+            currency,
+            fulfillment,
+          },
+          201,
+        )
       }
 
       if (path === '/vipps/stripe/test-buy' && request.method === 'POST') {

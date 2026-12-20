@@ -409,6 +409,38 @@ export async function cancelPayment(env, reference, { idempotencyKey } = {}, dep
   return data
 }
 
+/**
+ * POST /epayment/v1/test/payments/{reference}/approve — Vipps Merchant Test force-approve.
+ * Strictly restricted to Vipps test environment (apitest.vipps.no). Never allowed in production.
+ */
+export async function forceApprovePayment(env, reference, { phoneNumber, token } = {}, deps = {}) {
+  const cfg = resolveConfig(env)
+  if (cfg.vippsEnv !== 'test' || !cfg.apiBase.includes('apitest')) {
+    throw new VippsError('Vipps force-approve is only allowed in the test environment (apitest.vipps.no).', 403, 'vipps_test_only')
+  }
+  const ref = String(reference || '').trim()
+  if (!ref) throw new VippsError('reference is required.', 400, 'invalid_input')
+
+  let digits = String(phoneNumber || '').replace(/\D/g, '')
+  if (digits.length === 8) digits = `47${digits}`
+  if (!digits || digits.length < 10) {
+    throw new VippsError('Valid Vipps test user phoneNumber (e.g. "4791234567") is required for force-approve.', 400, 'invalid_input')
+  }
+
+  const body = {
+    customer: { phoneNumber: digits },
+    ...(token ? { token: String(token).trim() } : {}),
+  }
+  await vippsRequest(
+    env,
+    'POST',
+    `/epayment/v1/test/payments/${encodeURIComponent(ref)}/approve`,
+    { body },
+    deps,
+  )
+  return { approved: true, reference: ref, phoneNumber: digits }
+}
+
 export const DEFAULT_WEBHOOK_EVENTS = [
   'epayments.payment.created.v1',
   'epayments.payment.authorized.v1',

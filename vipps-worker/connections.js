@@ -277,15 +277,20 @@ export async function deletePaymentConnection(env, user, provider, worldId = '',
 }
 
 /** Resolve per-World Vipps credentials overlay for vipps-worker calls (falls back to worker secrets). */
-export async function resolveVippsEnvForWorld(env, worldId) {
+export async function resolveVippsEnvForWorld(env, worldId, { mode: requiredMode } = {}) {
   const w = normWorld(worldId)
   if (!w || !env.vegvisr_org) return env
   try {
     await ensureConnectionsTable(env.vegvisr_org)
-    const row = await env.vegvisr_org
-      .prepare("SELECT mode, encrypted_json FROM payment_connections WHERE provider = 'vipps' AND world_id = ?1 AND status = 'connected' ORDER BY updated_at DESC LIMIT 1")
-      .bind(w)
-      .first()
+    const row = requiredMode
+      ? await env.vegvisr_org
+          .prepare("SELECT mode, encrypted_json FROM payment_connections WHERE provider = 'vipps' AND world_id = ?1 AND mode = ?2 AND status = 'connected' ORDER BY updated_at DESC LIMIT 1")
+          .bind(w, requiredMode)
+          .first()
+      : await env.vegvisr_org
+          .prepare("SELECT mode, encrypted_json FROM payment_connections WHERE provider = 'vipps' AND world_id = ?1 AND status = 'connected' ORDER BY updated_at DESC LIMIT 1")
+          .bind(w)
+          .first()
     if (!row?.encrypted_json) return env
     const creds = await decryptCredentials(env, row.encrypted_json)
     const mode = creds.mode === 'prod' ? 'prod' : 'test'

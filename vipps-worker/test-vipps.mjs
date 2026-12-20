@@ -11,6 +11,7 @@ import {
   getStoredPaymentMeta,
   capturePayment,
   cancelPayment,
+  forceApprovePayment,
   derivePaymentState,
   safeReturnUrl,
   safeBackUrl,
@@ -452,6 +453,107 @@ assert.equal((await listPaymentConnections(env, founderUser)).connections.length
     )
     assert.equal(whRes.status, 200)
     assert.deepEqual(fulfilledWebhook, ['TAH-COACH-0001', 'VEG-BOOK-0004'])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+// ── Vipps forceApprovePayment & POST /vipps/test-buy (test-only + capture + fulfill) ──
+{
+  // Refuse in production mode
+  await assert.rejects(
+    () => forceApprovePayment({ ...env, VIPPS_ENV: 'prod', VIPPS_API_BASE: 'https://api.vipps.no' }, 'ref-prod-1', { phoneNumber: '4791234567' }),
+    /only allowed in the test environment/i,
+  )
+
+  const realFetch = globalThis.fetch
+  const calls = []
+  let fulfilledBody = null
+
+  // Seed config user + world_founders so authenticate() and owner guard succeed
+  await env.vegvisr_org
+    .prepare('CREATE TABLE IF NOT EXISTS config (user_id TEXT, email TEXT, Role TEXT, emailVerificationToken TEXT)')
+    .run()
+  await env.vegvisr_org
+    .prepare("INSERT INTO config (user_id, email, Role, emailVerificationToken) VALUES ('u-founder', 'post@vegr.ai', 'Admin', 'tok-vegr-founder')")
+    .run()
+  await env.vegvisr_org
+    .prepare("INSERT INTO config (user_id, email, Role, emailVerificationToken) VALUES ('u-other', 'other@example.com', 'User', 'tok-other-user')")
+    .run()
+  await env.vegvisr_org
+    .prepare('CREATE TABLE IF NOT EXISTS world_founders (id TEXT, founder_email TEXT, account_holder_email TEXT, domain TEXT)')
+    .run()
+  await env.vegvisr_org
+    .prepare("INSERT INTO world_founders (id, founder_email, account_holder_email, domain) VALUES ('wf-vegr', 'post@vegr.ai', NULL, 'vegr.ai')")
+    .run()
+
+  globalThis.fetch = async (input, init = {}) => {
+    const u = String(typeof input === 'string' ? input : input.url)
+    const method = init.method || 'GET'
+    calls.push(`${method} ${u}`)
+    if (u === 'https://apitest.vipps.no/accesstoken/get') {
+      return new Response(JSON.stringify({ access_token: 'tok-tb', expires_in: 3600 }), { status: 200 })
+    }
+    if (u === 'https://apitest.vipps.no/epayment/v1/payments' && method === 'POST') {
+      const b = JSON.parse(String(init.body || '{}'))
+      return new Response(
+        JSON.stringify({ reference: b.reference, redirectUrl: `https://landing.vipps.no/test?token=tok_redirect_abc` }),
+        { status: 201 },
+      )
+    }
+    if (/^https:\/\/apitest\.vipps\.no\/epayment\/v1\/test\/payments\/[^/]+\/approve$/.test(u) && method === 'POST') {
+      const b = JSON.parse(String(init.body || '{}'))
+      assert.equal(b.customer?.phoneNumber, '4791234567')
+      assert.equal(b.token, 'tok_redirect_abc')
+      return new Response(null, { status: 200 })
+    }
+    if (/^https:\/\/apitest\.vipps\.no\/epayment\/v1\/payments\/[^/]+$/.test(u) && method === 'GET') {
+      return new Response(JSON.stringify({ state: 'AUTHORIZED', amount: { value: 6000, currency: 'NOK' } }), { status: 200 })
+    }
+    if (/^https:\/\/apitest\.vipps\.no\/epayment\/v1\/payments\/[^/]+\/capture$/.test(u) && method === 'POST') {
+      return new Response(JSON.stringify({ state: 'CAPTURED', aggregate: { capturedAmount: { value: 6000 } } }), { status: 200 })
+    }
+    if (u === 'https://commerce.vegr.ai/internal/fulfill' && method === 'POST') {
+      fulfilledBody = JSON.parse(String(init.body || '{}'))
+      return new Response(JSON.stringify({ success: true, fulfilled: { order_id: 'o-vipps-1', grant_id: 'g-vipps-1' } }), { status: 200 })
+    }
+    return realFetch(input, init)
+  }
+
+  try {
+    clearTokenCache()
+    const testEnv = { ...env, COMMERCE_SERVICE_KEY: 'svc-test-key' }
+
+    // Non-owner rejected with 403
+    const r403 = await vippsWorker.fetch(
+      new Request('https://api.vegvisr.org/vipps/test-buy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Token': 'tok-other-user' },
+        body: JSON.stringify({ worldId: 'vegr.ai', sku: 'VEG-TES-0006', email: 'slowyou.net@gmail.com', amountMinor: 6000, phoneNumber: '91234567' }),
+      }),
+      testEnv,
+    )
+    assert.equal(r403.status, 403)
+
+    // Founder executes full Vipps test-buy (8-digit Norwegian phone normalized to 4791234567)
+    const r201 = await vippsWorker.fetch(
+      new Request('https://api.vegvisr.org/vipps/test-buy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Token': 'tok-vegr-founder' },
+        body: JSON.stringify({ worldId: 'vegr.ai', sku: 'VEG-TES-0006', email: 'slowyou.net@gmail.com', amountMinor: 6000, currency: 'NOK', name: 'Test six', phoneNumber: '91234567' }),
+      }),
+      testEnv,
+    )
+    assert.equal(r201.status, 201)
+    const d201 = await r201.json()
+    assert.equal(d201.ok, true)
+    assert.equal(d201.provider, 'vipps')
+    assert.equal(d201.state, 'CAPTURED')
+    assert.equal(d201.captured, true)
+    assert.equal(d201.fulfillment?.fulfilled, true)
+    assert.equal(fulfilledBody?.provider, 'vipps')
+    assert.equal(fulfilledBody?.sku, 'VEG-TES-0006')
+    assert.equal(fulfilledBody?.email, 'slowyou.net@gmail.com')
   } finally {
     globalThis.fetch = realFetch
   }

@@ -12378,14 +12378,16 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
   server.registerTool(
     'world_products_test_buy',
     {
-      title: 'Run a Stripe test-mode purchase for a test account and verify PDF delivery',
+      title: 'Run a Stripe or Vipps test-mode purchase for a test account and verify PDF delivery',
       description:
-        'Runs an idempotent Stripe test-mode purchase (pm_card_visa, sk_test_ only) for a SKU on a test buyer account (default slowyou.net@gmail.com), grants access via commerce fulfillment, and verifies that the product page / Min side delivers a downloadable PDF. If the buyer already has an active grant for the SKU, skips charging again unless forceNewCharge=true. World owner or system owner only. Requires the graph:write scope.',
+        'Runs an idempotent test-mode purchase (provider="stripe" default with pm_card_visa/sk_test_, or provider="vipps" using Vipps Merchant Test force-approve with phoneNumber) for a SKU on a test buyer account (default slowyou.net@gmail.com), grants access via commerce fulfillment, and verifies that the product page / Min side delivers a downloadable PDF. If the buyer already has an active grant for the SKU, skips charging again unless forceNewCharge=true. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
-        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0013".'),
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "VEG-TES-0006".'),
+        provider: z.enum(['stripe', 'vipps']).optional().describe('Payment provider for test buy: "stripe" (default) or "vipps" (Vipps Merchant Test force-approve).'),
+        phoneNumber: z.string().max(24).optional().describe('Vipps Merchant Test user phone number (e.g. "4791234567") — required when provider="vipps".'),
         email: z.string().email().max(200).optional().describe('Test buyer email, default "slowyou.net@gmail.com".'),
         priceLabel: z.string().max(80).optional().describe('Specific active price label (defaults to first active price).'),
-        forceNewCharge: z.boolean().optional().describe('Set true to execute a fresh Stripe test charge even if email already has an active grant (default false).'),
+        forceNewCharge: z.boolean().optional().describe('Set true to execute a fresh test charge even if email already has an active grant (default false).'),
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -12416,9 +12418,12 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         `/admin/grants?email=${encodeURIComponent(buyerEmail)}&product_ref=${encodeURIComponent(product.sku)}&active_only=1`,
       )
       const existingGrants = grantsRes.ok && Array.isArray(grantsRes.data?.grants) ? grantsRes.data.grants : []
+      const provider = args.provider === 'vipps' ? 'vipps' : 'stripe'
       let alreadyGranted = existingGrants.length > 0 && args.forceNewCharge !== true
       let paymentIntentId = alreadyGranted ? (existingGrants[0]?.source_ref || null) : null
       let stripeStatus = alreadyGranted ? 'already_granted' : null
+      let vippsReference = null
+      let vippsRedirectUrl = null
 
       if (!alreadyGranted) {
         if (price.amount_minor === 0) {
@@ -12428,6 +12433,51 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
           })
           if (!gRes.ok) return err(gs.ERR.INTERNAL_ERROR, gRes.data?.error || `Grant failed (HTTP ${gRes.status})`)
           stripeStatus = 'free_grant'
+        } else if (provider === 'vipps') {
+          const token = await vippsCallerToken(env, actor)
+          if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for Vipps test buy.')
+          const tbRes = await fetch(`${VIPPS_API}/test-buy`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Token': token },
+            body: JSON.stringify({
+              worldId: access.world,
+              sku: product.sku,
+              email: buyerEmail,
+              amountMinor: price.amount_minor,
+              currency: String(price.currency || 'NOK').toUpperCase(),
+              name: product.name,
+              ...(args.phoneNumber ? { phoneNumber: String(args.phoneNumber).trim() } : {}),
+            }),
+          })
+          const tbData = await tbRes.json().catch(() => ({}))
+          if (!tbRes.ok || !tbData?.ok) {
+            if (tbData?.needsAppApproval && tbData?.redirectUrl) {
+              return ok(
+                {
+                  success: false,
+                  needsAppApproval: true,
+                  provider: 'vipps',
+                  sku: product.sku,
+                  world: access.world,
+                  email: buyerEmail,
+                  mode: 'test',
+                  reference: tbData.reference || null,
+                  redirectUrl: tbData.redirectUrl,
+                  error: tbData.error || 'Approve once in the Vipps Test app first.',
+                },
+                [
+                  `Vipps test payment created (${tbData.reference || 'ref'}) for ${product.sku}, waiting for Vipps Test app approval:`,
+                  `Approve URL: ${tbData.redirectUrl}`,
+                  `Reason: ${tbData.error || 'Test user must approve at least one payment in the Vipps Test app before force-approve works.'}`,
+                ].join('\n'),
+              )
+            }
+            return err(gs.ERR.INTERNAL_ERROR, tbData?.error || `Vipps test purchase failed (HTTP ${tbRes.status})`)
+          }
+          vippsReference = tbData.reference || null
+          vippsRedirectUrl = tbData.redirectUrl || null
+          paymentIntentId = vippsReference
+          stripeStatus = tbData.state || 'CAPTURED'
         } else {
           const token = await vippsCallerToken(env, actor)
           if (!token) return err(gs.ERR.UNAUTHENTICATED, 'Could not resolve caller token for Stripe test buy.')
@@ -12479,15 +12529,19 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 
       const productPageUrl = `${access.origin}/p/${encodeURIComponent(product.sku)}`
       const minSideUrl = `https://minside.${access.world}/`
+      const providerLabel = provider === 'vipps' ? 'Vipps' : 'Stripe'
       return ok(
         {
           success: true,
+          provider,
           sku: product.sku,
           world: access.world,
           email: buyerEmail,
           mode: 'test',
           alreadyGranted,
           paymentIntentId,
+          ...(vippsReference ? { vippsReference } : {}),
+          ...(vippsRedirectUrl ? { vippsRedirectUrl } : {}),
           stripeStatus,
           hasPdf,
           pdfVerified,
@@ -12499,8 +12553,8 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         },
         [
           alreadyGranted
-            ? `${buyerEmail} already owns ${product.sku} (${product.name}) — skipped duplicate Stripe test charge.`
-            : `Completed Stripe test purchase (${paymentIntentId || stripeStatus}) for ${product.sku} (${product.name}) on ${buyerEmail}.`,
+            ? `${buyerEmail} already owns ${product.sku} (${product.name}) — skipped duplicate ${providerLabel} test charge.`
+            : `Completed ${providerLabel} test purchase (${paymentIntentId || stripeStatus}) for ${product.sku} (${product.name}) on ${buyerEmail}.`,
           pdfVerified
             ? `PDF verified: HTTP ${pdfStatus}, ${pdfBytes} bytes.`
             : `PDF NOT verified (hasPdf=${hasPdf}, HTTP ${pdfStatus ?? 'n/a'}).`,
