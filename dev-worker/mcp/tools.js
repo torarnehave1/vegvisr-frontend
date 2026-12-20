@@ -11680,13 +11680,14 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Create or update a product in a World commerce database',
       description:
-        'Create a new SKU or update an existing product (name, family, graph_id, status, isbn, stripe_product_id, legacy_ids, optional prices) in the World commerce D1 database. World owner or system owner only. Requires graph:write.',
+        'Create a new SKU or update an existing product (name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, legacy_ids, optional prices) in the World commerce D1 database. When creating a new SKU without explicit sales_graph_id or graph_id, automatically creates BOTH a public Sales Page graph (sales_graph_id) and a buyer Delivery graph (graph_id) in that World, links them to the product, and returns both editor/viewer URLs. World owner or system owner only. Requires graph:write.',
       inputSchema: {
-        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
+        sku: z.string().min(1).max(64).describe('Product SKU, e.g. "VEG-TES-0001".'),
         name: z.string().min(1).max(200).optional().describe('Product display name (required when creating a new SKU).'),
         family: z.string().max(120).nullable().optional().describe('Product family name.'),
-        graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr paid deliverable graph ID (unlocked on Min side).'),
-        sales_graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr public sales presentation graph ID (images + description shown in webstore).'),
+        graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr paid deliverable graph ID (auto-created on new SKU if omitted).'),
+        sales_graph_id: z.string().max(120).nullable().optional().describe('Linked Vegvisr public sales presentation graph ID (auto-created on new SKU if omitted).'),
+        auto_create_graphs: z.boolean().optional().describe('Default true on new SKUs: auto-creates missing Sales Page and Delivery graphs in the World.'),
         recommended_skus: z.union([z.array(z.string()), z.string()]).nullable().optional().describe('Recommended cross-sell SKUs (array or comma-separated string, e.g. ["SOD-OPP-0002","SOD-OPP-0003"]).'),
         status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
         isbn: z.string().max(64).nullable().optional().describe('Optional ISBN.'),
@@ -11715,11 +11716,70 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
 
       const existing = await commerceFetch(access, `/admin/products/${encodeURIComponent(args.sku)}`)
       let r
+      const createdGraphs = { sales: null, delivery: null }
       if (existing.status === 404) {
         if (!args.name) return err(gs.ERR.INVALID_INPUT, `SKU ${args.sku} does not exist yet — provide "name" to create it.`)
+        const payload = { ...args }
+        const skuUpper = String(args.sku).trim().toUpperCase()
+        const skuParts = skuUpper.split('-')
+        const skuType = skuParts.length >= 2 ? skuParts[1] : 'PRD'
+        const worldTag = access.world.split('.')[0].toUpperCase().replace(/[^A-Z0-9]/g, '')
+        const shouldAutoCreate = args.auto_create_graphs !== false
+
+        if (shouldAutoCreate && !payload.sales_graph_id) {
+          const sRes = await gs.createGraph(env, {
+            title: `${skuUpper} – ${args.name} (Sales Page)`,
+            description: `Public sales page for ${args.name} (${skuUpper}) on ${access.world}.`,
+            metaArea: `#${worldTag} #${skuType} #SALES #PRODUCT`,
+            world: access.world,
+            nodes: [
+              {
+                id: 'sales',
+                label: args.name,
+                type: 'fulltext',
+                info: `## ${args.name}\n\nPublic sales presentation for **${skuUpper}**.\n\nEdit this node in Vegvisr Editor to add your product description, cover image (from a Photos album), and highlights.`,
+              },
+            ],
+            actor,
+          })
+          if (sRes.ok && sRes.graphId) {
+            payload.sales_graph_id = sRes.graphId
+            createdGraphs.sales = {
+              graphId: sRes.graphId,
+              editorUrl: `https://editor.${access.world}/?graphId=${sRes.graphId}`,
+              viewerUrl: `https://editor.${access.world}/view?graphId=${sRes.graphId}`,
+            }
+          }
+        }
+        if (shouldAutoCreate && !payload.graph_id) {
+          const dRes = await gs.createGraph(env, {
+            title: `${skuUpper} – ${args.name} (Delivery)`,
+            description: `Buyer deliverable content for ${args.name} (${skuUpper}) on ${access.world} (unlocked on My Page after purchase).`,
+            metaArea: `#${worldTag} #${skuType} #DELIVERY #PRODUCT`,
+            world: access.world,
+            nodes: [
+              {
+                id: 'delivery',
+                label: `${args.name} – Buyer Content`,
+                type: 'fulltext',
+                info: `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nEdit this node in Vegvisr Editor to add your deliverable content, course materials, or a Photos album \`.pdf\` download link (automatically delivered as a signed 24-hour download on My Page).`,
+              },
+            ],
+            actor,
+          })
+          if (dRes.ok && dRes.graphId) {
+            payload.graph_id = dRes.graphId
+            createdGraphs.delivery = {
+              graphId: dRes.graphId,
+              editorUrl: `https://editor.${access.world}/?graphId=${dRes.graphId}`,
+              viewerUrl: `https://editor.${access.world}/view?graphId=${dRes.graphId}`,
+            }
+          }
+        }
+
         r = await commerceFetch(access, '/admin/products', {
           method: 'POST',
-          body: JSON.stringify(args),
+          body: JSON.stringify(payload),
         })
       } else if (existing.ok) {
         const patch = {}
@@ -11749,7 +11809,13 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       }
       if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
       const p = r.data.product
-      return ok({ success: true, product: p }, `Saved ${p.sku} (${p.name}) [${p.status}] with ${(p.prices || []).length} price(s).`)
+      const summaryLines = [`Saved ${p.sku} (${p.name}) [${p.status}] with ${(p.prices || []).length} price(s).`]
+      if (createdGraphs.sales) summaryLines.push(`- Auto-created Sales Page graph: ${createdGraphs.sales.graphId} (${createdGraphs.sales.editorUrl})`)
+      if (createdGraphs.delivery) summaryLines.push(`- Auto-created Delivery graph: ${createdGraphs.delivery.graphId} (${createdGraphs.delivery.editorUrl})`)
+      return ok(
+        { success: true, product: p, ...(createdGraphs.sales || createdGraphs.delivery ? { createdGraphs } : {}) },
+        summaryLines.join('\n')
+      )
     },
   )
 
