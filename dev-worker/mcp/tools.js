@@ -11797,7 +11797,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
                 id: 'delivery',
                 label: `${args.name} – Buyer Content`,
                 type: 'fulltext',
-                info: `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nEdit this node in Vegvisr Editor to add your deliverable content, course materials, or a Photos album \`.pdf\` download link (automatically delivered as a signed 24-hour download on My Page).`,
+                info: `## ${args.name} (${skuUpper})\n\nThank you for your purchase!\n\nEdit this node in Vegvisr Editor to add your deliverable content, course materials, or a Photos album \`.pdf\` download link (available to download anytime on My Page).`,
               },
             ],
             actor,
