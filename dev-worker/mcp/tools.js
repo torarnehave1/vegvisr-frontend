@@ -10620,7 +10620,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Run commerce preflight check for a World',
       description:
-        'Check whether a World (e.g. "torarnehave.no" or "sodesign.no") is ready for a commerce store: verifies world founder record, apex/editor/branding.json, commerce.<domain>/health, minside.<domain>, world_commerce_stores registration, and Stripe/Vipps payment connections. Returns structured checks, missing items, and exact next steps. Requires graph:read.',
+        'Check whether a World (e.g. "torarnehave.no" or "sodesign.no") is ready for a commerce store: verifies world founder record, apex/editor/branding.json, commerce.<domain>/health, minside.<domain>, world_commerce_stores registration, and Stripe/Vipps payment connections. Returns structured checks, missing items, and exact next steps. Requires the graph:read scope.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain to check, e.g. "torarnehave.no".'),
       },
@@ -10763,7 +10763,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Register a World commerce store',
       description:
-        'Register or update a World commerce worker origin (e.g. https://commerce.torarnehave.no) in the shared world_commerce_stores registry so all world_products_* MCP tools and Vipps/Stripe checkout & fulfillment work automatically for that World. World owner or Superadmin only. Requires graph:write.',
+        'Register or update a World commerce worker origin (e.g. https://commerce.torarnehave.no) in the shared world_commerce_stores registry so all world_products_* MCP tools and Vipps/Stripe checkout & fulfillment work automatically for that World. World owner or Superadmin only. Requires the graph:write scope.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
         commerceOrigin: z.string().min(8).max(200).describe('Base HTTPS URL of the commerce worker, e.g. "https://commerce.torarnehave.no".'),
@@ -10853,7 +10853,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'List registered World commerce stores',
       description:
-        'List all Worlds with a configured commerce storefront (built-in and dynamically registered in world_commerce_stores). Requires graph:read.',
+        'List all Worlds with a configured commerce storefront (built-in and dynamically registered in world_commerce_stores). Requires the graph:read scope.',
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -10908,7 +10908,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'List SKU types defined for a World commerce store',
       description:
-        'List all SKU type definitions (code, label, description, active) configured for a World commerce store (e.g. torarnehave.no). Requires graph:read.',
+        'List all SKU type definitions (code, label, description, active) configured for a World commerce store (e.g. torarnehave.no). Requires the graph:read scope.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
       },
@@ -10937,7 +10937,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Define or update a SKU type for a World commerce store',
       description:
-        'Create or update a SKU type code (2-5 uppercase letters, e.g. PRD, KUR, PROG, COACH, BOOK, MED) with its display label and description in a World commerce store. World owner or Superadmin only. Requires graph:write.',
+        'Create or update a SKU type code (2-5 uppercase letters, e.g. PRD, KUR, PROG, COACH, BOOK, MED) with its display label and description in a World commerce store. World owner or Superadmin only. Requires the graph:write scope.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
         code: z.string().min(2).max(5).describe('2-5 uppercase letter SKU type code, e.g. "PRD", "COACH", "PROG".'),
@@ -10979,7 +10979,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Generate or rotate a World COMMERCE_SERVICE_KEY',
       description:
-        'Generate a new 256-bit per-World COMMERCE_SERVICE_KEY, push it directly to that World commerce Worker on Cloudflare, store it encrypted in world_commerce_stores (used automatically by MCP tools and vipps-worker), and verify it live. Safe to run anytime if a key is forgotten or needs rotation. World owner or Superadmin only. Requires graph:write.',
+        'Generate a new 256-bit per-World COMMERCE_SERVICE_KEY, push it directly to that World commerce Worker on Cloudflare, store it encrypted in world_commerce_stores (used automatically by MCP tools and vipps-worker), and verify it live. Safe to run anytime if a key is forgotten or needs rotation. World owner or Superadmin only. Requires the graph:write scope.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
         workerName: z.string().max(120).optional().describe('Optional Cloudflare Worker name override (defaults to stored worker_name).'),
@@ -11221,7 +11221,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Set up a complete blank commerce store for a World in one step',
       description:
-        'End-to-end one-call store setup for any World (e.g. "torarnehave.no"): reads branding.json, ensures commerce.<world> is registered, auto-generates & pushes COMMERCE_SERVICE_KEY if missing, creates the minside.<world> subdomain + blank branded My Page graph + publishes it live with vegvisr-auth, optionally defines initial SKU types, and reports exact status including Stripe/Vipps Connections. Use this whenever a user asks to set up a store for a World. Requires graph:write and graph:publish.',
+        'End-to-end one-call store setup for any World (e.g. "torarnehave.no"): reads branding.json, ensures commerce.<world> is registered, auto-generates & pushes COMMERCE_SERVICE_KEY if missing, creates the minside.<world> subdomain + blank branded My Page graph + publishes it live with vegvisr-auth, optionally defines initial SKU types, and reports exact status including Stripe/Vipps Connections. Use this whenever a user asks to set up a store for a World. Requires the graph:write and graph:publish scopes.',
       inputSchema: {
         world: z.string().min(3).max(120).describe('World domain, e.g. "torarnehave.no".'),
         skuPrefix: z.string().min(2).max(6).optional().describe('Optional 2-6 uppercase letter SKU prefix (e.g. "TAH").'),
@@ -11628,7 +11628,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Upgrade World commerce Worker(s) to the latest bundle',
       description:
-        'Push the latest bundled world-commerce-worker code and additive D1 schema to one World (e.g. "vegr.ai") or "all" registered standard World commerce stores in world_commerce_stores, while preserving each World\'s D1 bindings, branding vars, and encrypted COMMERCE_SERVICE_KEY. Skips custom specialized workers like sodesign.no when world="all". World owner or Superadmin only ("all" requires Superadmin). Requires graph:write.',
+        'Push the latest bundled world-commerce-worker code and additive D1 schema to one World (e.g. "vegr.ai") or "all" registered standard World commerce stores in world_commerce_stores, while preserving each World\'s D1 bindings, branding vars, and encrypted COMMERCE_SERVICE_KEY. Skips custom specialized workers like sodesign.no when world="all". World owner or Superadmin only ("all" requires Superadmin). Requires the graph:write scope.',
       inputSchema: {
         world: z
           .string()
@@ -11798,7 +11798,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'List products in a World commerce database',
       description:
-        'List products, prices, status, graph links, Stripe IDs, and purchase counts from a World commerce D1 database (e.g. world-commerce-sodesign). World owner or system owner only. Requires graph:read.',
+        'List products, prices, status, graph links, Stripe IDs, and purchase counts from a World commerce D1 database (e.g. world-commerce-sodesign). World owner or system owner only. Requires the graph:read scope.',
       inputSchema: {
         world: z.string().max(120).optional().describe('World domain, e.g. "sodesign.no" (default).'),
         type: z.enum(['MED', 'KUR', 'OPP', 'HEF', 'SAM', 'GRA']).optional().describe('Filter by SKU product type.'),
@@ -11840,7 +11840,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'world_products_get',
     {
       title: 'Get a single product from a World commerce database',
-      description: 'Fetch full details for one SKU including prices, purchase count, and active grants. World owner or system owner only. Requires graph:read.',
+      description: 'Fetch full details for one SKU including prices, purchase count, and active grants. World owner or system owner only. Requires the graph:read scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
@@ -11871,7 +11871,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Create or update a product in a World commerce database',
       description:
-        'Create a new SKU or update an existing product (name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, legacy_ids, optional prices) in the World commerce D1 database. When creating a new SKU without explicit sales_graph_id or graph_id, automatically creates BOTH a public Sales Page graph (sales_graph_id) and a buyer Delivery graph (graph_id) in that World, links them to the product, and returns both editor/viewer URLs. World owner or system owner only. Requires graph:write.',
+        'Create a new SKU or update an existing product (name, family, graph_id, sales_graph_id, status, isbn, stripe_product_id, legacy_ids, optional prices) in the World commerce D1 database. When creating a new SKU without explicit sales_graph_id or graph_id, automatically creates BOTH a public Sales Page graph (sales_graph_id) and a buyer Delivery graph (graph_id) in that World, links them to the product, and returns both editor/viewer URLs. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "VEG-TES-0001".'),
         name: z.string().min(1).max(200).optional().describe('Product display name (required when creating a new SKU).'),
@@ -12029,7 +12029,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'world_product_price_set',
     {
       title: 'Set or deactivate a product price',
-      description: 'Create/update a price row for a SKU, or set deactivate=true to soft-deactivate it (active=0). World owner or system owner only. Requires graph:write.',
+      description: 'Create/update a price row for a SKU, or set deactivate=true to soft-deactivate it (active=0). World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
         label: z.string().min(1).max(80).describe('Price label, e.g. "Standard" or "Kampanje".'),
@@ -12073,7 +12073,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'world_products_archive',
     {
       title: 'Archive a product (set status=ended)',
-      description: 'Mark a SKU as ended (status="ended"). SKUs are never hard-deleted or reused. World owner or system owner only. Requires graph:write.',
+      description: 'Mark a SKU as ended (status="ended"). SKUs are never hard-deleted or reused. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU to archive.'),
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
@@ -12098,7 +12098,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'world_orders_list',
     {
       title: 'List live orders in a World commerce database',
-      description: 'List orders from the World commerce D1 database (filter by email, sku, status). World owner or system owner only. Requires graph:read.',
+      description: 'List orders from the World commerce D1 database (filter by email, sku, status). World owner or system owner only. Requires the graph:read scope.',
       inputSchema: {
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
         email: z.string().max(200).optional().describe('Filter by customer email.'),
@@ -12132,7 +12132,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     'world_purchases_search',
     {
       title: 'Search customer purchases in a World commerce database',
-      description: 'Search historical and live purchases by customer email, SKU, or source (kajabi_stripe, edpay, stripe, vipps, etc.). World owner or system owner only. Requires graph:read.',
+      description: 'Search historical and live purchases by customer email, SKU, or source (kajabi_stripe, edpay, stripe, vipps, etc.). World owner or system owner only. Requires the graph:read scope.',
       inputSchema: {
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
         email: z.string().max(200).optional().describe('Filter by customer email.'),
@@ -12167,7 +12167,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'List, create, or revoke customer product grants in a World',
       description:
-        'Manage customer access grants in the World commerce D1 database (action: "list", "create", or "revoke"). Grants by SKU automatically unlock the product graph on Min side. World owner or system owner only.',
+        'Manage customer access grants in the World commerce D1 database (action: "list", "create", or "revoke"). Grants by SKU automatically unlock the product graph on Min side. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         action: z.enum(['list', 'create', 'revoke']).describe('Operation to perform.'),
         world: z.string().max(120).optional().describe('World domain, default "sodesign.no".'),
@@ -12219,7 +12219,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Sync a World product SKU to Stripe and write Stripe IDs back to D1',
       description:
-        'Reads a SKU and its active price from the World commerce D1 database, creates the Stripe Product + Price with metadata[sku] in the World\'s connected Stripe account, and saves stripe_product_id and stripe_price_id back to D1. World owner or system owner only. Requires graph:write.',
+        'Reads a SKU and its active price from the World commerce D1 database, creates the Stripe Product + Price with metadata[sku] in the World\'s connected Stripe account, and saves stripe_product_id and stripe_price_id back to D1. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0001".'),
         priceLabel: z.string().max(80).optional().describe('Specific price label to sync (defaults to first active price).'),
@@ -12305,7 +12305,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
     {
       title: 'Run a Stripe test-mode purchase for a test account and verify PDF delivery',
       description:
-        'Runs an idempotent Stripe test-mode purchase (pm_card_visa, sk_test_ only) for a SKU on a test buyer account (default slowyou.net@gmail.com), grants access via commerce fulfillment, and verifies that the product page / Min side delivers a downloadable PDF. If the buyer already has an active grant for the SKU, skips charging again unless forceNewCharge=true. World owner or system owner only. Requires graph:write.',
+        'Runs an idempotent Stripe test-mode purchase (pm_card_visa, sk_test_ only) for a SKU on a test buyer account (default slowyou.net@gmail.com), grants access via commerce fulfillment, and verifies that the product page / Min side delivers a downloadable PDF. If the buyer already has an active grant for the SKU, skips charging again unless forceNewCharge=true. World owner or system owner only. Requires the graph:write scope.',
       inputSchema: {
         sku: z.string().min(1).max(64).describe('Product SKU, e.g. "SOD-OPP-0013".'),
         email: z.string().email().max(200).optional().describe('Test buyer email, default "slowyou.net@gmail.com".'),
