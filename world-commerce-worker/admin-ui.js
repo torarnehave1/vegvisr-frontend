@@ -123,13 +123,30 @@ export function renderAdminHtml(cfg) {
   </section>
 
   <section id="tab-grants" class="hidden">
+    <div class="card" style="padding:14px;margin-bottom:14px">
+      <strong style="display:block;margin-bottom:8px">Grant manual access (unlocks product on My Page)</strong>
+      <div class="toolbar" style="margin:0">
+        <input id="ng-email" type="email" placeholder="customer@email.com" style="min-width:210px">
+        <input id="ng-sku" type="text" placeholder="SKU (e.g. ${skuPrefix}-PRD-0001)" class="mono" style="width:190px">
+        <select id="ng-kind">
+          <option value="product">product</option>
+          <option value="membership">membership</option>
+          <option value="graph">graph</option>
+        </select>
+        <button id="btn-create-grant" class="btn primary" type="button">Grant Access</button>
+      </div>
+    </div>
     <div class="toolbar">
-      <input id="g-email" type="search" placeholder="Filter by email…" style="min-width:220px">
-      <button id="btn-load-grants" class="btn primary" type="button">Load Grants</button>
+      <input id="g-email" type="search" placeholder="Filter by email…" style="min-width:200px">
+      <input id="g-sku" type="search" placeholder="Filter by SKU…" class="mono" style="width:170px">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:13.5px;color:var(--ink)">
+        <input id="g-active-only" type="checkbox" checked> Active only
+      </label>
+      <button id="btn-load-grants" class="btn" type="button">Load Grants</button>
     </div>
     <div class="card"><div class="table-wrap"><table>
-      <thead><tr><th>Email</th><th>Product</th><th>Kind</th><th>Source</th><th>Start</th><th>Status</th></tr></thead>
-      <tbody id="grants-tbody"><tr><td colspan="6" class="muted">Click Load Grants…</td></tr></tbody>
+      <thead><tr><th>Email</th><th>Product (SKU/Graph)</th><th>Kind</th><th>Source</th><th>Start</th><th>Status</th><th></th></tr></thead>
+      <tbody id="grants-tbody"><tr><td colspan="7" class="muted">Click Load Grants…</td></tr></tbody>
     </table></div></div>
   </section>
 
@@ -275,12 +292,54 @@ export function renderAdminHtml(cfg) {
   async function loadGrants() {
     try {
       var email = document.getElementById('g-email').value.trim();
-      var data = await api('/admin/grants?active_only=1' + (email ? '&email=' + encodeURIComponent(email) : ''));
-      document.getElementById('grants-tbody').innerHTML = (data.grants || []).length
+      var sku = document.getElementById('g-sku').value.trim();
+      var activeOnly = document.getElementById('g-active-only').checked;
+      var qs = [];
+      if (activeOnly) qs.push('active_only=1');
+      if (email) qs.push('email=' + encodeURIComponent(email));
+      if (sku) qs.push('sku=' + encodeURIComponent(sku));
+      var data = await api('/admin/grants' + (qs.length ? '?' + qs.join('&') : ''));
+      var tb = document.getElementById('grants-tbody');
+      tb.innerHTML = (data.grants || []).length
         ? data.grants.map(function (g) {
-            return '<tr><td>' + esc(g.email) + '</td><td class="mono">' + esc(g.product_ref) + '</td><td>' + esc(g.kind) + '</td><td>' + esc(g.source) + '</td><td class="mono">' + esc((g.starts_at || '').slice(0, 10)) + '</td><td><span class="pill active">active</span></td></tr>';
+            var isRevoked = Boolean(g.revoked_at);
+            var statusPill = isRevoked
+              ? '<span class="pill ended">revoked</span>'
+              : '<span class="pill active">active</span>';
+            var actBtn = isRevoked
+              ? ''
+              : '<button class="btn sm danger" data-revoke-grant="' + esc(g.id) + '" type="button">Revoke</button>';
+            return '<tr><td>' + esc(g.email) + '</td><td class="mono">' + esc(g.product_ref) + '</td><td>' + esc(g.kind) + '</td><td>' + esc(g.source) + '</td><td class="mono">' + esc((g.starts_at || '').slice(0, 10)) + '</td><td>' + statusPill + '</td><td>' + actBtn + '</td></tr>';
           }).join('')
-        : '<tr><td colspan="6" class="muted">No grants yet.</td></tr>';
+        : '<tr><td colspan="7" class="muted">No grants found.</td></tr>';
+      tb.querySelectorAll('[data-revoke-grant]').forEach(function (b) {
+        b.addEventListener('click', async function () {
+          var id = b.getAttribute('data-revoke-grant');
+          if (!confirm('Revoke this access grant?')) return;
+          try {
+            await api('/admin/grants/' + encodeURIComponent(id) + '/revoke', { method: 'POST', body: '{}' });
+            showBanner('Grant revoked', 'ok');
+            loadGrants();
+          } catch (e) { showBanner(e.message, 'err'); }
+        });
+      });
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
+  async function createGrant() {
+    var email = document.getElementById('ng-email').value.trim();
+    var productRef = document.getElementById('ng-sku').value.trim();
+    var kind = document.getElementById('ng-kind').value || 'product';
+    if (!email || !productRef) { showBanner('Email and SKU are required', 'err'); return; }
+    try {
+      await api('/admin/grants', {
+        method: 'POST',
+        body: JSON.stringify({ email: email, product_ref: productRef, kind: kind, source: 'manual' })
+      });
+      document.getElementById('ng-email').value = '';
+      document.getElementById('ng-sku').value = '';
+      showBanner('Granted ' + productRef + ' to ' + email, 'ok');
+      loadGrants();
     } catch (e) { showBanner(e.message, 'err'); }
   }
 
@@ -315,6 +374,8 @@ export function renderAdminHtml(cfg) {
   document.getElementById('btn-save-st').addEventListener('click', saveSkuType);
   document.getElementById('btn-load-orders').addEventListener('click', loadOrders);
   document.getElementById('btn-load-grants').addEventListener('click', loadGrants);
+  document.getElementById('btn-create-grant').addEventListener('click', createGrant);
+  document.getElementById('g-active-only').addEventListener('change', loadGrants);
   document.getElementById('btn-load-mem').addEventListener('click', loadMemberships);
 
   function boot() {
