@@ -670,6 +670,9 @@ ${faviconTag}
             '<div>' +
               '<div class="card-top"><span class="type-tag">' + esc(state.typeLabels[p.type] || p.type) + '</span><span class="sku">' + esc(p.sku) + '</span></div>' +
               '<h2><a href="/p/' + encodeURIComponent(p.sku) + '" style="color:var(--ink)">' + esc(p.name) + '</a></h2>' +
+              (p.course_count > 0
+                ? '<div style="margin:6px 0 2px;font-size:12.5px;font-weight:700;color:var(--accent)">' + p.course_count + (p.course_count === 1 ? ' course' : ' courses') + (p.total_lessons > 0 ? ' · ' + p.total_lessons + ' steps' : '') + '</div>'
+                : '') +
               (p.excerpt ? '<p class="excerpt">' + esc(p.excerpt) + '</p>' : (p.family ? '<p class="excerpt">' + esc(p.family) + '</p>' : '')) +
             '</div>' +
             '<div class="card-foot">' +
@@ -718,6 +721,7 @@ ${faviconTag}
       var prices = p.prices || [];
       var images = p.images || (p.cover_image ? [p.cover_image] : []);
       var sections = p.sections || [];
+      var courses = Array.isArray(p.courses) ? p.courses : [];
       var recommended = p.recommended || [];
       var selectedIdx = 0;
       var activeImgIdx = 0;
@@ -810,6 +814,33 @@ ${faviconTag}
             : '') +
         '</div>';
 
+        var programCoursesSection = courses.length
+          ? '<section id="program-courses-box" style="margin-top:28px;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px 24px">' +
+              '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">' +
+                '<h2 style="font-size:22px;margin:0">Included courses in this program</h2>' +
+                '<span class="sku" style="font-size:13px">' + courses.length + (courses.length === 1 ? ' course' : ' courses') +
+                  (function () {
+                    var tot = courses.reduce(function (s, c) { return s + (Number(c.lessons) || 0); }, 0);
+                    return tot > 0 ? ' · ' + tot + ' steps total' : '';
+                  })() +
+                '</span>' +
+              '</div>' +
+              '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px">' +
+                courses.map(function (c, cIdx) {
+                  return '<article style="background:var(--surface-soft);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:6px">' +
+                    '<div class="card-top"><span class="type-tag">Course ' + (cIdx + 1) + (c.section ? ' · ' + esc(c.section) : '') + '</span><span class="sku">' + esc(c.sku) + '</span></div>' +
+                    '<h3 style="margin:2px 0;font-size:17px"><a href="/p/' + encodeURIComponent(c.sku) + '" style="color:var(--ink)">' + esc(c.name) + '</a></h3>' +
+                    (c.excerpt ? '<p class="excerpt" style="margin:0">' + esc(c.excerpt) + '</p>' : '') +
+                    '<div style="margin-top:auto;padding-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:var(--muted)">' +
+                      '<span>' + (c.lessons > 0 ? c.lessons + ' steps' : 'Course') + (c.level ? ' · ' + esc(c.level) : '') + '</span>' +
+                      '<a href="/p/' + encodeURIComponent(c.sku) + '" style="font-weight:700">Details →</a>' +
+                    '</div>' +
+                  '</article>';
+                }).join('') +
+              '</div>' +
+            '</section>'
+          : '';
+
         var recSection = recommended.length
           ? '<section style="margin-top:34px">' +
               '<h2 style="font-size:22px;margin:0 0 14px">Recommended products</h2>' +
@@ -838,7 +869,7 @@ ${faviconTag}
             '</section>'
           : '';
 
-        root.innerHTML = '<div class="detail-layout">' + mediaCol + infoCol + '</div>' + recSection;
+        root.innerHTML = '<div class="detail-layout">' + mediaCol + infoCol + '</div>' + programCoursesSection + recSection;
 
         root.querySelectorAll('[data-add-rec]').forEach(function (rb) {
           rb.addEventListener('click', function () {

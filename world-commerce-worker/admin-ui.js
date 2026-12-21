@@ -315,6 +315,25 @@ ${faviconTag}
       <textarea id="m-embed" rows="2" readonly class="mono" style="background:#f8fafc"></textarea>
     </div>
 
+    <div id="program-courses-section" class="hidden" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+      <strong style="display:block;margin-bottom:6px">Program Curriculum (Included Courses)</strong>
+      <p style="margin:0 0 10px;font-size:13px;color:var(--muted)">Buying or granting this Program automatically unlocks every course listed below in order.</p>
+      <div id="modal-program-courses-list"></div>
+      <div class="grid2" style="margin-top:10px">
+        <div class="field">
+          <label for="pc-add-sku">Add course (KUR)</label>
+          <select id="pc-add-sku"></select>
+        </div>
+        <div class="field">
+          <label for="pc-add-section">Section / Track (optional)</label>
+          <input id="pc-add-section" type="text" placeholder="e.g. Foundation, Testing">
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+        <button id="btn-add-prog-course" class="btn sm primary" type="button">+ Add Course to Program</button>
+      </div>
+    </div>
+
     <div id="prices-section" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
       <strong style="display:block;margin-bottom:8px">Prices (product_prices)</strong>
       <div id="modal-prices-list"></div>
@@ -556,8 +575,119 @@ ${faviconTag}
     syncEditorLinks();
     document.getElementById('btn-archive-prod').classList.add('hidden');
     document.getElementById('btn-open-store').classList.add('hidden');
+    document.getElementById('program-courses-section').classList.add('hidden');
     document.getElementById('prices-section').classList.add('hidden');
     document.getElementById('prod-modal').classList.remove('hidden');
+  }
+
+  var modalProgramCourses = [];
+
+  function populateCourseDropdown() {
+    var sel = document.getElementById('pc-add-sku');
+    if (!sel) return;
+    var used = {};
+    modalProgramCourses.forEach(function (c) { used[c.sku] = true; });
+    var allProds = Array.isArray(state.products) ? state.products : [];
+    var candidates = allProds.filter(function (x) {
+      return x.sku !== state.editingSku && !used[x.sku] && (x.type === 'KUR' || x.type === 'PRD' || x.type === 'TES');
+    });
+    candidates.sort(function (a, b) {
+      if (a.type === 'KUR' && b.type !== 'KUR') return -1;
+      if (b.type === 'KUR' && a.type !== 'KUR') return 1;
+      return String(a.sku).localeCompare(String(b.sku));
+    });
+    sel.innerHTML = candidates.length
+      ? candidates.map(function (c) {
+          return '<option value="' + esc(c.sku) + '">' + esc(c.sku) + ' — ' + esc(c.name) + ' [' + esc(c.type) + ']</option>';
+        }).join('')
+      : '<option value="">No available courses to add</option>';
+  }
+
+  function renderModalProgramCourses(list) {
+    modalProgramCourses = Array.isArray(list) ? list : [];
+    var host = document.getElementById('modal-program-courses-list');
+    if (!host) return;
+    if (!modalProgramCourses.length) {
+      host.innerHTML = '<div style="font-size:13px;color:var(--muted);padding:6px 0">No courses linked to this Program yet.</div>';
+    } else {
+      host.innerHTML = modalProgramCourses.map(function (c, i) {
+        return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:#f8fafc">' +
+          '<div style="min-width:0">' +
+            '<span class="mono" style="font-weight:700;font-size:12.5px">' + esc(c.sku) + '</span> ' +
+            '<span>' + esc(c.name) + '</span>' +
+            (c.section ? ' <span class="badge">' + esc(c.section) + '</span>' : '') +
+            (c.lessons > 0 ? ' <span style="font-size:12px;color:var(--muted)">(' + c.lessons + ' steps)</span>' : '') +
+          '</div>' +
+          '<div style="display:flex;gap:4px;flex-shrink:0">' +
+            '<button class="btn sm" type="button" data-pc-up="' + i + '"' + (i === 0 ? ' disabled' : '') + '>↑</button>' +
+            '<button class="btn sm" type="button" data-pc-down="' + i + '"' + (i === modalProgramCourses.length - 1 ? ' disabled' : '') + '>↓</button>' +
+            '<button class="btn sm danger" type="button" data-pc-del="' + esc(c.sku) + '">×</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+      host.querySelectorAll('[data-pc-up]').forEach(function (b) {
+        b.addEventListener('click', function () { moveProgramCourse(Number(b.getAttribute('data-pc-up')), -1); });
+      });
+      host.querySelectorAll('[data-pc-down]').forEach(function (b) {
+        b.addEventListener('click', function () { moveProgramCourse(Number(b.getAttribute('data-pc-down')), 1); });
+      });
+      host.querySelectorAll('[data-pc-del]').forEach(function (b) {
+        b.addEventListener('click', function () { removeProgramCourse(b.getAttribute('data-pc-del')); });
+      });
+    }
+    populateCourseDropdown();
+  }
+
+  async function saveProgramCourseOrder(nextList) {
+    if (!state.editingSku) return;
+    try {
+      var payload = nextList.map(function (c, i) {
+        return { sku: c.sku, sort_order: (i + 1) * 10, section: c.section || undefined };
+      });
+      var res = await api('/admin/programs/' + encodeURIComponent(state.editingSku) + '/courses', {
+        method: 'PUT',
+        body: JSON.stringify({ courses: payload })
+      });
+      renderModalProgramCourses(res.courses || []);
+      showBanner('Updated courses for ' + state.editingSku, 'ok');
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
+  async function moveProgramCourse(idx, dir) {
+    var j = idx + dir;
+    if (j < 0 || j >= modalProgramCourses.length) return;
+    var next = modalProgramCourses.slice();
+    var tmp = next[idx];
+    next[idx] = next[j];
+    next[j] = tmp;
+    await saveProgramCourseOrder(next);
+  }
+
+  async function addProgramCourse() {
+    if (!state.editingSku) return;
+    var sku = document.getElementById('pc-add-sku').value;
+    var section = document.getElementById('pc-add-section').value.trim();
+    if (!sku) return;
+    try {
+      var res = await api('/admin/programs/' + encodeURIComponent(state.editingSku) + '/courses', {
+        method: 'POST',
+        body: JSON.stringify({ course_sku: sku, section: section || undefined })
+      });
+      document.getElementById('pc-add-section').value = '';
+      renderModalProgramCourses(res.courses || []);
+      showBanner('Added ' + sku + ' to ' + state.editingSku, 'ok');
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
+  async function removeProgramCourse(courseSku) {
+    if (!state.editingSku || !courseSku) return;
+    try {
+      var res = await api('/admin/programs/' + encodeURIComponent(state.editingSku) + '/courses/' + encodeURIComponent(courseSku), {
+        method: 'DELETE'
+      });
+      renderModalProgramCourses(res.courses || []);
+      showBanner('Removed ' + courseSku + ' from ' + state.editingSku, 'ok');
+    } catch (e) { showBanner(e.message, 'err'); }
   }
 
   async function openEditModal(sku) {
@@ -586,6 +716,18 @@ ${faviconTag}
       storeLink.classList.remove('hidden');
       document.getElementById('prices-section').classList.remove('hidden');
       renderModalPrices(p.prices || []);
+      var pcSec = document.getElementById('program-courses-section');
+      if (p.type === 'PRO') {
+        pcSec.classList.remove('hidden');
+        try {
+          var pcRes = await api('/admin/programs/' + encodeURIComponent(p.sku) + '/courses');
+          renderModalProgramCourses(pcRes.courses || []);
+        } catch (_) {
+          renderModalProgramCourses([]);
+        }
+      } else {
+        pcSec.classList.add('hidden');
+      }
       document.getElementById('prod-modal').classList.remove('hidden');
     } catch (e) { showBanner(e.message, 'err'); }
   }
@@ -874,6 +1016,7 @@ ${faviconTag}
   document.getElementById('btn-close-modal').addEventListener('click', function () { document.getElementById('prod-modal').classList.add('hidden'); });
   document.getElementById('prod-modal').addEventListener('click', function (e) { if (e.target === this) this.classList.add('hidden'); });
   document.getElementById('btn-save-prod').addEventListener('click', saveProduct);
+  document.getElementById('btn-add-prog-course').addEventListener('click', addProgramCourse);
   document.getElementById('btn-save-price').addEventListener('click', savePrice);
   document.getElementById('btn-sync-stripe').addEventListener('click', syncToStripe);
   document.getElementById('btn-archive-prod').addEventListener('click', archiveProduct);

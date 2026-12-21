@@ -62,8 +62,46 @@ async function ensureSkuTypesTable(db) {
   skuTypesTableEnsured = true;
 }
 
+let programCoursesTableEnsured = false;
+async function ensureProgramCoursesTable(db) {
+  if (programCoursesTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS program_courses (
+        program_sku TEXT NOT NULL,
+        course_sku TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        section TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (program_sku, course_sku)
+      )`
+    )
+    .run();
+  programCoursesTableEnsured = true;
+}
+
+let progressTableEnsured = false;
+async function ensureProgressTable(db) {
+  if (progressTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS progress (
+        email TEXT NOT NULL,
+        course_ref TEXT NOT NULL,
+        lesson_ref TEXT NOT NULL,
+        done_at TEXT NOT NULL,
+        PRIMARY KEY (email, course_ref, lesson_ref)
+      )`
+    )
+    .run();
+  progressTableEnsured = true;
+}
+
 export function resetSkuTypesTableCacheForTest() {
   skuTypesTableEnsured = false;
+  programCoursesTableEnsured = false;
+  progressTableEnsured = false;
 }
 
 async function listSkuTypes(db, activeOnly = false) {
@@ -465,16 +503,24 @@ async function handlePublicCatalog(url, env) {
       .all()
   ).results || [];
 
-  const [prices, salesMap] = await Promise.all([
+  const [prices, salesMap, progCoursesMap] = await Promise.all([
     loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
     loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id || r.graph_id)),
+    loadProgramCoursesMap(env, rows.filter((r) => r.type === 'PRO').map((r) => r.sku)),
   ]);
   const items = attachPrices(rows, prices).map(({ legacy_ids, ...pub }) => {
     const sc = (pub.sales_graph_id || pub.graph_id) ? salesMap.get(pub.sales_graph_id || pub.graph_id) : null;
+    const progCourses = progCoursesMap.get(pub.sku) || [];
     return {
       ...pub,
       cover_image: sc?.cover_image || null,
       excerpt: sc?.excerpt || null,
+      ...(pub.type === 'PRO' || progCourses.length
+        ? {
+            course_count: progCourses.length,
+            total_lessons: progCourses.reduce((sum, c) => sum + (Number(c.lessons) || 0), 0),
+          }
+        : {}),
     };
   });
 
@@ -565,8 +611,379 @@ async function handlePublicProduct(sku, env) {
   item.sections = sc?.sections || [];
   item.has_pdf = Boolean(sc?.has_pdf);
   item.recommended = recommended;
+  const progMap = await loadProgramCoursesMap(env, [row.sku]);
+  const includedCourses = progMap.get(row.sku) || [];
+  if (row.type === 'PRO' || includedCourses.length) {
+    item.courses = includedCourses;
+  }
 
   return jsonResponse({ success: true, product: item }, 200, { 'Cache-Control': 'public, max-age=60' });
+}
+
+// ---- Programs -> Courses mapping & public/customer/admin handlers --------------------------------
+
+async function loadCourseLessonCounts(graphsDb, graphIds) {
+  const map = new Map();
+  if (!graphsDb) return map;
+  const ids = [...new Set((graphIds || []).filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 80) {
+    const chunk = ids.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    try {
+      const res = await graphsDb
+        .prepare(`SELECT id, data FROM knowledge_graphs WHERE id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const row of res.results || []) {
+        const parsed = parseJsonSafe(row.data) || {};
+        const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+        const prodNode = nodes.find((n) => n && n.id === 'produkt');
+        const aboutNode = nodes.find((n) => n && n.id === 'om-kurset');
+        const lessonNodes = nodes.filter((n) => n && n.metadata && n.metadata.lesson && n.visible !== false);
+        const lessonCount = Number(prodNode?.metadata?.product?.lessons) || lessonNodes.length;
+        map.set(row.id, {
+          lessons: lessonCount,
+          level: prodNode?.metadata?.product?.level || aboutNode?.metadata?.about?.level || null,
+          tagline: aboutNode?.metadata?.about?.tagline || null,
+        });
+      }
+    } catch (_) {}
+  }
+  return map;
+}
+
+async function loadProgramCoursesMap(env, programSkus, opts = {}) {
+  await ensureProgramCoursesTable(env.DB);
+  const byProg = new Map();
+  const skus = [...new Set((programSkus || []).map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))];
+  if (!skus.length) return byProg;
+
+  const links = [];
+  for (let i = 0; i < skus.length; i += 80) {
+    const chunk = skus.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await env.DB.prepare(
+      `SELECT pc.program_sku, pc.course_sku, pc.sort_order, pc.section,
+              p.type, p.name, p.family, p.graph_id, p.sales_graph_id, p.status
+       FROM program_courses pc
+       JOIN products p ON p.sku = pc.course_sku
+       WHERE pc.program_sku IN (${placeholders})
+       ORDER BY pc.program_sku ASC, pc.sort_order ASC, pc.course_sku ASC`
+    )
+      .bind(...chunk)
+      .all();
+    for (const r of res.results || []) links.push(r);
+  }
+  if (!links.length) return byProg;
+
+  const courseSkus = [...new Set(links.map((l) => l.course_sku))];
+  const [prices, salesMap, lessonMeta] = await Promise.all([
+    loadPricesForSkus(env.DB, courseSkus, true),
+    loadSalesGraphsMap(env.GRAPHS_DB, links.map((l) => l.sales_graph_id || l.graph_id)),
+    loadCourseLessonCounts(env.GRAPHS_DB, links.map((l) => l.graph_id)),
+  ]);
+  const pricesBySku = new Map();
+  for (const pr of prices) {
+    if (!pricesBySku.has(pr.sku)) pricesBySku.set(pr.sku, []);
+    pricesBySku.get(pr.sku).push({
+      label: pr.label,
+      amount_minor: pr.amount_minor,
+      currency: pr.currency,
+      billing: pr.billing,
+      active: Boolean(pr.active),
+    });
+  }
+
+  const doneByGraph = opts.doneByGraph instanceof Map ? opts.doneByGraph : null;
+  for (const l of links) {
+    const sc = (l.sales_graph_id || l.graph_id) ? salesMap.get(l.sales_graph_id || l.graph_id) : null;
+    const lm = l.graph_id ? lessonMeta.get(l.graph_id) : null;
+    const entry = {
+      sku: l.course_sku,
+      type: l.type,
+      name: l.name,
+      family: l.family || null,
+      status: l.status,
+      graph_id: l.graph_id || null,
+      sales_graph_id: l.sales_graph_id || null,
+      sort_order: Number(l.sort_order) || 0,
+      section: l.section || null,
+      cover_image: sc?.cover_image || null,
+      excerpt: lm?.tagline || sc?.excerpt || null,
+      level: lm?.level || null,
+      lessons: lm?.lessons || 0,
+      prices: pricesBySku.get(l.course_sku) || [],
+    };
+    if (doneByGraph) {
+      entry.done = l.graph_id ? (doneByGraph.get(l.graph_id) || 0) : 0;
+    }
+    if (!byProg.has(l.program_sku)) byProg.set(l.program_sku, []);
+    byProg.get(l.program_sku).push(entry);
+  }
+  return byProg;
+}
+
+async function handlePublicListPrograms(env) {
+  await ensureProgramCoursesTable(env.DB);
+  const rows = (
+    await env.DB.prepare(
+      `SELECT DISTINCT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id, p.status, p.stripe_product_id, p.updated_at
+       FROM products p
+       LEFT JOIN program_courses pc ON pc.program_sku = p.sku
+       WHERE p.status = 'active' AND (p.type = 'PRO' OR pc.program_sku IS NOT NULL)
+       ORDER BY p.sku ASC`
+    ).all()
+  ).results || [];
+
+  const [prices, salesMap, progCoursesMap] = await Promise.all([
+    loadPricesForSkus(env.DB, rows.map((r) => r.sku), true),
+    loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id || r.graph_id)),
+    loadProgramCoursesMap(env, rows.map((r) => r.sku)),
+  ]);
+
+  const programs = attachPrices(rows, prices).map(({ legacy_ids, recommended_skus, ...pub }) => {
+    const sc = (pub.sales_graph_id || pub.graph_id) ? salesMap.get(pub.sales_graph_id || pub.graph_id) : null;
+    const courses = progCoursesMap.get(pub.sku) || [];
+    return {
+      ...pub,
+      cover_image: sc?.cover_image || null,
+      excerpt: sc?.excerpt || null,
+      course_count: courses.length,
+      total_lessons: courses.reduce((sum, c) => sum + (Number(c.lessons) || 0), 0),
+      courses,
+    };
+  });
+
+  return jsonResponse(
+    { success: true, world: getWorldConfig(env).domain, count: programs.length, programs },
+    200,
+    { 'Cache-Control': 'public, max-age=60' }
+  );
+}
+
+async function handlePublicGetProgram(skuRaw, env) {
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+  await ensureProgramCoursesTable(env.DB);
+
+  const row = await env.DB.prepare(
+    `SELECT sku, type, name, family, graph_id, sales_graph_id, status, stripe_product_id, updated_at
+     FROM products WHERE sku = ? AND status = 'active' LIMIT 1`
+  )
+    .bind(parsed.sku)
+    .first();
+  if (!row) return jsonResponse({ success: false, error: 'Program not found' }, 404);
+
+  const [prices, salesMap, progCoursesMap] = await Promise.all([
+    loadPricesForSkus(env.DB, [row.sku], true),
+    loadSalesGraphsMap(env.GRAPHS_DB, [row.sales_graph_id || row.graph_id]),
+    loadProgramCoursesMap(env, [row.sku]),
+  ]);
+  const [item] = attachPrices([row], prices);
+  delete item.legacy_ids;
+  delete item.recommended_skus;
+  const sc = (item.sales_graph_id || item.graph_id) ? salesMap.get(item.sales_graph_id || item.graph_id) : null;
+  const courses = progCoursesMap.get(row.sku) || [];
+  item.cover_image = sc?.cover_image || null;
+  item.excerpt = sc?.excerpt || null;
+  item.course_count = courses.length;
+  item.total_lessons = courses.reduce((sum, c) => sum + (Number(c.lessons) || 0), 0);
+  item.courses = courses;
+
+  return jsonResponse({ success: true, program: item }, 200, { 'Cache-Control': 'public, max-age=60' });
+}
+
+async function handleMyPrograms(request, url, env) {
+  const auth = await requireAuthenticatedUser(request, env, url);
+  if (!auth.ok) return jsonResponse({ success: false, error: auth.error }, auth.status);
+  await ensureProgramCoursesTable(env.DB);
+  await ensureProgressTable(env.DB);
+
+  const now = new Date().toISOString();
+  const rows = (
+    await env.DB.prepare(
+      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id,
+              MAX(g.starts_at) AS granted_at
+       FROM grants g
+       JOIN products p ON p.sku = g.product_ref
+       LEFT JOIN program_courses pc ON pc.program_sku = p.sku
+       WHERE LOWER(g.email) = ?
+         AND g.revoked_at IS NULL
+         AND g.starts_at <= ?
+         AND (g.ends_at IS NULL OR g.ends_at > ?)
+         AND (p.type = 'PRO' OR pc.program_sku IS NOT NULL)
+       GROUP BY p.sku
+       ORDER BY granted_at DESC, p.sku ASC`
+    )
+      .bind(auth.email, now, now)
+      .all()
+  ).results || [];
+
+  const progRows = (
+    await env.DB.prepare('SELECT course_ref, COUNT(*) AS n FROM progress WHERE LOWER(email) = ? GROUP BY course_ref')
+      .bind(auth.email)
+      .all()
+  ).results || [];
+  const doneByGraph = new Map(progRows.map((r) => [r.course_ref, Number(r.n) || 0]));
+
+  const [salesMap, progCoursesMap] = await Promise.all([
+    loadSalesGraphsMap(env.GRAPHS_DB, rows.map((r) => r.sales_graph_id || r.graph_id)),
+    loadProgramCoursesMap(env, rows.map((r) => r.sku), { doneByGraph }),
+  ]);
+
+  const programs = rows.map((r) => {
+    const sc = (r.sales_graph_id || r.graph_id) ? salesMap.get(r.sales_graph_id || r.graph_id) : null;
+    const courses = progCoursesMap.get(r.sku) || [];
+    const totalLessons = courses.reduce((sum, c) => sum + (Number(c.lessons) || 0), 0);
+    const doneLessons = courses.reduce((sum, c) => sum + Math.min(Number(c.lessons) || 0, Number(c.done) || 0), 0);
+    return {
+      sku: r.sku,
+      type: r.type,
+      name: r.name,
+      family: r.family || null,
+      graph_id: r.graph_id || null,
+      sales_graph_id: r.sales_graph_id || null,
+      granted_at: r.granted_at,
+      cover_image: sc?.cover_image || null,
+      excerpt: sc?.excerpt || null,
+      course_count: courses.length,
+      total_lessons: totalLessons,
+      done_lessons: doneLessons,
+      courses,
+    };
+  });
+
+  return jsonResponse({ success: true, email: auth.email, count: programs.length, programs });
+}
+
+async function handleAdminGetProgramCourses(skuRaw, env) {
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid Program SKU format' }, 400);
+  await ensureProgramCoursesTable(env.DB);
+  const prog = await env.DB.prepare('SELECT sku, type, name, status FROM products WHERE sku = ? LIMIT 1')
+    .bind(parsed.sku)
+    .first();
+  if (!prog) return jsonResponse({ success: false, error: `Program not found: ${parsed.sku}` }, 404);
+  const map = await loadProgramCoursesMap(env, [parsed.sku]);
+  const courses = map.get(parsed.sku) || [];
+  return jsonResponse({ success: true, program: prog, count: courses.length, courses });
+}
+
+async function handleAdminReplaceProgramCourses(skuRaw, request, env) {
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid Program SKU format' }, 400);
+  await ensureProgramCoursesTable(env.DB);
+  const prog = await env.DB.prepare('SELECT sku, type, name FROM products WHERE sku = ? LIMIT 1')
+    .bind(parsed.sku)
+    .first();
+  if (!prog) return jsonResponse({ success: false, error: `Program not found: ${parsed.sku}` }, 404);
+
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+  const rawList = Array.isArray(d.courses) ? d.courses : Array.isArray(d.course_skus) ? d.course_skus : null;
+  if (!rawList) {
+    return jsonResponse({ success: false, error: 'Provide courses (array of {sku, sort_order?, section?}) or course_skus (array of SKU strings)' }, 400);
+  }
+
+  const prefix = getWorldConfig(env).skuPrefix;
+  const seen = new Set();
+  const normalized = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    const rawSku = typeof entry === 'string' ? entry : (entry?.sku || entry?.course_sku);
+    const p = parseSku(rawSku, prefix);
+    if (!p) return jsonResponse({ success: false, error: `Invalid course SKU at index ${i}: ${rawSku}` }, 400);
+    if (p.sku === parsed.sku) return jsonResponse({ success: false, error: 'A program cannot contain itself' }, 400);
+    if (seen.has(p.sku)) continue;
+    seen.add(p.sku);
+    normalized.push({
+      course_sku: p.sku,
+      sort_order: typeof entry === 'object' && entry !== null && Number.isInteger(Number(entry.sort_order))
+        ? Number(entry.sort_order)
+        : (i + 1) * 10,
+      section: typeof entry === 'object' && entry !== null && entry.section ? String(entry.section).trim().slice(0, 120) : null,
+    });
+  }
+
+  if (normalized.length) {
+    const placeholders = normalized.map(() => '?').join(', ');
+    const foundRows = (
+      await env.DB.prepare(`SELECT sku FROM products WHERE sku IN (${placeholders})`)
+        .bind(...normalized.map((n) => n.course_sku))
+        .all()
+    ).results || [];
+    const foundSet = new Set(foundRows.map((r) => r.sku));
+    const missing = normalized.map((n) => n.course_sku).filter((s) => !foundSet.has(s));
+    if (missing.length) {
+      return jsonResponse({ success: false, error: `Unknown course SKU(s): ${missing.join(', ')}` }, 404);
+    }
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.prepare('DELETE FROM program_courses WHERE program_sku = ?').bind(parsed.sku).run();
+  for (const item of normalized) {
+    await env.DB.prepare(
+      `INSERT INTO program_courses (program_sku, course_sku, sort_order, section, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+      .bind(parsed.sku, item.course_sku, item.sort_order, item.section, now, now)
+      .run();
+  }
+
+  return handleAdminGetProgramCourses(parsed.sku, env);
+}
+
+async function handleAdminAddProgramCourse(skuRaw, request, env) {
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
+  if (!parsed) return jsonResponse({ success: false, error: 'Invalid Program SKU format' }, 400);
+  await ensureProgramCoursesTable(env.DB);
+  const prog = await env.DB.prepare('SELECT sku FROM products WHERE sku = ? LIMIT 1').bind(parsed.sku).first();
+  if (!prog) return jsonResponse({ success: false, error: `Program not found: ${parsed.sku}` }, 404);
+
+  const body = await readJson(request);
+  if (!body.ok) return jsonResponse({ success: false, error: body.error }, 400);
+  const d = body.data || {};
+  const courseParsed = parseSku(d.course_sku || d.sku, getWorldConfig(env).skuPrefix);
+  if (!courseParsed) return jsonResponse({ success: false, error: 'Valid course_sku is required' }, 400);
+  if (courseParsed.sku === parsed.sku) return jsonResponse({ success: false, error: 'A program cannot contain itself' }, 400);
+
+  const courseRow = await env.DB.prepare('SELECT sku FROM products WHERE sku = ? LIMIT 1').bind(courseParsed.sku).first();
+  if (!courseRow) return jsonResponse({ success: false, error: `Unknown course SKU: ${courseParsed.sku}` }, 404);
+
+  let sortOrder = Number.isInteger(Number(d.sort_order)) ? Number(d.sort_order) : null;
+  if (sortOrder === null) {
+    const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM program_courses WHERE program_sku = ?')
+      .bind(parsed.sku)
+      .first();
+    sortOrder = (Number(maxRow?.m) || 0) + 10;
+  }
+  const section = d.section ? String(d.section).trim().slice(0, 120) : null;
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO program_courses (program_sku, course_sku, sort_order, section, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(program_sku, course_sku) DO UPDATE SET
+       sort_order = excluded.sort_order,
+       section = COALESCE(excluded.section, program_courses.section),
+       updated_at = excluded.updated_at`
+  )
+    .bind(parsed.sku, courseParsed.sku, sortOrder, section, now, now)
+    .run();
+
+  return handleAdminGetProgramCourses(parsed.sku, env);
+}
+
+async function handleAdminRemoveProgramCourse(skuRaw, courseSkuRaw, env) {
+  const parsed = parseSku(skuRaw, getWorldConfig(env).skuPrefix);
+  const courseParsed = parseSku(courseSkuRaw, getWorldConfig(env).skuPrefix);
+  if (!parsed || !courseParsed) return jsonResponse({ success: false, error: 'Invalid SKU format' }, 400);
+  await ensureProgramCoursesTable(env.DB);
+  await env.DB.prepare('DELETE FROM program_courses WHERE program_sku = ? AND course_sku = ?')
+    .bind(parsed.sku, courseParsed.sku)
+    .run();
+  return handleAdminGetProgramCourses(parsed.sku, env);
 }
 
 // ---- Admin product & price CRUD ------------------------------------------------------------------
@@ -1570,17 +1987,35 @@ async function handleMyProductDetail(skuRaw, request, url, env) {
   const sku = String(skuRaw || '').trim().toUpperCase();
   if (!sku) return jsonResponse({ success: false, error: 'SKU required' }, 400);
 
-  const row = await env.DB.prepare(
+  await ensureProgramCoursesTable(env.DB);
+  const now = new Date().toISOString();
+  let row = await env.DB.prepare(
     `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id,
             MAX(g.starts_at) AS granted_at
      FROM grants g
      JOIN products p ON p.sku = g.product_ref
-     WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL AND UPPER(p.sku) = ?
+     WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL AND g.starts_at <= ? AND (g.ends_at IS NULL OR g.ends_at > ?) AND UPPER(p.sku) = ?
      GROUP BY p.sku
      LIMIT 1`
   )
-    .bind(auth.email, sku)
+    .bind(auth.email, now, now, sku)
     .first();
+
+  if (!row) {
+    // Also allow access if customer holds an active grant on a Program that includes this course SKU
+    row = await env.DB.prepare(
+      `SELECT p.sku, p.type, p.name, p.family, p.graph_id, p.sales_graph_id,
+              MAX(g.starts_at) AS granted_at
+       FROM grants g
+       JOIN program_courses pc ON pc.program_sku = g.product_ref
+       JOIN products p ON p.sku = pc.course_sku
+       WHERE LOWER(g.email) = ? AND g.revoked_at IS NULL AND g.starts_at <= ? AND (g.ends_at IS NULL OR g.ends_at > ?) AND UPPER(p.sku) = ?
+       GROUP BY p.sku
+       LIMIT 1`
+    )
+      .bind(auth.email, now, now, sku)
+      .first();
+  }
 
   if (!row) {
     return jsonResponse({ success: false, error: 'You do not have active access to this product.' }, 403);
@@ -1956,7 +2391,7 @@ async function handleInternalFulfill(request, env) {
     .run();
 
   // Idempotent grant insert
-  const kind = product.type === 'KUR' ? 'course' : product.type === 'MED' ? 'membership' : 'product';
+  const kind = product.type === 'KUR' ? 'course' : product.type === 'PRO' ? 'program' : product.type === 'MED' ? 'membership' : 'product';
   await env.DB.prepare(
     `INSERT INTO grants (id, email, product_ref, kind, source, source_ref, starts_at, ends_at, revoked_at, created_at, created_by)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'fulfill')
@@ -2064,6 +2499,13 @@ export default {
       if (pubProdMatch && method === 'GET') {
         return handlePublicProduct(decodeURIComponent(pubProdMatch[1]), env);
       }
+      if (path === '/public/programs' && method === 'GET') {
+        return handlePublicListPrograms(env);
+      }
+      const pubProgMatch = /^\/public\/programs\/([^/]+)$/.exec(path);
+      if (pubProgMatch && method === 'GET') {
+        return handlePublicGetProgram(decodeURIComponent(pubProgMatch[1]), env);
+      }
 
       // Custom booklet builder API & PDF download
       if (path === '/public/booklet/patterns' && method === 'GET') {
@@ -2084,6 +2526,9 @@ export default {
       }
       if (path === '/my/booklets' && method === 'GET') {
         return handleMyBooklets(request, url, env);
+      }
+      if (path === '/my/programs' && method === 'GET') {
+        return handleMyPrograms(request, url, env);
       }
       if (path === '/my/products' && method === 'GET') {
         return handleMyProducts(request, url, env);
@@ -2231,6 +2676,25 @@ export default {
         }
         if (adminProdMatch && method === 'PATCH') {
           return handleAdminUpdateProduct(decodeURIComponent(adminProdMatch[1]), request, env);
+        }
+
+        const adminProgCoursesMatch = /^\/admin\/programs\/([^/]+)\/courses$/.exec(path);
+        if (adminProgCoursesMatch && method === 'GET') {
+          return handleAdminGetProgramCourses(decodeURIComponent(adminProgCoursesMatch[1]), env);
+        }
+        if (adminProgCoursesMatch && method === 'PUT') {
+          return handleAdminReplaceProgramCourses(decodeURIComponent(adminProgCoursesMatch[1]), request, env);
+        }
+        if (adminProgCoursesMatch && method === 'POST') {
+          return handleAdminAddProgramCourse(decodeURIComponent(adminProgCoursesMatch[1]), request, env);
+        }
+        const adminProgCourseDelMatch = /^\/admin\/programs\/([^/]+)\/courses\/([^/]+)$/.exec(path);
+        if (adminProgCourseDelMatch && method === 'DELETE') {
+          return handleAdminRemoveProgramCourse(
+            decodeURIComponent(adminProgCourseDelMatch[1]),
+            decodeURIComponent(adminProgCourseDelMatch[2]),
+            env
+          );
         }
 
         if (path === '/admin/orders' && method === 'GET') {

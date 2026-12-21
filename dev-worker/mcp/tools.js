@@ -1890,6 +1890,11 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
           .object({
             label: z.string().optional().describe('New display label.'),
             info: z.string().optional().describe('New content. Markdown for fulltext nodes. Replaces the old content entirely.'),
+            infoEdits: z
+              .array(z.object({ target: z.string().min(1), replacement: z.string() }))
+              .min(1)
+              .optional()
+              .describe('Surgical exact-text replacements applied sequentially to the node\'s existing `info` on the server (useful for large html-nodes without re-sending embedded assets). Mutually exclusive with `info`.'),
             type: z.enum(nodeTypes).optional().describe('New node type. Must be one of the known types — "html-node", not "html". Data types registered with register_node_type (e.g. work-context) are accepted too.'),
             color: z.string().optional().describe('New hex colour.'),
             path: z.string().nullable().optional().describe('New media path.'),
@@ -1950,20 +1955,39 @@ export function registerTools(server, getContext, { nodeTypes = NODE_TYPES } = {
       // below cannot race the write — gs.updateNode re-checks expectedVersion inside the SQL
       // UPDATE, so a graph that moved after this read is refused rather than patched from stale
       // metadata.
-      let patch = fields
-      if (fields.metadata) {
+      if (fields.info !== undefined && fields.infoEdits !== undefined) {
+        return err(gs.ERR.INVALID_INPUT, 'Pass either fields.info or fields.infoEdits, not both.')
+      }
+
+      let patch = { ...fields }
+      if (fields.metadata || fields.infoEdits) {
         const read = await gs.getGraph(env, graphId, { caller: actor })
         if (!read.ok) return fromService(read)
         const existing = (read.graph?.nodes || []).find((n) => n.id === nodeId)
         if (!existing) {
           return err(gs.ERR.GRAPH_NOT_FOUND, `Node ${nodeId} not found in graph ${graphId}.`)
         }
-        const merged = { ...(existing.metadata || {}) }
-        for (const [k, v] of Object.entries(fields.metadata)) {
-          if (v === null) delete merged[k]
-          else merged[k] = v
+        if (fields.metadata) {
+          const merged = { ...(existing.metadata || {}) }
+          for (const [k, v] of Object.entries(fields.metadata)) {
+            if (v === null) delete merged[k]
+            else merged[k] = v
+          }
+          patch.metadata = merged
         }
-        patch = { ...fields, metadata: merged }
+        if (fields.infoEdits) {
+          let nextInfo = typeof existing.info === 'string' ? existing.info : ''
+          for (let i = 0; i < fields.infoEdits.length; i++) {
+            const ed = fields.infoEdits[i]
+            const pos = nextInfo.indexOf(ed.target)
+            if (pos < 0) {
+              return err(gs.ERR.INVALID_INPUT, `infoEdits[${i}] target not found in node ${nodeId}.`)
+            }
+            nextInfo = nextInfo.slice(0, pos) + ed.replacement + nextInfo.slice(pos + ed.target.length)
+          }
+          delete patch.infoEdits
+          patch.info = nextInfo
+        }
       }
 
       const result = await gs.updateNode(env, { graphId, nodeId, fields: patch, expectedVersion, actor })
@@ -11967,6 +11991,7 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         sales_description: z.string().max(4000).optional().describe('Optional sales copy for the auto-created Sales Page graph.'),
         auto_create_graphs: z.boolean().optional().describe('Default true on new SKUs: auto-creates missing Sales Page and Delivery graphs in the World.'),
         recommended_skus: z.union([z.array(z.string()), z.string()]).nullable().optional().describe('Recommended cross-sell SKUs (array or comma-separated string, e.g. ["SOD-OPP-0002","SOD-OPP-0003"]).'),
+        course_skus: z.array(z.union([z.string(), z.object({ sku: z.string(), sort_order: z.number().int().optional(), section: z.string().max(120).optional() })])).optional().describe('For Program SKUs (e.g. VEG-PRO-0001): ordered list of child KUR course SKUs included in this Program (replaces program_courses via PUT /admin/programs/:sku/courses).'),
         status: z.enum(['draft', 'active', 'buyers_only', 'ended']).optional().describe('Product status.'),
         isbn: z.string().max(64).nullable().optional().describe('Optional ISBN.'),
         stripe_product_id: z.string().max(120).nullable().optional().describe('Linked Stripe product ID (prod_...).'),
@@ -12099,11 +12124,26 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       }
       if (!r.ok) return err(gs.ERR.INVALID_INPUT, r.data?.error || `HTTP ${r.status}`)
       const p = r.data.product
+      let programCourses = null
+      if (Array.isArray(args.course_skus)) {
+        const pcRes = await commerceFetch(access, `/admin/programs/${encodeURIComponent(p.sku)}/courses`, {
+          method: 'PUT',
+          body: JSON.stringify({ courses: args.course_skus }),
+        })
+        if (!pcRes.ok) return err(gs.ERR.INVALID_INPUT, pcRes.data?.error || `Program courses update failed (HTTP ${pcRes.status})`)
+        programCourses = pcRes.data.courses || []
+      }
       const summaryLines = [`Saved ${p.sku} (${p.name}) [${p.status}] with ${(p.prices || []).length} price(s).`]
+      if (programCourses) summaryLines.push(`- Linked ${programCourses.length} course(s): ${programCourses.map((c) => c.sku).join(', ') || '(none)'}`)
       if (createdGraphs.sales) summaryLines.push(`- Auto-created Sales Page graph: ${createdGraphs.sales.graphId} (${createdGraphs.sales.editorUrl})`)
       if (createdGraphs.delivery) summaryLines.push(`- Auto-created Delivery graph: ${createdGraphs.delivery.graphId} (${createdGraphs.delivery.editorUrl})`)
       return ok(
-        { success: true, product: p, ...(createdGraphs.sales || createdGraphs.delivery ? { createdGraphs } : {}) },
+        {
+          success: true,
+          product: p,
+          ...(programCourses ? { program_courses: programCourses } : {}),
+          ...(createdGraphs.sales || createdGraphs.delivery ? { createdGraphs } : {}),
+        },
         summaryLines.join('\n')
       )
     },

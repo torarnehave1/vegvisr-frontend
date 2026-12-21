@@ -111,6 +111,7 @@ async function callJson(path, opts = {}) {
   assert.ok(storefrontHtml.includes('data-thumb='), 'Storefront must include multi-image gallery thumbnails');
   assert.ok(storefrontHtml.includes('input type="radio" name="price"'), 'Storefront must include multi-price radios');
   assert.ok(storefrontHtml.includes('Recommended products'), 'Storefront must include recommended cross-sell section');
+  assert.ok(storefrontHtml.includes('Included courses in this program'), 'Storefront must render Program included courses section');
   assert.ok(storefrontHtml.includes('checkStripeReturn'), 'Storefront must include checkStripeReturn');
 
   for (const path of ['/', '/p/TAH-PRD-0001', '/admin']) {
@@ -129,7 +130,7 @@ async function callJson(path, opts = {}) {
   for (const tab of ['products', 'skutypes', 'orders', 'grants', 'memberships', 'admins']) {
     assert.ok(adminHtml.includes(`data-tab="${tab}"`), `Admin must include tab ${tab}`);
   }
-  for (const id of ['prod-stats', 'f-type', 'f-status', 'prod-modal', 'graphs-datalist', 'btn-sync-stripe', 'btn-archive-prod', 'purchases-tbody', 'm-email', 'btn-create-grant', 'btn-add-admin']) {
+  for (const id of ['prod-stats', 'f-type', 'f-status', 'prod-modal', 'graphs-datalist', 'program-courses-section', 'btn-add-prog-course', 'btn-sync-stripe', 'btn-archive-prod', 'purchases-tbody', 'm-email', 'btn-create-grant', 'btn-add-admin']) {
     assert.ok(adminHtml.includes(`id="${id}"`), `Admin must include #${id}`);
   }
   assert.ok(adminHtml.includes('<world-buy sku='), 'Admin embed snippet must use <world-buy>');
@@ -258,6 +259,140 @@ async function callJson(path, opts = {}) {
   assert.ok(listAdm.body.admins.some((a) => a.email === 'delegate@torarnehave.no'));
   const delAdm = await callJson('/admin/admins/delegate@torarnehave.no', { method: 'DELETE', headers: svcHeaders });
   assert.equal(delAdm.status, 200);
+}
+
+// 5. Multi-Program -> Multi-Course mapping, live Program grant expansion, and cross-Program isolation
+{
+  // Seed 2 courses and 2 programs where KUR-0001 is shared and KUR-0002 is exclusive to PRO-0001
+  await graphsDb.prepare(
+    'INSERT INTO knowledge_graphs (id, title, description, data, updated_at) VALUES (?, ?, ?, ?, ?)'
+  ).bind(
+    'graph-kur-1',
+    'Course 1',
+    'Shared course',
+    JSON.stringify({
+      metadata: { title: 'Course 1' },
+      nodes: [
+        { id: 'produkt', label: 'Produkt', type: 'fulltext', metadata: { product: { kind: 'course', lessons: 2, level: 'beginner' } } },
+        { id: 'l01', label: 'Step 1', type: 'kurs-steg', info: 'Lesson 1 body', visible: true, metadata: { lesson: { order: 1, type: 'text', title: 'Step 1' } } },
+        { id: 'l02', label: 'Step 2', type: 'kurs-steg', info: 'Lesson 2 body', visible: true, metadata: { lesson: { order: 2, type: 'text', title: 'Step 2' } } },
+      ],
+    }),
+    '2026-12-21T10:00:00.000Z'
+  ).run();
+
+  await graphsDb.prepare(
+    'INSERT INTO knowledge_graphs (id, title, description, data, updated_at) VALUES (?, ?, ?, ?, ?)'
+  ).bind(
+    'graph-kur-2',
+    'Course 2',
+    'Program A exclusive',
+    JSON.stringify({
+      metadata: { title: 'Course 2' },
+      nodes: [
+        { id: 'produkt', label: 'Produkt', type: 'fulltext', metadata: { product: { kind: 'course', lessons: 3, level: 'intermediate' } } },
+        { id: 'l01', label: 'Step 1', type: 'kurs-steg', info: 'Exclusive lesson', visible: true, metadata: { lesson: { order: 1, type: 'text', title: 'Step 1' } } },
+      ],
+    }),
+    '2026-12-21T10:00:00.000Z'
+  ).run();
+
+  for (const p of [
+    { sku: 'TAH-KUR-0001', name: 'Shared Course 1', graph_id: 'graph-kur-1', status: 'active', prices: [{ label: 'Standard', amount_minor: 29000 }] },
+    { sku: 'TAH-KUR-0002', name: 'Exclusive Course 2', graph_id: 'graph-kur-2', status: 'active', prices: [{ label: 'Standard', amount_minor: 39000 }] },
+    { sku: 'TAH-PRO-0001', name: 'Program A', status: 'active', prices: [{ label: 'Standard', amount_minor: 59000 }] },
+    { sku: 'TAH-PRO-0002', name: 'Program B', status: 'active', prices: [{ label: 'Standard', amount_minor: 25000 }] },
+  ]) {
+    const r = await callJson('/admin/products', { method: 'POST', headers: svcHeaders, body: JSON.stringify(p) });
+    assert.equal(r.status, 200);
+  }
+
+  const setP1 = await callJson('/admin/programs/TAH-PRO-0001/courses', {
+    method: 'PUT',
+    headers: svcHeaders,
+    body: JSON.stringify({ course_skus: ['TAH-KUR-0001', 'TAH-KUR-0002'] }),
+  });
+  assert.equal(setP1.status, 200);
+  assert.deepEqual(setP1.body.courses.map((c) => c.sku), ['TAH-KUR-0001', 'TAH-KUR-0002']);
+
+  const setP2 = await callJson('/admin/programs/TAH-PRO-0002/courses', {
+    method: 'PUT',
+    headers: svcHeaders,
+    body: JSON.stringify({ courses: [{ sku: 'TAH-KUR-0001', sort_order: 10, section: 'Core' }] }),
+  });
+  assert.equal(setP2.status, 200);
+  assert.deepEqual(setP2.body.courses.map((c) => c.sku), ['TAH-KUR-0001']);
+
+  const pubProgs = await callJson('/public/programs');
+  assert.equal(pubProgs.status, 200);
+  assert.equal(pubProgs.body.count, 2);
+  const pA = pubProgs.body.programs.find((x) => x.sku === 'TAH-PRO-0001');
+  const pB = pubProgs.body.programs.find((x) => x.sku === 'TAH-PRO-0002');
+  assert.deepEqual(pA.courses.map((c) => c.sku), ['TAH-KUR-0001', 'TAH-KUR-0002']);
+  assert.deepEqual(pB.courses.map((c) => c.sku), ['TAH-KUR-0001']);
+  assert.equal(pA.total_lessons, 5);
+
+  const pubCatPro = await callJson('/public/catalog?type=PRO');
+  assert.equal(pubCatPro.status, 200);
+  const catPA = pubCatPro.body.products.find((x) => x.sku === 'TAH-PRO-0001');
+  assert.equal(catPA.course_count, 2);
+  assert.equal(catPA.total_lessons, 5);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = decodeURIComponent(String(typeof input === 'string' ? input : input.url));
+    if (u.includes('dashboard.vegvisr.org/userdata')) {
+      if (u.includes('buyer@example.com')) return new Response(JSON.stringify({ email: 'buyer@example.com', emailVerificationToken: buyerToken }), { status: 200 });
+      if (u.includes('other@example.com')) return new Response(JSON.stringify({ email: 'other@example.com', emailVerificationToken: otherToken }), { status: 200 });
+    }
+    return realFetch(input);
+  };
+
+  try {
+    // Anonymous /my/programs -> 401
+    const anonProg = await callJson('/my/programs');
+    assert.equal(anonProg.status, 401);
+
+    // Grant Program A to buyer@example.com, Program B to other@example.com
+    await callJson('/admin/grants', {
+      method: 'POST',
+      headers: svcHeaders,
+      body: JSON.stringify({ email: 'buyer@example.com', product_ref: 'TAH-PRO-0001', kind: 'program' }),
+    });
+    await callJson('/admin/grants', {
+      method: 'POST',
+      headers: svcHeaders,
+      body: JSON.stringify({ email: 'other@example.com', product_ref: 'TAH-PRO-0002', kind: 'program' }),
+    });
+
+    // Program A buyer sees Program A + both courses, and can open TAH-KUR-0002
+    const myBuyerProgs = await callJson('/my/programs', {
+      headers: { Authorization: `Bearer ${buyerToken}`, 'X-Actor-Email': 'buyer@example.com' },
+    });
+    assert.equal(myBuyerProgs.status, 200);
+    assert.deepEqual(myBuyerProgs.body.programs.map((x) => x.sku), ['TAH-PRO-0001']);
+    assert.deepEqual(myBuyerProgs.body.programs[0].courses.map((c) => c.sku), ['TAH-KUR-0001', 'TAH-KUR-0002']);
+
+    const openKur2Buyer = await callJson('/my/products/TAH-KUR-0002', {
+      headers: { Authorization: `Bearer ${buyerToken}`, 'X-Actor-Email': 'buyer@example.com' },
+    });
+    assert.equal(openKur2Buyer.status, 200);
+
+    // Program B buyer sees ONLY Program B + TAH-KUR-0001, and gets 403 on TAH-KUR-0002!
+    const myOtherProgs = await callJson('/my/programs', {
+      headers: { Authorization: `Bearer ${otherToken}`, 'X-Actor-Email': 'other@example.com' },
+    });
+    assert.equal(myOtherProgs.status, 200);
+    assert.deepEqual(myOtherProgs.body.programs.map((x) => x.sku), ['TAH-PRO-0002']);
+    assert.deepEqual(myOtherProgs.body.programs[0].courses.map((c) => c.sku), ['TAH-KUR-0001']);
+
+    const openKur2Other = await callJson('/my/products/TAH-KUR-0002', {
+      headers: { Authorization: `Bearer ${otherToken}`, 'X-Actor-Email': 'other@example.com' },
+    });
+    assert.equal(openKur2Other.status, 403);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 }
 
 console.log('test-world-commerce: all passed');
