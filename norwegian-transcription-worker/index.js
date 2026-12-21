@@ -236,8 +236,12 @@ async function resolveOwnAudioR2(email, env) {
     return null;
   }
 }
+function r2S3Host(accountId, bucket, jurisdiction) {
+  const j = jurisdiction || (/-eu$/i.test(String(bucket || "")) ? "eu" : "");
+  return j ? `${accountId}.${j}.r2.cloudflarestorage.com` : `${accountId}.r2.cloudflarestorage.com`;
+}
 async function r2PutSigned(bucket, key, body, contentType, metadata, accessKeyId, secretKey, accountId) {
-  const host = `${accountId}.r2.cloudflarestorage.com`;
+  const host = r2S3Host(accountId, bucket);
   const url = `https://${host}/${bucket}/${key}`;
   const now = /* @__PURE__ */ new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
@@ -269,7 +273,7 @@ async function r2PutSigned(bucket, key, body, contentType, metadata, accessKeyId
   });
 }
 async function signR2RequestQS(method, bucket, key, queryString, accessKeyId, secretKey, accountId, body = null, extraHeaders = null) {
-  const host = `${accountId}.r2.cloudflarestorage.com`;
+  const host = r2S3Host(accountId, bucket);
   const now = /* @__PURE__ */ new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
   const timeStr = now.toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";

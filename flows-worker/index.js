@@ -91,7 +91,7 @@ async function startRun(request, env) {
 // følger flowet"). Today one pick: the transcription model. It is kept on the run and sent with
 // every tool call, where transcribe_contact_recording uses it instead of its own default. A run
 // that starts by itself (schedule, trigger) has no picks. Only known names are kept.
-const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'cloudflare']
+const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'azure-eu-transcribe', 'azure-realtime', 'cloudflare']
 export function cleanPicks(p) {
   return p && typeof p === 'object' && TRANSCRIBE_ENGINES.includes(p.transcribeEngine) ? { transcribeEngine: p.transcribeEngine } : {}
 }
