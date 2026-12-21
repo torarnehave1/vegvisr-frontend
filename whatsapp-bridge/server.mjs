@@ -698,11 +698,22 @@ const server = http.createServer(async (req, res) => {
     const limit = Math.min(Number(url.searchParams.get('limit') || 30), 200)
     const chatParam = url.searchParams.get('chat')
     const query = (url.searchParams.get('q') || '').trim().toLowerCase()
-    const targetChat = chatParam ? normalizeJid(chatParam) : ''
 
     let filtered = messages.filter(isVisibleMessage)
-    if (targetChat) {
-      filtered = filtered.filter((m) => m.chat === targetChat)
+    if (chatParam) {
+      const raw = String(chatParam).trim()
+      const targets = new Set([normalizeJid(raw)])
+      if (!raw.endsWith('@g.us')) {
+        const digits = raw.split('@')[0].split(':')[0].replace(/[^\d]/g, '')
+        if (digits) {
+          if (lidMap[digits]) targets.add(lidMap[digits])
+          if (digits.length === 8) {
+            targets.add(`47${digits}@s.whatsapp.net`)
+            if (lidMap[`47${digits}`]) targets.add(lidMap[`47${digits}`])
+          }
+        }
+      }
+      filtered = filtered.filter((m) => targets.has(m.chat))
     }
     if (query) {
       filtered = filtered.filter((m) => (m.text || '').toLowerCase().includes(query))
