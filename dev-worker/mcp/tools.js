@@ -406,6 +406,7 @@ export const TRANSCRIBE_ENGINES = ['openai', 'gpt-transcribe', 'azure-eu-transcr
 export function picksFromUrl(url) {
   let v = ''
   try { v = new URL(url).searchParams.get('transcribeEngine') || '' } catch { /* no picks */ }
+  if (v === 'azure-realtime') v = 'azure-eu-transcribe'
   return TRANSCRIBE_ENGINES.includes(v) ? { transcribeEngine: v } : {}
 }
 
@@ -7721,8 +7722,8 @@ ${result.warnings.join('\n')}` : ''),
       description:
         'Your video recordings in the Vegvisr Realtime meeting app, newest first — the list under ' +
         '"Recordings" in the app. query filters on file name, title, meeting title and labels. ' +
-        'Each recording has a key (pass it to realtime_get_recording_link and ' +
-        'realtime_get_transcript), name, title, labels, size, recordedAt (UTC) and source. ' +
+        'Each recording has a key (pass it to realtime_get_recording_link, ' +
+        'realtime_get_transcript and realtime_transcribe_recording), name, title, labels, size, recordedAt (UTC) and source. ' +
         'stored=true means the file is in storage and can be played; stored=false (source ' +
         '"realtimekit") means it is still in RealtimeKit cloud and must be synced in the app first ' +
         '— those carry the meeting title, duration and any sync error. playUrl is given only when ' +
@@ -7828,10 +7829,10 @@ ${result.warnings.join('\n')}` : ''),
       description:
         'The transcript saved beside ONE of your Realtime recordings. key comes from ' +
         'realtime_list_recordings. found=false means no transcript has been saved for it yet — ' +
-        'transcribing is done in the Realtime app (Recordings → Transcribe). A long transcript is ' +
-        'returned in chunks of maxChars (default 20000): when truncated=true, call again with ' +
-        'offset set to nextOffset to read the rest. chars is the full length. Requires the ' +
-        'contacts:read scope.',
+        'call realtime_transcribe_recording with this key to transcribe it directly on the server. ' +
+        'A long transcript is returned in chunks of maxChars (default 20000): when truncated=true, ' +
+        'call again with offset set to nextOffset to read the rest. chars is the full length. ' +
+        'Requires the contacts:read scope.',
       inputSchema: {
         key: z.string().min(1).describe('The recording key, from realtime_list_recordings.'),
         maxChars: z.number().int().optional().describe('Cut the text here, 1000–200000. Default 20000.'),
@@ -7861,7 +7862,7 @@ ${result.warnings.join('\n')}` : ''),
       if (!r.ok) return fromService(r)
       if (!r.found) {
         return ok({ success: true, key: r.key, found: false, chars: 0, offset: 0, truncated: false, nextOffset: null, text: '', model: null, savedAt: null },
-          'No transcript is saved for this recording yet.')
+          'No transcript is saved for this recording yet. Call realtime_transcribe_recording with this key to transcribe it directly.')
       }
       const range = r.truncated
         ? `characters ${r.offset}–${r.offset + r.text.length} of ${r.chars}; read on with offset ${r.nextOffset}`
@@ -7878,6 +7879,93 @@ ${result.warnings.join('\n')}` : ''),
         model: r.model,
         savedAt: r.savedAt,
       }, `Transcript, ${range}${r.savedAt ? `, saved ${r.savedAt.slice(0, 10)}` : ''}.\n\nTRANSCRIPT:\n${r.text}`, { omitFromContentJson: ['text'] })
+    },
+  )
+
+  server.registerTool(
+    'realtime_transcribe_recording',
+    {
+      title: 'Transcribe a Vegvisr Realtime video/audio recording',
+      description:
+        'Transcribe ONE of YOUR OWN Vegvisr Realtime meeting recordings (.mp4, .m4a, .webm — ' +
+        'including large 1080p video .mp4 files up to 1 GB) directly on the server, without ' +
+        'downloading or converting locally. key comes from realtime_list_recordings (the recording ' +
+        'must be synced to storage, stored=true). Extracts only the audio track via HTTP Range ' +
+        'requests, splits long meetings into parts with [mm:ss] timestamps, saves the transcript ' +
+        'sidecar beside the recording in Realtime (so realtime_get_transcript and the Realtime app ' +
+        'have it immediately), and returns the full transcript so you can summarize it or build a ' +
+        'graph. Pass graphId to append the transcript node to an existing graph, or saveToGraph=true ' +
+        'to create a new private graph with both the embedded video node and transcript node. If a ' +
+        'transcript is already saved in Realtime, it is reused unless force=true. In VEGR.AI chat ' +
+        'the person\'s chosen Transcription model wins over the engine argument. Takes 20 seconds ' +
+        'to a few minutes. Requires the contacts:read and graph:write scopes.',
+      inputSchema: {
+        key: z.string().min(1).describe('The recording key, from realtime_list_recordings (e.g. "recordings/video1270455075.mp4").'),
+        language: z.string().optional().describe('ISO language code. Default "no" (Norwegian); pass "en" for English.'),
+        engine: z.enum(TRANSCRIBE_ENGINES).optional().describe('Which speech model. Default "gpt-transcribe". "azure-eu-transcribe" = Azure EU gpt-4o-transcribe (Sweden Central). "openai" = whisper-1. "cloudflare" = Whisper large-v3-turbo on Cloudflare Workers AI.'),
+        graphId: z.string().optional().describe('Append the transcript node to this existing graph.'),
+        saveToGraph: z.boolean().optional().describe('Create a new private graph with the recording video node and transcript node (ignored when graphId is set). Default false.'),
+        world: z.string().optional().describe('Store a new transcript graph in this World (e.g. "enkelendring.no") when saveToGraph=true.'),
+        force: z.boolean().optional().describe('Re-transcribe even if a saved transcript already exists in Realtime. Default false.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        key: z.string(),
+        name: z.string(),
+        title: z.string().nullable(),
+        playUrl: z.string().nullable(),
+        reused: z.boolean(),
+        sidecarSaved: z.boolean(),
+        engine: z.enum(TRANSCRIBE_ENGINES),
+        model: z.string(),
+        seconds: z.number(),
+        audioSeconds: z.number(),
+        parts: z.number(),
+        failedParts: z.number(),
+        chars: z.number(),
+        graphId: z.string().nullable(),
+        nodeId: z.string().nullable(),
+        world: z.string().nullable().optional(),
+        viewerUrl: z.string().nullable(),
+        transcript: z.string(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ key, language, engine: askedEngine, graphId, saveToGraph, world, force }) => {
+      const { auth, env, props, picks } = getContext()
+      const scopeErr = requireScope(auth, 'contacts:read') || requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const engine = picks?.transcribeEngine || askedEngine || 'gpt-transcribe'
+      const r = await realtime.transcribeRecording(env, { actor, key, language, engine, graphId, world, saveToGraph, force })
+      if (!r.ok) return fromService(r)
+      const out = {
+        success: true,
+        key: String(r.key || key),
+        name: String(r.name || ''),
+        title: r.title ? String(r.title) : null,
+        playUrl: r.playUrl ? String(r.playUrl) : null,
+        reused: r.reused === true,
+        sidecarSaved: r.sidecarSaved === true,
+        engine: TRANSCRIBE_ENGINES.includes(r.engine) ? r.engine : engine,
+        model: String(r.model || engine),
+        seconds: Number(r.seconds) || 0,
+        audioSeconds: Number(r.audioSeconds) || 0,
+        parts: Number(r.chunks) || 0,
+        failedParts: Number(r.failedChunks) || 0,
+        chars: Number(r.chars) || 0,
+        graphId: r.graphId ? String(r.graphId) : null,
+        nodeId: r.nodeId ? String(r.nodeId) : null,
+        world: r.world ? String(r.world) : null,
+        viewerUrl: r.viewerUrl ? String(r.viewerUrl) : null,
+        transcript: String(r.transcript || ''),
+      }
+      return ok(
+        out,
+        `${r.message || 'Transcribed.'}${out.viewerUrl ? `\nShow the user ${out.viewerUrl}` : ''}\n\nTRANSCRIPT:\n${out.transcript}`,
+        { omitFromContentJson: ['transcript'] },
+      )
     },
   )
 
@@ -13059,6 +13147,7 @@ export const TOOL_NAMES = [
   'realtime_list_recordings',
   'realtime_get_recording_link',
   'realtime_get_transcript',
+  'realtime_transcribe_recording',
   'realtime_list_slugs',
   'realtime_create_meeting',
   'realtime_rename_room',

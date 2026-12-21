@@ -6111,6 +6111,7 @@ const restHandler = {
         '/realtime-tools/share-slug': (actor, b) => realtimeService.shareSlug(env, { actor, slugId: b.slugId }),
         '/realtime-tools/preview-removal': (actor, b) => realtimeService.previewRemoval(env, { actor, action: b.action, id: b.id }),
         '/realtime-tools/confirm-removal': (actor, b) => realtimeService.confirmRemoval(env, { actor, confirmToken: b.confirmToken }),
+        '/realtime-tools/transcribe': (actor, b) => realtimeService.transcribeRecording(env, { actor, key: b.key, language: b.language, engine: b.engine, graphId: b.graphId, world: b.world, saveToGraph: b.saveToGraph, force: b.force }),
       })[pathname]
       if (realtimeRead || realtimeWrite) {
         const tv = await validateAuth(request, env)

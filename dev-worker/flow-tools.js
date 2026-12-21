@@ -73,6 +73,7 @@ export const FLOW_READ_TOOL_SCOPES = {
  */
 export const FLOW_WRITE_OWN_TOOLS = {
   transcribe_contact_recording: 'graph:write',
+  realtime_transcribe_recording: 'graph:write',
   // 2026-12-08: copy an audio file from the owner's own connected Dropbox into their own audio
   // portfolio — reads only the owner's Dropbox, writes only the owner's portfolio.
   dropbox_to_portfolio: 'graph:write',

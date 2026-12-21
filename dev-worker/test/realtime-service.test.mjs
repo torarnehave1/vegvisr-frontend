@@ -488,3 +488,54 @@ test('shareSlug returns the link and its window; a slug without a meeting time i
   assert.equal(n.code, gs.ERR.INVALID_INPUT)
   assert.match(n.message, /meeting time/)
 })
+
+test('transcribeRecording forwards to agent-worker /realtime/transcribe with caller token and validates input', async () => {
+  const { env } = world2()
+  const calls = []
+  env.AGENT_WORKER = {
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), method: init.method, token: init.headers['X-API-Token'], body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({
+        success: true,
+        key: 'recordings/video1270455075.mp4',
+        name: 'video1270455075.mp4',
+        title: null,
+        playUrl: 'https://realtimevideos.vegvisr.org/recordings/video1270455075.mp4',
+        reused: false,
+        sidecarSaved: true,
+        engine: 'azure-eu-transcribe',
+        model: 'azure-eu-transcribe',
+        seconds: 18,
+        audioSeconds: 0,
+        chunks: 6,
+        failedChunks: 0,
+        chars: 14,
+        graphId: null,
+        nodeId: null,
+        world: null,
+        viewerUrl: null,
+        transcript: '[00:00] hello!',
+        message: 'Transcribed.',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  }
+  const bad1 = await rt.transcribeRecording(env, { actor: ALICE, key: '  ' })
+  assert.equal(bad1.code, gs.ERR.INVALID_INPUT)
+  const bad2 = await rt.transcribeRecording(env, { actor: ALICE, key: 'recordings/x.mp4.transcript.json' })
+  assert.equal(bad2.code, gs.ERR.INVALID_INPUT)
+  assert.equal(calls.length, 0)
+
+  const ok = await rt.transcribeRecording(env, { actor: ALICE, key: 'recordings/video1270455075.mp4', language: 'en', engine: 'azure-eu-transcribe', saveToGraph: true })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.transcript, '[00:00] hello!')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://agent-worker/realtime/transcribe')
+  assert.equal(calls[0].token, 'sess-alice')
+  assert.deepEqual(calls[0].body, {
+    key: 'recordings/video1270455075.mp4',
+    requireUserKey: true,
+    language: 'en',
+    engine: 'azure-eu-transcribe',
+    saveToGraph: true,
+  })
+})

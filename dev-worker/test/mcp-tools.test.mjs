@@ -1418,6 +1418,7 @@ describe('annotations tell the client the truth about each tool', () => {
     const outward = new Set([
       'post_chat_message',
       'publish_html_node',
+      'realtime_transcribe_recording',
       'register_user',
       // Added 2026-10-05. send_sms puts a text on somebody's handset and spends money doing it.
       // preview_sms is deliberately NOT here — it composes the identical message and transmits
@@ -2194,6 +2195,7 @@ describe('publish_html_node is the one tool that reaches the public internet', (
       'post_to_instagram',
       'publish_component',
       'publish_html_node',
+      'realtime_transcribe_recording',
       'register_user',
       'remove_group_member',
       'send_email',
@@ -4542,6 +4544,7 @@ describe('post_chat_message is gated harder than everything else', () => {
       'post_to_instagram',
       'publish_component',
       'publish_html_node',
+      'realtime_transcribe_recording',
       'register_user',
       'remove_group_member',
       'send_email',
@@ -4670,6 +4673,7 @@ describe('read_chat_messages is gated apart from posting', () => {
       'post_to_instagram',
       'publish_component',
       'publish_html_node',
+      'realtime_transcribe_recording',
       'register_user',
       'remove_group_member',
       'send_email',
@@ -5581,6 +5585,61 @@ describe('realtime recordings, link, transcript and slugs are read tools behind 
     const r = await callOk(client, 'realtime_list_slugs', {})
     assert.equal(r.total, 1)
     assert.equal(r.slugs[0].url, 'https://realtime.vegvisr.org/momentum')
+  })
+
+  test('realtime_transcribe_recording requires contacts:read and graph:write, forwards pick engine, and omits duplicate transcript JSON', async () => {
+    const { env } = withRealtime()
+    const agentCalls = []
+    env.AGENT_WORKER = {
+      fetch: async (url, init) => {
+        agentCalls.push({ url: String(url), body: JSON.parse(init.body) })
+        return new Response(JSON.stringify({
+          success: true,
+          key: 'recordings/Charlie.mp4',
+          name: 'Charlie.mp4',
+          title: 'Charlie talk',
+          playUrl: 'https://realtimevideos.vegvisr.org/recordings/Charlie.mp4',
+          reused: false,
+          sidecarSaved: true,
+          engine: 'azure-eu-transcribe',
+          model: 'azure-eu-transcribe',
+          seconds: 12,
+          audioSeconds: 0,
+          chunks: 3,
+          failedChunks: 0,
+          chars: 18,
+          graphId: null,
+          nodeId: null,
+          world: null,
+          viewerUrl: null,
+          transcript: '[00:00] hello world',
+          message: 'Transcribed Realtime recording.',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+    }
+    const readOnly = await connect(env, READ)
+    const e1 = await callErr(readOnly.client, 'realtime_transcribe_recording', { key: 'recordings/Charlie.mp4' })
+    assert.equal(e1.requiredScope, 'graph:write')
+    const writeOnly = await connect(env, ALICE_RW)
+    const e2 = await callErr(writeOnly.client, 'realtime_transcribe_recording', { key: 'recordings/Charlie.mp4' })
+    assert.equal(e2.requiredScope, 'contacts:read')
+    assert.equal(agentCalls.length, 0)
+
+    const BOTH = { ...ALICE_RW, auth: { ...ALICE_RW.auth, scope: ['graph:read', 'graph:write', 'contacts:read'] } }
+    const srv = new McpServer({ name: 't', version: '0' })
+    registerTools(srv, () => ({ ...BOTH, env, picks: picksFromUrl('https://knowledge.vegvisr.org/mcp?transcribeEngine=azure-realtime') }))
+    const [ct, st] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'c', version: '0' })
+    await Promise.all([srv.connect(st), client.connect(ct)])
+    const res = await client.callTool({ name: 'realtime_transcribe_recording', arguments: { key: 'recordings/Charlie.mp4', language: 'en', engine: 'openai' } })
+    assert.equal(res.isError, undefined)
+    assert.equal(agentCalls.length, 1)
+    assert.equal(agentCalls[0].body.engine, 'azure-eu-transcribe', 'connection pick wins over model argument')
+    assert.equal(res.structuredContent.sidecarSaved, true)
+    assert.equal(res.structuredContent.transcript, '[00:00] hello world')
+    assert.match(res.content[0].text, /TRANSCRIPT:\n\[00:00\] hello world/)
+    const jsonBlock = JSON.parse(res.content[1].text)
+    assert.equal('transcript' in jsonBlock, false)
   })
 })
 

@@ -325,6 +325,57 @@ export async function getTranscript(env, { actor, key, maxChars = 20000, offset 
   }
 }
 
+/**
+ * Transcribe ONE of the caller's own Vegvisr Realtime recordings on the server, via
+ * agent-worker's POST /realtime/transcribe door. Extracts only the audio track from large
+ * .mp4 videos via streaming HTTP Range requests, saves the sidecar transcript beside the
+ * recording in Realtime, and optionally writes a transcript node to a graph.
+ */
+export async function transcribeRecording(env, { actor, key, language, engine, graphId, world, saveToGraph, force }) {
+  const k = String(key || '').trim()
+  if (!k) return fail(ERR.INVALID_INPUT, 'key is required — realtime_list_recordings gives it.')
+  if (k.endsWith(TRANSCRIPT_SUFFIX)) {
+    return fail(ERR.INVALID_INPUT, 'key must be the recording itself, not its transcript sidecar.')
+  }
+  const t = await tokenOrFail(env, actor)
+  if (t.error) return t.error
+  if (!env.AGENT_WORKER?.fetch) {
+    return fail(ERR.INTERNAL_ERROR, 'The AGENT_WORKER service binding is not configured on this worker.')
+  }
+  const payload = {
+    key: k,
+    requireUserKey: true,
+    ...(language ? { language: String(language).trim() } : {}),
+    ...(engine ? { engine: String(engine).trim() } : {}),
+    ...(graphId ? { graphId: String(graphId).trim() } : {}),
+    ...(world ? { world: String(world).trim().toLowerCase() } : {}),
+    ...(saveToGraph === true ? { saveToGraph: true } : {}),
+    ...(force === true ? { force: true } : {}),
+  }
+  let res
+  let data
+  try {
+    res = await env.AGENT_WORKER.fetch('https://agent-worker/realtime/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Token': t.token },
+      body: JSON.stringify(payload),
+    })
+    data = await res.json().catch(() => ({}))
+  } catch (e) {
+    return fail(ERR.INTERNAL_ERROR, `Could not reach the transcription service: ${e.message}`)
+  }
+  if (res.status === 404 && (!data?.error || data.error === 'Not found.')) {
+    return fail(ERR.INTERNAL_ERROR, 'Transcribing Realtime recordings is not available yet: agent-worker has to be deployed with the /realtime/transcribe door.')
+  }
+  if (res.status === 404) return fail(ERR.GRAPH_NOT_FOUND, data?.error || 'Recording not found.')
+  if (res.status === 401 || res.status === 403) return fail(ERR.FORBIDDEN_GRAPH, data?.error || 'Transcription refused.')
+  if (!res.ok || data?.success === false) {
+    return fail(res.status === 400 ? ERR.INVALID_INPUT : ERR.INTERNAL_ERROR, data?.error || `Transcription failed (status ${res.status}).`)
+  }
+  const { success: _s, ...rest } = data || {}
+  return { ok: true, ...rest }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Slugs (slice 1) — read only
 // ─────────────────────────────────────────────────────────────────────────────
