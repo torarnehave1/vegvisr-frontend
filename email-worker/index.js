@@ -610,6 +610,46 @@ async function isLoginAllowed(env2, redirectUrl, targetEmail) {
       console.warn("platform domain check failed:", err);
     }
   }
+  // World commerce customer access: anyone with an active grant in the World's own commerce D1
+  // database (e.g. sodesign.no after buying via Vipps or Stripe) is allowed to receive a magic
+  // login link for that World's Min side.
+  for (const cand of domainCandidates(host)) {
+    try {
+      const store = await env2.vegvisr_org.prepare(
+        "SELECT cf_account_id, d1_database_id FROM world_commerce_stores WHERE LOWER(domain) = ? LIMIT 1"
+      ).bind(cand).first();
+      if (!store) continue;
+      const wf = await env2.vegvisr_org.prepare(
+        "SELECT founder_email, account_holder_email FROM world_founders WHERE LOWER(domain) = ? ORDER BY created_at LIMIT 1"
+      ).bind(cand).first();
+      if (!wf) continue;
+      let cfToken = null;
+      for (const ownerEmail of [wf.founder_email, wf.account_holder_email].filter(Boolean)) {
+        const cfgRow = await env2.vegvisr_org.prepare(
+          "SELECT cf_account_id, cf_api_token FROM config WHERE LOWER(email) = ? LIMIT 1"
+        ).bind(String(ownerEmail).toLowerCase()).first();
+        if (cfgRow && cfgRow.cf_api_token && String(cfgRow.cf_account_id || "").trim() === store.cf_account_id) {
+          cfToken = cfgRow.cf_api_token;
+          break;
+        }
+      }
+      if (!cfToken) continue;
+      const nowIso = new Date().toISOString();
+      const d1Res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${store.cf_account_id}/d1/database/${store.d1_database_id}/query`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cfToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: "SELECT 1 AS ok FROM grants WHERE LOWER(email) = ? AND revoked_at IS NULL AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?) LIMIT 1",
+          params: [email, nowIso, nowIso]
+        })
+      });
+      const d1Json = await d1Res.json().catch(() => ({}));
+      const grantRows = ((d1Json.result || [])[0] || {}).results || [];
+      if (grantRows.length > 0) return true;
+    } catch (err) {
+      console.warn("world_commerce_stores grant check failed:", err);
+    }
+  }
   return false;
 }
 function generateInvitationToken() {
