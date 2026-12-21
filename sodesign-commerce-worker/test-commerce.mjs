@@ -613,6 +613,43 @@ const svcHeaders = {
   assert.equal(dlRes.headers.get('Content-Type'), 'application/pdf');
   const dlDoc = await PDFDocument.load(new Uint8Array(await dlRes.arrayBuffer()));
   assert.equal(dlDoc.getPageCount(), 6);
+
+  // Delegated World admins (/admin/admins)
+  const addAdminRes = await call(bookletEnv, '/admin/admins', {
+    method: 'POST',
+    headers: { ...svcHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'msneeggen@gmail.com', name: 'Maiken Sneeggen', role: 'admin' }),
+  });
+  assert.equal(addAdminRes.status, 200);
+  assert.equal(addAdminRes.body.admins.length, 1);
+  assert.equal(addAdminRes.body.admins[0].email, 'msneeggen@gmail.com');
+
+  const listAdminsRes = await call(bookletEnv, '/admin/admins', { headers: svcHeaders });
+  assert.equal(listAdminsRes.status, 200);
+  assert.equal(listAdminsRes.body.canManage, true);
+  assert.equal(listAdminsRes.body.admins.length, 1);
+
+  const delAdminRes = await call(bookletEnv, '/admin/admins/msneeggen%40gmail.com', {
+    method: 'DELETE',
+    headers: svcHeaders,
+  });
+  assert.equal(delAdminRes.status, 200);
+  assert.equal(delAdminRes.body.admins.length, 0);
+
+  // Storefront product page HTML includes shared .sodesign.no auth sync, vegvisr-auth, and valid inline JS
+  const sfRes = await worker.fetch(new Request('https://commerce.sodesign.no/p/SOD-OPP-0008'), bookletEnv);
+  assert.equal(sfRes.status, 200);
+  const sfHtml = await sfRes.text();
+  assert.match(sfHtml, /sod_auth_v1/);
+  assert.match(sfHtml, /Domain=\.sodesign\.no/);
+  assert.match(sfHtml, /api\.vegvisr\.org\/components\/vegvisr-auth\.js/);
+  assert.match(sfHtml, /id="auth-nav-slot"/);
+  assert.match(sfHtml, /id="auth-modal"/);
+  const scriptBlocks = [...sfHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scriptBlocks.length, 2);
+  for (const code of scriptBlocks) {
+    new Function(code); // throws SyntaxError if any escaping or JS syntax error exists
+  }
 }
 
 console.log('test-commerce: all passed');

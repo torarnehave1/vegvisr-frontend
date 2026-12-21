@@ -88,6 +88,31 @@ function getAllowedAdmins(env) {
     .filter(Boolean);
 }
 
+async function ensureWorldAdminsTable(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS world_admins (
+      email TEXT PRIMARY KEY,
+      name TEXT,
+      role TEXT NOT NULL DEFAULT 'admin',
+      added_by TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`
+  ).run();
+}
+
+async function isDelegatedAdmin(env, email) {
+  try {
+    const row = await env.DB.prepare(
+      'SELECT email, role, name FROM world_admins WHERE LOWER(email) = ? AND active = 1 LIMIT 1'
+    ).bind(email).first();
+    return row ? { ok: true, role: row.role || 'admin', name: row.name || null } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function hasValidServiceKey(request, env) {
   const expected = String(env.COMMERCE_SERVICE_KEY || '').trim();
   if (!expected) return false;
@@ -99,7 +124,7 @@ async function requireAdmin(request, env) {
   // Path 1: Service-to-service (MCP dev-worker, vipps-worker)
   if (hasValidServiceKey(request, env)) {
     const actor = String(request.headers.get('X-Actor-Email') || 'service').trim().toLowerCase();
-    return { ok: true, actor, mode: 'service' };
+    return { ok: true, actor, mode: 'service', isPrimary: true };
   }
 
   // Path 2: Browser session via vegvisr-auth (Authorization: Bearer <emailVerificationToken> + X-Actor-Email)
@@ -112,8 +137,13 @@ async function requireAdmin(request, env) {
   }
 
   const allowed = getAllowedAdmins(env);
-  if (!allowed.includes(email)) {
-    return { ok: false, status: 403, error: 'Forbidden: caller is not an admin for this World' };
+  const isPrimary = allowed.includes(email);
+  let delegated = { ok: false };
+  if (!isPrimary) {
+    delegated = await isDelegatedAdmin(env, email);
+    if (!delegated.ok) {
+      return { ok: false, status: 403, error: 'Forbidden: caller is not an admin for this World' };
+    }
   }
 
   const dashboardBase = String(env.DASHBOARD_BASE || 'https://dashboard.vegvisr.org').replace(/\/+$/, '');
@@ -127,10 +157,71 @@ async function requireAdmin(request, env) {
     if (!userData?.emailVerificationToken || !timingSafeEqual(token, userData.emailVerificationToken)) {
       return { ok: false, status: 401, error: 'Invalid session token' };
     }
-    return { ok: true, actor: email, mode: 'session' };
+    return { ok: true, actor: email, mode: 'session', isPrimary, role: isPrimary ? 'owner' : (delegated.role || 'admin') };
   } catch (err) {
     return { ok: false, status: 502, error: `Auth verification failed: ${err.message}` };
   }
+}
+
+async function handleAdminListAdmins(env, auth) {
+  await ensureWorldAdminsTable(env);
+  const { results } = await env.DB.prepare(
+    'SELECT email, name, role, added_by, created_at, updated_at FROM world_admins WHERE active = 1 ORDER BY created_at ASC, email ASC'
+  ).all();
+  return jsonResponse({
+    primaryAdmins: getAllowedAdmins(env),
+    canManage: Boolean(auth.isPrimary || auth.mode === 'service'),
+    admins: (results || []).map((r) => ({
+      email: String(r.email || '').toLowerCase(),
+      name: r.name || null,
+      role: r.role || 'admin',
+      addedBy: r.added_by || null,
+      createdAt: r.created_at || null,
+      updatedAt: r.updated_at || null,
+    })),
+  });
+}
+
+async function handleAdminSaveAdmin(request, env, auth) {
+  if (!auth.isPrimary && auth.mode !== 'service') {
+    return jsonResponse({ error: 'Kun hovedeier kan legge til eller endre adminer.' }, 403);
+  }
+  const parsed = await readJson(request);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, 400);
+  const email = String(parsed.data?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return jsonResponse({ error: 'Ugyldig e-postadresse.' }, 400);
+  }
+  const name = parsed.data?.name != null && String(parsed.data.name).trim() ? String(parsed.data.name).trim() : null;
+  const rawRole = String(parsed.data?.role || 'admin').toLowerCase();
+  const role = ['admin', 'editor', 'viewer'].includes(rawRole) ? rawRole : 'admin';
+
+  await ensureWorldAdminsTable(env);
+  await env.DB.prepare(
+    `INSERT INTO world_admins (email, name, role, added_by, active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 1, datetime('now'), datetime('now'))
+     ON CONFLICT(email) DO UPDATE SET
+       name = COALESCE(excluded.name, world_admins.name),
+       role = excluded.role,
+       added_by = excluded.added_by,
+       active = 1,
+       updated_at = datetime('now')`
+  ).bind(email, name, role, auth.actor || null).run();
+
+  return handleAdminListAdmins(env, auth);
+}
+
+async function handleAdminRemoveAdmin(emailParam, env, auth) {
+  if (!auth.isPrimary && auth.mode !== 'service') {
+    return jsonResponse({ error: 'Kun hovedeier kan fjerne adminer.' }, 403);
+  }
+  const email = String(emailParam || '').trim().toLowerCase();
+  if (!email) return jsonResponse({ error: 'email er påkrevd.' }, 400);
+  await ensureWorldAdminsTable(env);
+  await env.DB.prepare(
+    "UPDATE world_admins SET active = 0, updated_at = datetime('now') WHERE LOWER(email) = ?"
+  ).bind(email).run();
+  return handleAdminListAdmins(env, auth);
 }
 
 async function readJson(request) {
@@ -191,14 +282,21 @@ function parseJsonSafe(raw) {
 }
 
 async function loadPricesForSkus(db, skus, activeOnly = false) {
-  if (!skus.length) return [];
-  const placeholders = skus.map(() => '?').join(', ');
+  const unique = [...new Set((skus || []).filter(Boolean))];
+  if (!unique.length) return [];
   const activeClause = activeOnly ? ' AND active = 1' : '';
-  const res = await db
-    .prepare(`SELECT sku, label, amount_minor, currency, billing, stripe_price_id, legacy_kajabi_offer, active FROM product_prices WHERE sku IN (${placeholders})${activeClause} ORDER BY amount_minor ASC, label ASC`)
-    .bind(...skus)
-    .all();
-  return res.results || [];
+  const all = [];
+  // Cloudflare D1 caps bound parameters at 100 per query; chunk at 80.
+  for (let i = 0; i < unique.length; i += 80) {
+    const chunk = unique.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await db
+      .prepare(`SELECT sku, label, amount_minor, currency, billing, stripe_price_id, legacy_kajabi_offer, active FROM product_prices WHERE sku IN (${placeholders})${activeClause} ORDER BY amount_minor ASC, label ASC`)
+      .bind(...chunk)
+      .all();
+    if (res.results?.length) all.push(...res.results);
+  }
+  return all;
 }
 
 function extractImageUrlsFromText(text) {
@@ -288,16 +386,19 @@ async function loadSalesGraphsMap(graphsDb, graphIds, opts = {}) {
   if (!graphsDb) return map;
   const ids = [...new Set(graphIds.filter(Boolean))];
   if (!ids.length) return map;
-  const placeholders = ids.map(() => '?').join(', ');
-  try {
-    const res = await graphsDb
-      .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE id IN (${placeholders})`)
-      .bind(...ids)
-      .all();
-    for (const row of res.results || []) {
-      map.set(row.id, extractSalesContent(row, opts));
-    }
-  } catch (_) {}
+  for (let i = 0; i < ids.length; i += 80) {
+    const chunk = ids.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    try {
+      const res = await graphsDb
+        .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const row of res.results || []) {
+        map.set(row.id, extractSalesContent(row, opts));
+      }
+    } catch (_) {}
+  }
   return map;
 }
 
@@ -1351,11 +1452,18 @@ async function resolveSingleProductGraph(env, product) {
         .bind(...ids)
         .all();
       const byId = new Map((res.results || []).map((r) => [r.id, extractPatternFromGraph(r)]));
-      const preferred =
-        (product.sales_graph_id && byId.get(product.sales_graph_id)) ||
-        (product.graph_id && byId.get(product.graph_id)) ||
-        null;
-      if (preferred) return preferred;
+      const delivery = product.graph_id ? byId.get(product.graph_id) : null;
+      const sales = product.sales_graph_id ? byId.get(product.sales_graph_id) : null;
+      if (delivery || sales) {
+        const primary = delivery?.has_pdf ? delivery : (sales?.has_pdf ? sales : (delivery || sales));
+        const secondary = primary === delivery ? sales : delivery;
+        return {
+          ...primary,
+          cover_image: primary.cover_image || secondary?.cover_image || null,
+          images: primary.images?.length ? primary.images : (secondary?.images || []),
+          excerpt: primary.excerpt || secondary?.excerpt || null,
+        };
+      }
     }
     const byTitle = await env.GRAPHS_DB
       .prepare(`SELECT id, title, description, data FROM knowledge_graphs WHERE title LIKE ? LIMIT 1`)
@@ -1703,7 +1811,7 @@ async function handleInternalFulfill(request, env) {
     return jsonResponse({ success: false, error: 'email, valid sku, provider, and provider_ref are required' }, 400);
   }
 
-  const product = await env.DB.prepare('SELECT sku, type, name FROM products WHERE sku = ?').bind(parsed.sku).first();
+  const product = await env.DB.prepare('SELECT sku, type, name, graph_id, sales_graph_id FROM products WHERE sku = ?').bind(parsed.sku).first();
   if (!product) return jsonResponse({ success: false, error: `Unknown SKU: ${parsed.sku}` }, 404);
 
   const now = new Date().toISOString();
@@ -1753,7 +1861,24 @@ async function handleInternalFulfill(request, env) {
       .run();
   }
 
-  return jsonResponse({ success: true, fulfilled: { email, sku: parsed.sku, provider, provider_ref: providerRef } });
+  const resolved = await resolveSingleProductGraph(env, product);
+  const hasPdf = Boolean(resolved?.has_pdf);
+  const downloadUrl = hasPdf ? await buildSignedProductDownloadPath(parsed.sku, env, true) : null;
+
+  return jsonResponse({
+    success: true,
+    fulfilled: {
+      email,
+      sku: parsed.sku,
+      provider,
+      provider_ref: providerRef,
+      has_pdf: hasPdf,
+      pdf_url: resolved?.pdf_url || null,
+      download_url: downloadUrl,
+      product_page_url: `https://commerce.sodesign.no/p/${encodeURIComponent(parsed.sku)}`,
+      min_side_url: 'https://minside.sodesign.no/',
+    },
+  });
 }
 
 // ---- Main fetch router ---------------------------------------------------------------------------
@@ -1960,6 +2085,16 @@ export default {
         }
         if (path === '/admin/memberships' && method === 'GET') {
           return handleAdminListMemberships(url, env);
+        }
+        if (path === '/admin/admins' && method === 'GET') {
+          return handleAdminListAdmins(env, auth);
+        }
+        if (path === '/admin/admins' && method === 'POST') {
+          return handleAdminSaveAdmin(request, env, auth);
+        }
+        const delAdminMatch = /^\/admin\/admins\/([^/]+)$/.exec(path);
+        if (delAdminMatch && method === 'DELETE') {
+          return handleAdminRemoveAdmin(decodeURIComponent(delAdminMatch[1]), env, auth);
         }
         if (path === '/admin/booklets' && method === 'GET') {
           return handleAdminListBooklets(url, env);

@@ -247,6 +247,7 @@ export const ADMIN_HTML = `<!doctype html>
     <button class="tab" data-tab="purchases">Kjøp &amp; Ordre</button>
     <button class="tab" data-tab="grants">Tilganger (Grants)</button>
     <button class="tab" data-tab="memberships">Medlemskap</button>
+    <button class="tab" data-tab="admins">Adminer</button>
   </div>
 
   <!-- TAB 1: PRODUCTS -->
@@ -397,6 +398,36 @@ export const ADMIN_HTML = `<!doctype html>
           <thead><tr><th>E-post</th><th>Plan</th><th>Status</th><th>Leverandør</th><th>Periode utløper</th></tr></thead>
           <tbody id="memberships-tbody"><tr><td colspan="5" class="muted">Laster…</td></tr></tbody>
         </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: ADMINS (stored in world-commerce-sodesign D1) -->
+  <section id="tab-admins" class="hidden">
+    <div id="admin-add-card" class="card" style="padding:16px;margin-bottom:16px">
+      <h3 style="margin:0 0 10px">Legg til World-admin (lagres i Stines egen D1)</h3>
+      <div class="toolbar" style="margin:0">
+        <input id="a-email" type="email" placeholder="E-post (f.eks. msneeggen@gmail.com)" style="min-width:240px;flex:1">
+        <input id="a-name" type="text" placeholder="Navn (f.eks. Maiken Sneeggen)" style="min-width:180px;flex:1">
+        <select id="a-role">
+          <option value="admin">admin</option>
+          <option value="editor">editor</option>
+          <option value="viewer">viewer</option>
+        </select>
+        <button id="btn-add-admin" class="btn primary" type="button">Legg til admin</button>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>E-post</th><th>Navn</th><th>Rolle</th><th>Lagt til av</th><th>Oppdatert</th><th></th></tr></thead>
+          <tbody id="admins-tbody"><tr><td colspan="6" class="muted">Laster…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" style="padding:14px 16px">
+      <div class="muted" style="font-size:13.5px">
+        <strong>Hovedeiere (fra worker-konfig):</strong> <span id="primary-admins-list" class="mono">…</span>
       </div>
     </div>
   </section>
@@ -910,19 +941,71 @@ export const ADMIN_HTML = `<!doctype html>
     } catch (e) { showBanner(e.message, 'err'); }
   }
 
+  async function loadAdmins() {
+    var tbody = document.getElementById('admins-tbody');
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">Laster…</td></tr>';
+    try {
+      var d = await api('/admin/admins');
+      var primary = d.primaryAdmins || [];
+      document.getElementById('primary-admins-list').textContent = primary.join(', ') || '—';
+      document.getElementById('admin-add-card').classList.toggle('hidden', !d.canManage);
+      var rows = d.admins || [];
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">Ingen delegerte adminer lagt til ennå.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(function (a) {
+        return '<tr>' +
+          '<td class="mono">' + esc(a.email) + '</td>' +
+          '<td>' + esc(a.name || '—') + '</td>' +
+          '<td><span class="badge active">' + esc(a.role || 'admin') + '</span></td>' +
+          '<td class="muted">' + esc(a.addedBy || '—') + '</td>' +
+          '<td class="muted">' + esc(String(a.updatedAt || '').slice(0, 16)) + '</td>' +
+          '<td>' + (d.canManage ? '<button class="btn danger" data-remove-admin="' + esc(a.email) + '" type="button">Fjern</button>' : '') + '</td>' +
+        '</tr>';
+      }).join('');
+      tbody.querySelectorAll('[data-remove-admin]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var em = btn.getAttribute('data-remove-admin');
+          if (!confirm('Fjerne admin-tilgang for ' + em + '?')) return;
+          try {
+            await api('/admin/admins/' + encodeURIComponent(em), { method: 'DELETE' });
+            showBanner('Admin fjernet: ' + em, 'ok');
+            loadAdmins();
+          } catch (e) { showBanner(e.message, 'err'); }
+        });
+      });
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
+  async function addAdmin() {
+    var email = document.getElementById('a-email').value.trim();
+    var name = document.getElementById('a-name').value.trim();
+    var role = document.getElementById('a-role').value;
+    if (!email) { showBanner('Skriv inn e-postadresse.', 'err'); return; }
+    try {
+      await api('/admin/admins', { method: 'POST', body: JSON.stringify({ email: email, name: name || undefined, role: role }) });
+      document.getElementById('a-email').value = '';
+      document.getElementById('a-name').value = '';
+      showBanner('Admin lagt til i world-commerce-sodesign: ' + email, 'ok');
+      loadAdmins();
+    } catch (e) { showBanner(e.message, 'err'); }
+  }
+
   // Tabs
   document.querySelectorAll('.tab').forEach(function (tab) {
     tab.addEventListener('click', function () {
       document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
       tab.classList.add('active');
       var id = tab.getAttribute('data-tab');
-      ['products', 'booklets', 'purchases', 'grants', 'memberships'].forEach(function (name) {
+      ['products', 'booklets', 'purchases', 'grants', 'memberships', 'admins'].forEach(function (name) {
         document.getElementById('tab-' + name).classList.toggle('hidden', name !== id);
       });
       if (id === 'booklets') loadBooklets();
       if (id === 'grants') loadGrants();
       if (id === 'memberships') loadMemberships();
       if (id === 'purchases') loadPurchasesAndOrders();
+      if (id === 'admins') loadAdmins();
     });
   });
 
@@ -941,6 +1024,7 @@ export const ADMIN_HTML = `<!doctype html>
   document.getElementById('btn-load-grants').addEventListener('click', loadGrants);
   document.getElementById('btn-add-grant').addEventListener('click', addGrant);
   document.getElementById('btn-load-memberships').addEventListener('click', loadMemberships);
+  document.getElementById('btn-add-admin').addEventListener('click', addAdmin);
   document.getElementById('f-type').addEventListener('change', loadProducts);
   document.getElementById('f-status').addEventListener('change', loadProducts);
   document.getElementById('f-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadProducts(); });

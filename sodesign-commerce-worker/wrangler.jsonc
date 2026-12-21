@@ -35,7 +35,7 @@
   "vars": {
     "WORLD_DOMAIN": "sodesign.no",
     "SKU_PREFIX": "SOD",
-    "ADMIN_EMAILS": "stineoksvolddesign@gmail.com,post@sodesign.no,torarnehave@gmail.com",
+    "ADMIN_EMAILS": "stineoksvolddesign@gmail.com,stine.oksvold@gmail.com,post@sodesign.no,torarnehave@gmail.com",
     "DASHBOARD_BASE": "https://dashboard.vegvisr.org"
   }
 }

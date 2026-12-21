@@ -24,6 +24,74 @@ export function renderStorefrontHtml(initialSku = null) {
 <link href="https://fonts.googleapis.com/css2?family=Alegreya:ital,wght@0,500;0,700;1,400&family=Alegreya+Sans:wght@400;500;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script>
+(function () {
+  var COOKIE = 'sod_auth_v1';
+  var TS_KEY = 'sod_auth_ts';
+  function domainAttr() {
+    var h = location.hostname || '';
+    return (h === 'sodesign.no' || h.slice(-12) === '.sodesign.no') ? '; Domain=.sodesign.no' : '';
+  }
+  function readCookie() {
+    try {
+      var parts = String(document.cookie || '').split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i].trim();
+        if (p.indexOf(COOKIE + '=') === 0) return JSON.parse(decodeURIComponent(p.slice(COOKIE.length + 1)));
+      }
+    } catch (e) {}
+    return null;
+  }
+  function writeCookie(u) {
+    try {
+      var ts = Number(u && u.ts) || Date.now();
+      var payload = u && u.email && u.token
+        ? { email: String(u.email).trim().toLowerCase(), role: u.role || null, token: String(u.token), ts: ts }
+        : { out: 1, ts: ts };
+      document.cookie = COOKIE + '=' + encodeURIComponent(JSON.stringify(payload))
+        + domainAttr() + '; Path=/; Max-Age=2592000; SameSite=Lax; Secure';
+      localStorage.setItem(TS_KEY, String(ts));
+    } catch (e) {}
+  }
+  function readLocal() {
+    try {
+      var u = JSON.parse(localStorage.getItem('vegvisr_user') || 'null');
+      if (u && u.email) return u;
+    } catch (e) {}
+    return null;
+  }
+  function authKey(u) {
+    return (u && u.email && u.token) ? (String(u.email).trim().toLowerCase() + '|' + String(u.token)) : 'out';
+  }
+  var c = readCookie();
+  var localTs = Number(localStorage.getItem(TS_KEY) || '0') || 0;
+  if (c && Number(c.ts) > localTs) {
+    if (c.out) {
+      try { localStorage.removeItem('vegvisr_user'); localStorage.removeItem('user'); localStorage.removeItem('userStore'); } catch (e) {}
+      window.__VEGVISR_USER = null;
+    } else if (c.email && c.token) {
+      var rec = { email: c.email, role: c.role || null, token: c.token };
+      try { localStorage.setItem('vegvisr_user', JSON.stringify(rec)); } catch (e) {}
+      window.__VEGVISR_USER = { email: rec.email, role: rec.role };
+    }
+    try { localStorage.setItem(TS_KEY, String(Number(c.ts))); } catch (e) {}
+  }
+  var lastKey = authKey(readLocal());
+  window.__sodWriteSharedAuth = function (u) {
+    writeCookie(u);
+    lastKey = authKey(u);
+  };
+  window.addEventListener('vegvisr-auth-changed', function () {
+    var cur = readLocal();
+    var k = authKey(cur);
+    if (k !== lastKey) {
+      writeCookie(cur);
+      lastKey = k;
+    }
+  });
+})();
+</script>
+<script src="https://api.vegvisr.org/components/vegvisr-auth.js" defer></script>
 <style>
   :root {
     --bg: #fbf7f5;
@@ -109,6 +177,63 @@ export function renderStorefrontHtml(initialSku = null) {
     padding: 2px 7px;
     font-size: 12px;
     font-weight: 700;
+  }
+  .auth-nav { display: inline-flex; align-items: center; gap: 6px; }
+  .auth-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: #f5eff2;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 6px 4px 12px;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .auth-email {
+    max-width: 175px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .auth-out-btn, .auth-in-btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font: 600 13px/1 'Alegreya Sans', sans-serif;
+    cursor: pointer;
+  }
+  .auth-out-btn:hover, .auth-in-btn:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-dark); }
+  .auth-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(15,23,42,.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .auth-modal {
+    width: 100%;
+    max-width: 400px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 24px;
+    box-shadow: 0 20px 60px rgba(43,52,69,.22);
+  }
+  .auth-modal h2 { font-family: 'Alegreya', Georgia, serif; margin: 0 0 6px; font-size: 24px; }
+  .auth-modal input[type="email"] {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid #d6ccc7;
+    border-radius: 10px;
+    font: inherit;
+    font-size: 15px;
+    margin: 12px 0;
   }
 
   main { max-width: 1120px; margin: 0 auto; padding: 28px 16px 72px; }
@@ -359,6 +484,7 @@ export function renderStorefrontHtml(initialSku = null) {
       <a href="/hefte">Bygg eget hefte</a>
       <a class="cta" href="https://minside.sodesign.no/">Min side</a>
       <a href="/admin" style="color:var(--muted);font-size:13.5px">Admin</a>
+      <span id="auth-nav-slot" class="auth-nav"></span>
       <button id="open-cart-btn" class="cart-btn" type="button">Handlekurv <span id="cart-count" class="cart-badge">0</span></button>
     </div>
   </nav>
@@ -411,6 +537,10 @@ export function renderStorefrontHtml(initialSku = null) {
         <span>Totalt</span>
         <span id="cart-total">0 kr</span>
       </div>
+      <div style="margin-bottom:10px">
+        <label for="cart-buyer-email" style="display:block;font-size:13px;color:var(--muted);margin-bottom:4px">E-post for tilgang på Min side (påkrevd ved Vipps)</label>
+        <input id="cart-buyer-email" type="email" autocomplete="email" placeholder="navn@epost.no" style="width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;font:inherit;font-size:14px">
+      </div>
       <p id="cart-err" style="color:#b91c1c;font-size:13.5px;margin:0 0 8px" class="hidden"></p>
       <div style="display:flex;flex-direction:column;gap:8px">
         <button id="cart-vipps-btn" class="btn vipps" style="width:100%" type="button">Betal med Vipps</button>
@@ -423,6 +553,20 @@ export function renderStorefrontHtml(initialSku = null) {
 <footer>
   Stine Oksvold Design · Spørsmål? <a href="mailto:post@sodesign.no">post@sodesign.no</a>
 </footer>
+
+<!-- AUTH MODAL -->
+<div id="auth-modal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Logg inn">
+  <div class="auth-modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <h2>Logg inn</h2>
+      <button id="auth-modal-close" class="btn sm" type="button">Lukk</button>
+    </div>
+    <p class="lead" style="font-size:15px">Skriv inn e-postadressen din for å få en sikker påloggingslenke. Samme innlogging gjelder for hele sodesign.no og Min side.</p>
+    <input id="auth-modal-email" type="email" autocomplete="email" placeholder="navn@epost.no">
+    <div id="auth-modal-msg" class="notice hidden" style="margin:0 0 12px;font-size:14px"></div>
+    <button id="auth-modal-send" class="btn primary" style="width:100%" type="button">Send påloggingslenke</button>
+  </div>
+</div>
 
 <script>
 (function () {
@@ -442,10 +586,11 @@ export function renderStorefrontHtml(initialSku = null) {
   }
 
   function renderMd(md) {
+    var cleaned = String(md || '').replace(/!\\[([^\\]]*?)\\|[^\\]]*\\]\\(/g, '![$1](');
     if (window.marked && window.DOMPurify) {
-      return DOMPurify.sanitize(marked.parse(String(md || '')));
+      return DOMPurify.sanitize(marked.parse(cleaned));
     }
-    return '<p>' + esc(md) + '</p>';
+    return '<p>' + esc(cleaned) + '</p>';
   }
 
   function fmtPrice(pr) {
@@ -515,11 +660,122 @@ export function renderStorefrontHtml(initialSku = null) {
     });
   }
 
+  function readAuthUser() {
+    for (var i = 0; i < 2; i++) {
+      var k = i === 0 ? 'vegvisr_user' : 'user';
+      try {
+        var raw = localStorage.getItem(k);
+        if (!raw) continue;
+        var u = JSON.parse(raw);
+        var tok = u && (u.token || u.emailVerificationToken);
+        if (u && u.email && tok) return { email: String(u.email).trim().toLowerCase(), token: String(tok) };
+      } catch (e) {}
+    }
+    return null;
+  }
+  function getSavedEmail() {
+    var auth = readAuthUser();
+    if (auth && auth.email) return auth.email;
+    try {
+      var u = JSON.parse(localStorage.getItem('vegvisr_user') || 'null');
+      if (u && u.email) return String(u.email).trim();
+    } catch (e) {}
+    try { return String(localStorage.getItem('sod_buyer_email') || '').trim(); } catch (e) { return ''; }
+  }
+  function saveEmail(em) {
+    try { if (em) localStorage.setItem('sod_buyer_email', em); } catch (e) {}
+  }
+
+  var authRefreshDetail = null;
+
+  function renderAuthNav() {
+    var slot = document.getElementById('auth-nav-slot');
+    if (!slot) return;
+    var u = readAuthUser();
+    if (u && u.email) {
+      slot.innerHTML =
+        '<span class="auth-pill" title="Innlogget konto">' +
+          '<span class="auth-email">' + esc(u.email) + '</span>' +
+          '<button id="auth-logout-btn" class="auth-out-btn" type="button">Logg ut</button>' +
+        '</span>';
+      var lo = document.getElementById('auth-logout-btn');
+      if (lo) {
+        lo.addEventListener('click', function () {
+          try {
+            localStorage.removeItem('vegvisr_user');
+            localStorage.removeItem('user');
+            localStorage.removeItem('userStore');
+            localStorage.removeItem('sod_buyer_email');
+          } catch (e) {}
+          window.__VEGVISR_USER = null;
+          if (typeof window.__sodWriteSharedAuth === 'function') window.__sodWriteSharedAuth(null);
+          try { window.dispatchEvent(new Event('vegvisr-auth-changed')); } catch (e) {}
+        });
+      }
+    } else {
+      slot.innerHTML = '<button id="auth-login-open-btn" class="auth-in-btn" type="button">Logg inn</button>';
+      var li = document.getElementById('auth-login-open-btn');
+      if (li) {
+        li.addEventListener('click', function () {
+          var modal = document.getElementById('auth-modal');
+          var msg = document.getElementById('auth-modal-msg');
+          var inp = document.getElementById('auth-modal-email');
+          if (msg) { msg.className = 'notice hidden'; msg.textContent = ''; }
+          if (inp) { inp.value = getSavedEmail(); }
+          if (modal) modal.classList.remove('hidden');
+          if (inp) setTimeout(function () { inp.focus(); }, 30);
+        });
+      }
+    }
+  }
+
+  async function sendStorefrontMagicLink() {
+    var inp = document.getElementById('auth-modal-email');
+    var btn = document.getElementById('auth-modal-send');
+    var msg = document.getElementById('auth-modal-msg');
+    var email = String((inp && inp.value) || '').trim().toLowerCase();
+    if (!email || email.indexOf('@') === -1) {
+      msg.className = 'notice warn';
+      msg.textContent = 'Skriv inn en gyldig e-postadresse.';
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Sender lenke…';
+    msg.className = 'notice hidden';
+    try {
+      var r = await fetch('https://cookie.vegvisr.org/login/magic/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email, redirectUrl: location.href })
+      });
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok || !d.success) throw new Error(d.error || 'Kunne ikke sende påloggingslenke.');
+      saveEmail(email);
+      msg.className = 'notice ok';
+      msg.textContent = 'Påloggingslenke sendt til ' + email + '. Sjekk innboksen din og klikk lenken.';
+    } catch (e) {
+      msg.className = 'notice warn';
+      msg.textContent = e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Send påloggingslenke';
+    }
+  }
+
   async function checkoutCartVipps() {
     var items = readCart();
     if (!items.length) return;
     var errEl = document.getElementById('cart-err');
     errEl.classList.add('hidden');
+    var emailInput = document.getElementById('cart-buyer-email');
+    var buyerEmail = String((emailInput && emailInput.value) || getSavedEmail() || '').trim().toLowerCase();
+    if (!buyerEmail || buyerEmail.indexOf('@') === -1) {
+      errEl.textContent = 'Skriv inn e-postadressen din før du betaler med Vipps, så får du tilgang på Min side.';
+      errEl.classList.remove('hidden');
+      if (emailInput) emailInput.focus();
+      return;
+    }
+    saveEmail(buyerEmail);
     var btn = document.getElementById('cart-vipps-btn');
     btn.disabled = true;
     btn.textContent = 'Starter Vipps…';
@@ -529,6 +785,7 @@ export function renderStorefrontHtml(initialSku = null) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           worldId: WORLD,
+          buyerEmail: buyerEmail,
           backUrl: location.origin + '/',
           items: items.map(function (it) { return { sku: it.sku, priceLabel: it.priceLabel }; })
         })
@@ -605,7 +862,8 @@ export function renderStorefrontHtml(initialSku = null) {
             '<strong>Takk for kjøpet!</strong> Betaling bekreftet' +
             (skuList ? ' for <span class="sku">' + esc(skuList) + '</span>' : '') +
             (d.email ? ' (' + esc(d.email) + ')' : '') +
-            '. <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:6px">Gå til Min side →</a>',
+            (d.downloadUrl ? ' <a class="btn primary sm" style="margin-left:8px" href="' + esc(d.downloadUrl) + '" target="_blank" rel="noopener">Last ned oppskrift (PDF)</a>' : '') +
+            ' <a href="https://minside.sodesign.no/" style="font-weight:700;margin-left:8px">Gå til Min side →</a>',
             'ok'
           );
         } else {
@@ -697,12 +955,43 @@ export function renderStorefrontHtml(initialSku = null) {
       var recommended = p.recommended || [];
       var selectedIdx = 0;
       var activeImgIdx = 0;
+      var ownedItem = null;
+      var authUser = null;
+
+      async function refreshOwned() {
+        ownedItem = null;
+        authUser = readAuthUser();
+        if (authUser) {
+          try {
+            var mr = await fetch('/my/products', {
+              headers: { 'Authorization': 'Bearer ' + authUser.token, 'X-Actor-Email': authUser.email }
+            });
+            if (mr.ok) {
+              var md = await mr.json();
+              ownedItem = (md.products || []).find(function (x) { return x.sku === p.sku; }) || null;
+            }
+          } catch (e) {}
+        }
+      }
+      await refreshOwned();
+      authRefreshDetail = async function () {
+        await refreshOwned();
+        render();
+      };
 
       function render() {
         var sel = prices[selectedIdx] || null;
         var isFree = sel && sel.amount_minor === 0;
         var isPaid = sel && sel.amount_minor > 0;
         var canStripe = isPaid && sel.stripe_price_id;
+        var ownedBox = ownedItem
+          ? '<div class="notice ok" style="margin:14px 0 6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">' +
+              '<span><strong>Du har tilgang til denne oppskriften</strong> (' + esc(authUser.email) + ')</span>' +
+              (ownedItem.has_pdf && ownedItem.download_url
+                ? '<a class="btn primary sm" href="' + esc(ownedItem.download_url) + '" target="_blank" rel="noopener">Last ned oppskrift (PDF)</a>'
+                : '<a class="btn sm" href="https://minside.sodesign.no/">Åpne på Min side →</a>') +
+            '</div>'
+          : '';
         var mediaCol = images.length
           ? '<div class="detail-card">' +
               '<img id="hero-img" class="hero-img" src="' + esc(images[activeImgIdx]) + '" alt="' + esc(p.name) + '">' +
@@ -718,6 +1007,7 @@ export function renderStorefrontHtml(initialSku = null) {
           '<div class="card-top"><span class="type-tag">' + esc(TYPE_LABELS[p.type] || p.type) + '</span><span class="sku">' + esc(p.sku) + '</span></div>' +
           '<h1 style="margin-top:8px">' + esc(p.name) + '</h1>' +
           (p.family ? '<p class="lead">Serie: ' + esc(p.family) + '</p>' : '') +
+          ownedBox +
           (prices.length
             ? '<div class="price-options">' + prices.map(function (pr, idx) {
                 return '<label class="price-opt' + (idx === selectedIdx ? ' selected' : '') + '">' +
@@ -726,6 +1016,12 @@ export function renderStorefrontHtml(initialSku = null) {
                 '</label>';
               }).join('') + '</div>'
             : '<p class="lead" style="margin-top:14px">Ingen aktiv pris er satt for denne varen ennå.</p>') +
+          (isPaid
+            ? '<div style="margin:14px 0 6px;max-width:380px">' +
+                '<label for="buyer-email" style="display:block;font-size:13.5px;color:var(--muted);margin-bottom:4px">E-post for tilgang på Min side (påkrevd ved Vipps)</label>' +
+                '<input id="buyer-email" type="email" autocomplete="email" value="' + esc(getSavedEmail()) + '" placeholder="navn@epost.no" style="width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font:inherit;font-size:15px">' +
+              '</div>'
+            : '') +
           '<div class="actions">' +
             (isFree
               ? '<a class="btn primary" href="https://minside.sodesign.no/">Gratis – åpne på Min side</a>'
@@ -824,16 +1120,26 @@ export function renderStorefrontHtml(initialSku = null) {
         var btnVipps = document.getElementById('btn-vipps');
         if (btnVipps && sel) {
           btnVipps.addEventListener('click', async function () {
-            btnVipps.disabled = true;
-            btnVipps.textContent = 'Starter Vipps…';
             var errEl = document.getElementById('checkout-err');
             errEl.classList.add('hidden');
+            var emailEl = document.getElementById('buyer-email');
+            var buyerEmail = String((emailEl && emailEl.value) || getSavedEmail() || '').trim().toLowerCase();
+            if (!buyerEmail || buyerEmail.indexOf('@') === -1) {
+              errEl.textContent = 'Skriv inn e-postadressen din før du betaler med Vipps, så får du tilgang på Min side.';
+              errEl.classList.remove('hidden');
+              if (emailEl) emailEl.focus();
+              return;
+            }
+            saveEmail(buyerEmail);
+            btnVipps.disabled = true;
+            btnVipps.textContent = 'Starter Vipps…';
             try {
               var res = await fetch(VIPPS_API + '/commerce-checkout', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   worldId: WORLD,
+                  buyerEmail: buyerEmail,
                   backUrl: location.origin + '/p/' + encodeURIComponent(p.sku),
                   items: [{ sku: p.sku, priceLabel: sel.label }]
                 })
@@ -911,6 +1217,18 @@ export function renderStorefrontHtml(initialSku = null) {
     }, 200);
   });
 
+  var authModalEl = document.getElementById('auth-modal');
+  document.getElementById('auth-modal-close').addEventListener('click', function () { authModalEl.classList.add('hidden'); });
+  authModalEl.addEventListener('click', function (e) { if (e.target === this) authModalEl.classList.add('hidden'); });
+  document.getElementById('auth-modal-send').addEventListener('click', sendStorefrontMagicLink);
+  document.getElementById('auth-modal-email').addEventListener('keydown', function (e) { if (e.key === 'Enter') sendStorefrontMagicLink(); });
+
+  window.addEventListener('vegvisr-auth-changed', function () {
+    renderAuthNav();
+    if (typeof authRefreshDetail === 'function') authRefreshDetail();
+  });
+
+  renderAuthNav();
   renderCart();
   checkStripeReturn();
   if (INITIAL_SKU) loadDetail(INITIAL_SKU);
