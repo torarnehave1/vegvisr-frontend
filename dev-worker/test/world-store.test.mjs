@@ -401,3 +401,36 @@ describe("a member — an account carrying the World's tag — shares the World'
     assert.equal(await mayUseWorld(env, stranger, WORLD), false)
   })
 })
+
+describe('published World graphs are readable on public viewer routes, never private ones', () => {
+  test('anonymous and non-member callers can read a published World graph only via allowPublished / checkReadAccess, and lose access upon unpublish', async () => {
+    const { graphId } = await create(stine, { title: 'Public Sales Page' })
+
+    // Private World graph stays blocked everywhere for anonymous & strangers
+    assert.equal((await gs.checkReadAccess(env, null, graphId)).code, 'FORBIDDEN_GRAPH')
+    assert.equal((await gs.checkReadAccess(env, stranger, graphId)).code, 'FORBIDDEN_GRAPH')
+    assert.equal((await gs.getGraph(env, graphId, { allowPublished: true })).code, 'FORBIDDEN_GRAPH')
+
+    // Publish the World graph
+    const pub = await gs.publishGraph(env, { graphId, expectedVersion: 1, actor: stine })
+    assert.equal(pub.ok, true, pub.message)
+
+    // Public viewer paths (checkReadAccess + getGraph with allowPublished:true) now allow anonymous & non-members
+    assert.equal((await gs.checkReadAccess(env, null, graphId)).ok, true)
+    assert.equal((await gs.checkReadAccess(env, stranger, graphId)).ok, true)
+    const pubRead = await gs.getGraph(env, graphId, { allowPublished: true })
+    assert.equal(pubRead.ok, true, pubRead.message)
+    assert.equal(pubRead.world, WORLD)
+    assert.equal(pubRead.graph.metadata.title, 'Public Sales Page')
+
+    // MCP / workspace paths (checkAccess & default getGraph without allowPublished) stay strictly isolated
+    assert.equal((await gs.checkAccess(env, stranger, graphId, 'read')).code, 'FORBIDDEN_GRAPH')
+    assert.equal((await gs.getGraph(env, graphId, { caller: stranger })).code, 'FORBIDDEN_GRAPH')
+
+    // Unpublishing immediately blocks anonymous & non-members again
+    const unpub = await gs.unpublishGraph(env, { graphId, expectedVersion: 2, actor: stine })
+    assert.equal(unpub.ok, true, unpub.message)
+    assert.equal((await gs.checkReadAccess(env, null, graphId)).code, 'FORBIDDEN_GRAPH')
+    assert.equal((await gs.getGraph(env, graphId, { allowPublished: true })).code, 'FORBIDDEN_GRAPH')
+  })
+})

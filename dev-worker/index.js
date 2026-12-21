@@ -8575,6 +8575,7 @@ const restHandler = {
             nodeId: url.searchParams.get('nodeId'),
             nodeTitle: url.searchParams.get('nodeTitle'),
             caller: readCaller || (await optionalCaller(request, env)),
+            allowPublished: true,
           })
           if (!read.ok) {
             return new Response(JSON.stringify({ error: read.message }), {
@@ -8632,7 +8633,7 @@ const restHandler = {
             })
           }
 
-          const result = await (await resolveGraphStore(env, { graphId: id })).getRow(id)
+          const result = await (await resolveGraphStore(env, { graphId: id, allowPublished: true })).getRow(id)
 
           if (!result) {
             return new Response(generateErrorHtml('Graph not found.'), {

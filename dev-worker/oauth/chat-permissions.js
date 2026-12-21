@@ -22,8 +22,16 @@
  */
 import { SCOPE_TEXT, OPT_IN_SCOPE_DETAIL } from './scopes.js'
 
-/** What a person may give the chat here. Order is the order shown. */
-export const CHAT_OPT_IN_SCOPES = ['graph:publish']
+/** What a person may give the chat here. Order is the order shown (all opt-in scopes from scopes.js). */
+export const CHAT_OPT_IN_SCOPES = [
+  'graph:publish',
+  'graph:delete',
+  'contacts:read',
+  'chat:read',
+  'chat:write',
+  'user:read',
+  'user:register',
+]
 
 /** The scopes this person has given the chat. A missing table or a failing read gives none. */
 export async function readChatScopes(env, userId) {

@@ -151,12 +151,46 @@ describe('share_graph_with_world', () => {
     assert.equal(l.world, WORLD)
     assert.deepEqual(l.shares.map((x) => x.world), [OTHER])
   })
+
+  test('sharing back to vegvisr.org grants access to #VEGVISR platform users and Superadmins, not external strangers', async () => {
+    const { founder, id } = await worldGraph()
+    env.vegvisr_org.db.exec(`
+      CREATE TABLE IF NOT EXISTS config (email TEXT, group_tags TEXT);
+      INSERT INTO config (email, group_tags) VALUES ('plat@example.com', '#VEGVISR');
+      INSERT INTO config (email, group_tags) VALUES ('someone@example.com', '');
+    `)
+    const s = okr(await call(founder, 'share_graph_with_world', { graphId: id, world: 'vegvisr.org', mode: 'read' }))
+    assert.deepEqual(s.shares.map((x) => [x.world, x.mode]), [['vegvisr.org', 'read']])
+
+    const platUser = await connect(authFor('plat@example.com', 'User'))
+    const g = okr(await call(platUser, 'get_graph', { graphId: id }))
+    assert.equal(g.nodes.length, 1)
+    const ix = okr(await call(platUser, 'graph_index', { scope: 'all' }))
+    const row = ix.graphs.find((x) => x.graphId === id)
+    assert.ok(row, 'platform user sees graph shared to vegvisr.org')
+    assert.equal(row.sharedVia, 'vegvisr.org')
+    assert.equal(row.sharedMode, 'read')
+
+    // Stranger without #VEGVISR tag still cannot read it
+    const stranger = await connect(STRANGER)
+    assert.equal(code(await call(stranger, 'get_graph', { graphId: id })), 'FORBIDDEN_GRAPH')
+  })
+
+  test('Superadmin founder of OTHER sees a graph shared from WORLD in graph_index scope="mine"', async () => {
+    const { founder, id } = await worldGraph()
+    okr(await call(founder, 'share_graph_with_world', { graphId: id, world: OTHER, mode: 'write' }))
+    const superOther = await connect(authFor('other@example.com', 'Superadmin'))
+    const ix = okr(await call(superOther, 'graph_index', { scope: 'mine', metaArea: '#PLAN' }))
+    assert.ok(ix.graphs.some((x) => x.graphId === id), 'Superadmin founder sees shared graph in scope="mine"')
+  })
 })
 
 describe('the read-only gate', () => {
   test('lets reads through and stops every write', () => {
     assert.equal(readOnlyAllows('getRow', ['x']), true)
     assert.equal(readOnlyAllows('all', ['SELECT id, created_date, updated_at FROM knowledge_graphs']), true)
+    assert.equal(readOnlyAllows('all', ["SELECT id FROM knowledge_graphs WHERE REPLACE(data, ' #', '#') LIKE '%#PLAN%'"]), true)
+    assert.equal(readOnlyAllows('all', ['SELECT 1; REPLACE INTO knowledge_graphs VALUES (1)']), false)
     assert.equal(readOnlyAllows('all', ['UPDATE knowledge_graphs SET data = 1']), false)
     assert.equal(readOnlyAllows('first', ['SELECT 1; DELETE FROM knowledge_graphs']), false)
     for (const op of ['commit', 'putData', 'insertUnversioned', 'setAiInstructions', 'trashCopy', 'deleteGraph', 'importGraph', 'restoreFromTrash']) assert.equal(readOnlyAllows(op, []), false, op)

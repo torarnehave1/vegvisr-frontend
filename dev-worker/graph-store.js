@@ -658,7 +658,7 @@ async function authorizedWorldStore(env, row, actor, graphId) {
  * Throws GraphStoreError: FORBIDDEN_GRAPH when the actor may not use that World, INVALID_INPUT
  * for a World with no graph store, STORE_UNAVAILABLE when the registry cannot be read.
  */
-export async function resolveGraphStore(env, { graphId = null, world = null, actor = null } = {}) {
+export async function resolveGraphStore(env, { graphId = null, world = null, actor = null, allowPublished = false } = {}) {
   if (world) {
     const row = await worldStoreRow(env, world)
     if (!row) throw new GraphStoreError('INVALID_INPUT', `${world} has no graph store. Provision it with provision_world_graphs first.`)
@@ -669,7 +669,28 @@ export async function resolveGraphStore(env, { graphId = null, world = null, act
     if (loc && loc.status !== 'moved_out') {
       const row = await worldStoreRow(env, loc.world_domain)
       if (!row) throw new GraphStoreError('STORE_UNAVAILABLE', `Graph ${graphId} is located in ${loc.world_domain}, which has no graph store registered.`)
-      return authorizedWorldStore(env, row, actor, graphId)
+      try {
+        return await authorizedWorldStore(env, row, actor, graphId)
+      } catch (err) {
+        if (allowPublished && err instanceof GraphStoreError && err.code === 'FORBIDDEN_GRAPH') {
+          const pubStore = new WorldStore(env, row)
+          pubStore.readOnly = true
+          const graphRow = await pubStore.getRow(graphId)
+          if (graphRow) {
+            let meta = {}
+            try {
+              meta = JSON.parse(graphRow.data)?.metadata || {}
+            } catch {
+              /* unparseable JSON is not published */
+            }
+            if (meta.publicationState === 'published') {
+              pubStore.publishedPublic = true
+              return pubStore
+            }
+          }
+        }
+        throw err
+      }
     }
   }
   return platformStore(env)
@@ -792,11 +813,18 @@ export const SHARE_READ_OPS = new Set(['getRow', 'exists', 'currentVersion', 'fi
 export const SHARE_MODES = Object.freeze(['read', 'write'])
 
 // first/all take SQL: through a read-only store only a SELECT (or WITH … SELECT) may pass.
+// Note: SQLite's REPLACE(str, a, b) is a read-only string function (used by metaAreaTagFilter);
+// only REPLACE INTO / OR REPLACE is a write statement.
 export function readOnlyAllows(op, args) {
   if (!SHARE_READ_OPS.has(op)) return false
   if (op !== 'first' && op !== 'all') return true
   const sql = String(args?.[0] || '')
-  return /^\s*(SELECT|WITH)\b/i.test(sql) && !/\b(INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE)\b/i.test(sql)
+  return (
+    /^\s*(SELECT|WITH)\b/i.test(sql) &&
+    !/\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE)\b/i.test(sql) &&
+    !/\bREPLACE\s+INTO\b/i.test(sql) &&
+    !/\bOR\s+REPLACE\b/i.test(sql)
+  )
 }
 
 const SHARES_DDL = `CREATE TABLE IF NOT EXISTS graph_shares (
@@ -833,6 +861,12 @@ export async function worldsOfActor(env, actor) {
     const d = String(f.domain || '').toLowerCase()
     if (!d) continue
     if ([f.founder_email, f.account_holder_email].some((e) => String(e || '').toLowerCase() === actor.email) || tags.has(worldTagOf(d, f))) out.add(d)
+  }
+  // Vegvisr.org Plattform (vegvisr.org) membership: platform Superadmins or users explicitly
+  // tagged #VEGVISR / #VEGVISR.ORG. Never all signed-in users, so World graphs shared back to
+  // vegvisr.org do not leak into external World members' accounts or #CHAT-REGLER rules.
+  if (actor.isSuperadmin || tags.has('#VEGVISR') || tags.has('#VEGVISR.ORG') || tags.has('VEGVISR')) {
+    out.add(PLATFORM_WORLD)
   }
   return out
 }

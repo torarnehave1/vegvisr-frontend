@@ -11261,10 +11261,18 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       });
     }catch(e){ app.innerHTML = '<p style="color:#b91c1c">Could not load products: ' + esc(e.message) + '</p>'; }
   }
-  function renderMdSimple(md){
-    return esc(md).replace(/^###\s+(.+)$/gm,'<h4>$1</h4>').replace(/^##\s+(.+)$/gm,'<h3>$1</h3>').replace(/^#\s+(.+)$/gm,'<h2>$1</h2>')
+  function renderMdSimple(md, skipImgUrl){
+    var src = String(md || '');
+    if (skipImgUrl) {
+      src = src.replace(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g, function(m, u){ return u === skipImgUrl ? '' : m; }).trim();
+    }
+    return esc(src)
+      .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,'<img src="$2" alt="$1" style="max-width:100%;border-radius:10px;margin:10px 0;display:block">')
+      .replace(/^###\s+(.+)$/gm,'<h4>$1</h4>').replace(/^##\s+(.+)$/gm,'<h3>$1</h3>').replace(/^#\s+(.+)$/gm,'<h2>$1</h2>')
       .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/\`([^\`]+)\`/g,'<code>$1</code>')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>').replace(/\n\n+/g,'</p><p>').replace(/\n/g,'<br>');
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')
+      .replace(/\[([^\]]+)\]\((mailto:[^\s)]+)\)/g,'<a href="$2">$1</a>')
+      .replace(/\n\n+/g,'</p><p>').replace(/\n/g,'<br>');
   }
   async function openProduct(u, sku){
     app.innerHTML = '<p class="lead">Loading content…</p>';
@@ -11278,10 +11286,11 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
         (p.download_url?'<p style="margin:14px 0"><a class="btn" href="'+esc(p.download_url)+'">Download PDF</a></p>':'');
       if(g && Array.isArray(g.nodes) && g.nodes.length){
         html += g.nodes.map(function(n){
+          var imgUrl = n.path && /^https?:\/\//.test(n.path) ? n.path : '';
           return '<article class="card" style="margin-top:16px;padding:20px">' +
             (n.label?'<h2 style="margin:0 0 10px">'+esc(n.label)+'</h2>':'') +
-            (n.path && /^https?:\/\//.test(n.path)?'<img src="'+esc(n.path)+'" alt="" style="max-width:100%;border-radius:10px;margin-bottom:12px">':'') +
-            '<div><p>' + renderMdSimple(n.info || '') + '</p></div></article>';
+            (imgUrl?'<img src="'+esc(imgUrl)+'" alt="" style="max-width:100%;border-radius:10px;margin-bottom:12px">':'') +
+            '<div><p>' + renderMdSimple(n.info || '', imgUrl) + '</p></div></article>';
         }).join('');
       } else {
         html += '<div class="empty">No content nodes added to this product yet.</div>';

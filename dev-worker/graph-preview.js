@@ -161,7 +161,7 @@ export async function handleGraphPreview(request, env, { validateAuth, hasScope,
     })
   }
 
-  const read = await gsGetGraph(env, id, { caller })
+  const read = await gsGetGraph(env, id, { caller, allowPublished: true })
   if (!read.ok) {
     return new Response(JSON.stringify({ error: 'Graph not found.' }), {
       status: read.status === 503 ? 503 : 404,

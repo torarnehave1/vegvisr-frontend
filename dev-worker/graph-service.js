@@ -505,7 +505,7 @@ export async function checkReadAccess(env, caller, graphId) {
     // as another user.
   }
 
-  const { store, error } = await storeFor(env, { graphId, actor: caller || null })
+  const { store, error } = await storeFor(env, { graphId, actor: caller || null, allowPublished: true })
   if (error) return error
   return guarded(async () => {
     const row = await store.getRow(graphId)
@@ -542,7 +542,7 @@ function ownerOf(row, meta) {
 export async function getGraph(env, id, opts = {}) {
   if (!id) return fail(ERR.INVALID_INPUT, 'Graph ID is required.')
 
-  const { store, error } = await storeFor(env, { graphId: id, actor: opts.caller ?? null })
+  const { store, error } = await storeFor(env, { graphId: id, actor: opts.caller ?? null, allowPublished: Boolean(opts.allowPublished) })
   if (error) return error
   return guarded(async () => {
   const result = await store.getRow(id)
@@ -3015,10 +3015,13 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
   }
   // Graphs shared INTO the caller's Worlds from a World whose store the caller cannot otherwise
   // use (graph_shares + world_access_grants: graph, graph_set, dynamic meta_area).
+  // In scope "mine" (all === false), ownWorldStores only ran WHERE createdBy = actor.email, so
+  // pass [] as ownStores here — otherwise a Superadmin founder of World B would skip graphs
+  // created by another email in World A and shared into World B (seenShared deduplicates).
   const ownWorldStores = stores.filter((s) => s.kind === 'world')
   const [sharedIn, grantedIn] = await Promise.all([
-    sharedInFor(env, actor, ownWorldStores),
-    grantedInFor(env, actor, ownWorldStores),
+    sharedInFor(env, actor, all ? ownWorldStores : []),
+    grantedInFor(env, actor, all ? ownWorldStores : []),
   ])
   const seenShared = new Set(rows.map((r) => r.id))
   for (const [home, list] of sharedIn) {

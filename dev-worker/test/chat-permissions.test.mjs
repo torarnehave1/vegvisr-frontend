@@ -34,7 +34,11 @@ describe('chat permissions', () => {
     const { env } = world()
     const r = await handleChatPermissions({ method: 'GET', token: 'sess-alice' }, env, deps())
     assert.equal(r.status, 200)
-    assert.deepEqual(r.body.permissions.map((p) => [p.scope, p.on, p.viaConnection, p.effective]), [['graph:publish', false, false, false]])
+    assert.deepEqual(
+      r.body.permissions.map((p) => [p.scope, p.on, p.viaConnection, p.effective]),
+      CHAT_OPT_IN_SCOPES.map((s) => [s, false, false, false]),
+    )
+    assert.equal(r.body.permissions[0].scope, 'graph:publish')
     assert.match(r.body.permissions[0].label, /not signed in/)
     assert.deepEqual(await scopesOf(env, 'sess-alice'), CONNECT_SCOPES)
   })
@@ -75,11 +79,11 @@ describe('chat permissions', () => {
     assert.deepEqual([r.body.permissions[0].on, r.body.permissions[0].viaConnection, r.body.permissions[0].effective], [false, true, true])
   })
 
-  test('refused: no token, an unknown token, another scope, a value that is not true or false', async () => {
+  test('refused: no token, an unknown token, an unknown/base scope, a value that is not true or false', async () => {
     const { env } = world()
     assert.equal((await handleChatPermissions({ method: 'GET', token: null }, env, deps())).status, 401)
     assert.equal((await handleChatPermissions({ method: 'POST', token: 'nope', body: { scope: 'graph:publish', on: true } }, env, deps())).status, 401)
-    for (const scope of ['graph:delete', 'chat:write', 'user:register', '']) {
+    for (const scope of ['graph:read', 'graph:write', 'admin:all', 'unknown:scope', '']) {
       const r = await handleChatPermissions({ method: 'POST', token: 'sess-alice', body: { scope, on: true } }, env, deps())
       assert.equal(r.status, 400, `${scope || '(empty)'} is refused`)
     }
@@ -88,9 +92,18 @@ describe('chat permissions', () => {
     assert.deepEqual(await readChatScopes(env, 'u-alice'), [])
   })
 
+  test('every opt-in scope (delete, contacts, chat, users) can be turned on and off individually', async () => {
+    const { env } = world()
+    await handleChatPermissions({ method: 'POST', token: 'sess-alice', body: { scope: 'contacts:read', on: true } }, env, deps())
+    await handleChatPermissions({ method: 'POST', token: 'sess-alice', body: { scope: 'chat:write', on: true } }, env, deps())
+    assert.deepEqual(await scopesOf(env, 'sess-alice'), ['graph:read', 'graph:write', 'chat:write', 'contacts:read'])
+    await handleChatPermissions({ method: 'POST', token: 'sess-alice', body: { scope: 'chat:write', on: false } }, env, deps())
+    assert.deepEqual(await scopesOf(env, 'sess-alice'), ['graph:read', 'graph:write', 'contacts:read'])
+  })
+
   test('a row for a scope that may not be given here counts for nothing', async () => {
     const { env, raw } = world()
-    raw.exec("INSERT INTO chat_permissions (user_id, scope, granted_at) VALUES ('u-alice', 'graph:delete', 1)")
+    raw.exec("INSERT INTO chat_permissions (user_id, scope, granted_at) VALUES ('u-alice', 'admin:all', 1)")
     assert.deepEqual(await readChatScopes(env, 'u-alice'), [])
     assert.deepEqual(await scopesOf(env, 'sess-alice'), CONNECT_SCOPES)
   })
