@@ -1,0 +1,9 @@
+node_modules/
+auth/
+messages.json
+.env
+lid-map.json
+contacts.json
+media/
+__pycache__/
+

@@ -28,11 +28,11 @@ import { storeUserApiKey, deleteUserApiKey, getUserApiKey } from './utils/secret
 // The providers the Access panel grants. `google` is the user_api_keys name for Gemini. Kimi runs on
 // Cloudflare's model catalog (env.AI) with no key of its own, so it can only be 'platform'.
 // Perplexity added 2026-12-01 when the panel replaced the dashboard's key section (it had a Perplexity key option).
-export const ACCESS_PROVIDERS = ['anthropic', 'openai', 'grok', 'google', 'perplexity', 'kimi']
+export const ACCESS_PROVIDERS = ['anthropic', 'openai', 'grok', 'google', 'perplexity', 'kimi', 'azure']
 export const KEY_PROVIDERS = ACCESS_PROVIDERS.filter((p) => p !== 'kimi')
 const KEYLESS = new Set(['kimi'])
 // Providers whose decrypted key /access/check returns (binding only): the caller makes the API call itself.
-const KEY_OVER_BINDING = new Set(['anthropic', 'openai'])
+export const KEY_OVER_BINDING = new Set(['anthropic', 'openai', 'azure', 'azure-endpoint'])
 const ASSIGNED_PREFIX = 'assigned:'
 
 let schemaReady = false
@@ -167,7 +167,7 @@ export async function listAccess(env) {
     env.DB.prepare(`SELECT user_id, provider, allowed, key_source, daily_limit_usd, granted_by, updated_at
                     FROM provider_access`).all(),
     env.DB.prepare(`SELECT user_id, provider, display_name, updated_at, last_used FROM user_api_keys
-                    WHERE provider IN ('anthropic','openai','grok','google','perplexity')`).all(),
+                    WHERE provider IN ('anthropic','openai','grok','google','perplexity','azure')`).all(),
     env.DB.prepare(`SELECT e.user_id, c.email, e.provider, e.action, e.actor, e.at FROM api_key_events e
                     LEFT JOIN config c ON c.user_id = e.user_id ORDER BY e.id DESC LIMIT 200`).all(),
   ])
@@ -268,7 +268,7 @@ export async function myAccess(env, userId) {
   const [limits, keys] = await Promise.all([
     env.DB.prepare(`SELECT provider, daily_limit_usd FROM provider_access WHERE user_id = ?1`).bind(userId).all(),
     env.DB.prepare(`SELECT provider, display_name, updated_at, last_used FROM user_api_keys WHERE user_id = ?1
-                    AND provider IN ('anthropic','openai','grok','google','gemini','perplexity')`).bind(userId).all(),
+                    AND provider IN ('anthropic','openai','grok','google','gemini','perplexity','azure','azure-endpoint')`).bind(userId).all(),
   ])
   // Access follows the key: a provider is open when a key for it exists (theirs or the administrator's).
   const has = new Set((keys.results || []).map((k) => k.provider))

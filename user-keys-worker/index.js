@@ -23,7 +23,8 @@
  */
 
 import { storeUserApiKey, getUserApiKey, deleteUserApiKey, listUserApiKeys } from './src/utils/secretsManager.js'
-import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, checkAccess, logKeyEvent, emailOf, ACCESS_PROVIDERS } from './src/access.js'
+import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, checkAccess, logKeyEvent, emailOf, ACCESS_PROVIDERS, KEY_OVER_BINDING } from './src/access.js'
+import { getWhatsAppConnection, saveWhatsAppConnection, deleteWhatsAppConnection, testWhatsAppConnection, proxyWhatsApp, whatsAppMediaLink } from './src/whatsapp.js'
 
 // CORS configuration (matches api-worker and anthropic-worker)
 const CORS_HEADERS = {
@@ -129,13 +130,16 @@ export default {
         // thing stopping arbitrary values from accumulating in the table — and worth saying
         // plainly: an IMAP password is a far more powerful credential than any of the six. Those
         // buy a model call; this one reads and writes every message in a mailbox.
-        const validProviders = ['openai', 'anthropic', 'google', 'grok', 'perplexity', 'proff']
+        const validProviders = ['openai', 'anthropic', 'google', 'grok', 'perplexity', 'proff', 'azure', 'azure-endpoint']
         const lowered = provider.toLowerCase()
         const isMailbox = /^imap:[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lowered)
         if (!validProviders.includes(lowered) && !isMailbox) {
           return jsonResponse({
             error: `Invalid provider. Must be one of: ${validProviders.join(', ')} — or "imap:<address>" for a mailbox password.`
           }, 400)
+        }
+        if (lowered === 'azure-endpoint' && !/^https:\/\/[a-z0-9.-]+/i.test(String(apiKey).trim())) {
+          return jsonResponse({ error: 'Azure endpoint must be an https:// URL (e.g. https://your-resource.openai.azure.com)' }, 400)
         }
 
         // Mailbox passwords are written only by agent-worker's set_mailbox_password, over the
@@ -146,13 +150,15 @@ export default {
           return jsonResponse({ error: 'Mailbox passwords can only be set through the agent (set_mailbox_password).' }, 403)
         }
 
-        // A key the Superadmin assigned in the Access panel is not the user's to replace.
-        if (!caller.viaBinding && await isAssignedKey(env, userId, lowered)) {
-          return jsonResponse({ error: 'This key was set by the administrator and cannot be changed here.' }, 403)
-        }
+        // Users may save their own key even if a Superadmin previously assigned one; doing so
+        // replaces the admin-assigned key with the user's own key. Non-binding callers cannot
+        // spoof an `assigned:` displayName.
+        const safeMetadata = caller.viaBinding
+          ? (metadata || {})
+          : { ...(metadata || {}), displayName: undefined }
 
         // Store encrypted key in D1 (includes metadata)
-        await storeUserApiKey(env, userId, provider, apiKey, metadata || {})
+        await storeUserApiKey(env, userId, provider, apiKey, safeMetadata)
         if (!isMailbox) {
           await logKeyEvent(env, userId, lowered, 'user_saved', caller.viaBinding ? 'agent-worker' : await emailOf(env, userId))
         }
@@ -274,7 +280,7 @@ export default {
         }
         const userId = (url.searchParams.get('userId') || '').trim()
         const provider = (url.searchParams.get('provider') || '').trim().toLowerCase()
-        if (!userId || !ACCESS_PROVIDERS.includes(provider)) return jsonResponse({ error: 'userId and a known provider are required' }, 400)
+        if (!userId || (!ACCESS_PROVIDERS.includes(provider) && !KEY_OVER_BINDING.has(provider))) return jsonResponse({ error: 'userId and a known provider are required' }, 400)
         return jsonResponse(await checkAccess(env, userId, provider))
       }
 
@@ -298,6 +304,57 @@ export default {
         if (path.startsWith('/admin/user-api-keys/') && request.method === 'DELETE') {
           const provider = decodeURIComponent(path.split('/')[3] || '').toLowerCase()
           const r = await deleteAssignedKey(env, admin, (url.searchParams.get('userId') || '').trim(), provider)
+          return jsonResponse(r.body, r.status)
+        }
+      }
+
+      // GET/PUT/DELETE /whatsapp/* — per-user local WhatsApp bridge connection & proxy.
+      if (path.startsWith('/whatsapp/')) {
+        const caller = await resolveCaller(request, env, url.searchParams.get('userId'))
+        if (!caller.ok) return caller.response
+        if (path === '/whatsapp/connection' && request.method === 'GET') {
+          return jsonResponse(await getWhatsAppConnection(env, caller.userId))
+        }
+        if (path === '/whatsapp/connection' && request.method === 'PUT') {
+          const r = await saveWhatsAppConnection(env, caller.userId, await request.json().catch(() => ({})))
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/connection' && request.method === 'DELETE') {
+          const r = await deleteWhatsAppConnection(env, caller.userId)
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/test' && request.method === 'POST') {
+          const r = await testWhatsAppConnection(env, caller.userId)
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/chats' && request.method === 'GET') {
+          const r = await proxyWhatsApp(env, caller.userId, 'GET', `/chats${url.search}`)
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/contacts' && request.method === 'GET') {
+          const r = await proxyWhatsApp(env, caller.userId, 'GET', `/contacts${url.search}`)
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/messages' && request.method === 'GET') {
+          const r = await proxyWhatsApp(env, caller.userId, 'GET', `/messages${url.search}`)
+          // Turn the bridge's signed play paths into full URLs on the user's bridge address.
+          if (r.status === 200 && Array.isArray(r.body?.messages)) {
+            const conn = await getWhatsAppConnection(env, caller.userId)
+            if (conn.bridgeUrl) {
+              r.body.messages = r.body.messages.map((m) =>
+                m.audio?.path ? { ...m, audio: { ...m.audio, url: `${conn.bridgeUrl}${m.audio.path}` } } : m,
+              )
+            }
+          }
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/media-link' && request.method === 'POST') {
+          const b = await request.json().catch(() => ({}))
+          const r = await whatsAppMediaLink(env, caller.userId, String(b.messageId || ''))
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/whatsapp/send' && request.method === 'POST') {
+          const r = await proxyWhatsApp(env, caller.userId, 'POST', '/send', await request.json().catch(() => ({})))
           return jsonResponse(r.body, r.status)
         }
       }
