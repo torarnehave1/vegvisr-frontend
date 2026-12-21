@@ -147,8 +147,21 @@ function saveMessages() {
   }
 }
 
+function unwrapMessage(m) {
+  let msg = m?.message
+  for (let i = 0; i < 4 && msg; i++) {
+    if (msg.ephemeralMessage?.message) msg = msg.ephemeralMessage.message
+    else if (msg.viewOnceMessage?.message) msg = msg.viewOnceMessage.message
+    else if (msg.viewOnceMessageV2?.message) msg = msg.viewOnceMessageV2.message
+    else if (msg.viewOnceMessageV2Extension?.message) msg = msg.viewOnceMessageV2Extension.message
+    else if (msg.documentWithCaptionMessage?.message) msg = msg.documentWithCaptionMessage.message
+    else break
+  }
+  return msg || null
+}
+
 function extractText(msg) {
-  const m = msg?.message
+  const m = unwrapMessage(msg)
   if (!m) return ''
   return (
     m.conversation ||
@@ -174,7 +187,25 @@ function recordMessage(m) {
   const chat = m.key?.remoteJid || ''
   if (!chat || !m.key?.id) return
   if (messages.some((x) => x.id === m.key.id)) return
-  const audio = audioPartOf(m)
+  const media = mediaPartOf(m)
+  const rawMsg = unwrapMessage(m) || m.message || {}
+  const fallbackType = Object.keys(rawMsg).find((k) => k !== 'messageContextInfo') || Object.keys(rawMsg)[0] || 'unknown'
+  const type = media ? `${media.kind}Message` : fallbackType
+  const extra = {}
+  if (media?.kind === 'audio') {
+    extra.audio = { seconds: media.part.seconds || null, mimetype: media.part.mimetype || null, ptt: Boolean(media.part.ptt), file: null }
+  } else if (media?.kind === 'image') {
+    extra.image = { mimetype: media.part.mimetype || null, width: media.part.width || null, height: media.part.height || null, file: null }
+  } else if (media?.kind === 'video') {
+    extra.video = {
+      seconds: media.part.seconds || null,
+      mimetype: media.part.mimetype || null,
+      width: media.part.width || null,
+      height: media.part.height || null,
+      gifPlayback: Boolean(media.part.gifPlayback),
+      file: null,
+    }
+  }
   messages.push({
     id: m.key.id,
     chat,
@@ -182,8 +213,8 @@ function recordMessage(m) {
     sender: m.key.fromMe ? (selfJid || 'me') : (m.key.participant || chat),
     pushName: m.pushName || null,
     text,
-    type: audio ? 'audioMessage' : (Object.keys(m.message || {}).find((k) => k !== 'messageContextInfo') || Object.keys(m.message || {})[0] || 'unknown'),
-    ...(audio ? { audio: { seconds: audio.seconds || null, mimetype: audio.mimetype || null, ptt: Boolean(audio.ptt), file: null } } : {}),
+    type,
+    ...extra,
     timestamp: m.messageTimestamp
       ? new Date(Number(m.messageTimestamp) * 1000).toISOString()
       : new Date().toISOString(),
@@ -193,39 +224,106 @@ function recordMessage(m) {
   }
 }
 
-// The audio part of a message: a voice note / audio message, or a document that is an audio file.
+// The audio, image, or video part of a message (including document attachments with matching MIME).
 function audioPartOf(m) {
-  const msg = m?.message
+  const msg = unwrapMessage(m)
   if (!msg) return null
   if (msg.audioMessage) return msg.audioMessage
-  const doc = msg.documentMessage || msg.documentWithCaptionMessage?.message?.documentMessage
+  const doc = msg.documentMessage
   if (doc && String(doc.mimetype || '').startsWith('audio/')) return doc
   return null
 }
 
-function extFor(mimetype) {
-  const t = String(mimetype || '').split(';')[0].trim()
-  return { 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'm4a', 'audio/x-m4a': 'm4a', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/webm': 'webm', 'audio/flac': 'flac' }[t] || 'ogg'
+function imagePartOf(m) {
+  const msg = unwrapMessage(m)
+  if (!msg) return null
+  if (msg.imageMessage) return msg.imageMessage
+  const doc = msg.documentMessage
+  if (doc && String(doc.mimetype || '').startsWith('image/')) return doc
+  return null
 }
 
-// Download the audio right away (WhatsApp media links expire) and keep it under ./media.
-async function saveAudio(m) {
+function videoPartOf(m) {
+  const msg = unwrapMessage(m)
+  if (!msg) return null
+  if (msg.videoMessage) return msg.videoMessage
+  const doc = msg.documentMessage
+  if (doc && String(doc.mimetype || '').startsWith('video/')) return doc
+  return null
+}
+
+function mediaPartOf(m) {
   const audio = audioPartOf(m)
-  if (!audio || !m.key?.id) return
+  if (audio) return { kind: 'audio', part: audio }
+  const image = imagePartOf(m)
+  if (image) return { kind: 'image', part: image }
+  const video = videoPartOf(m)
+  if (video) return { kind: 'video', part: video }
+  return null
+}
+
+const MEDIA_MIME_BY_EXT = {
+  ogg: 'audio/ogg',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  webm: 'audio/webm',
+  flac: 'audio/flac',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  '3gp': 'video/3gpp',
+}
+
+function extFor(mimetype, kind = 'audio') {
+  const t = String(mimetype || '').split(';')[0].trim().toLowerCase()
+  const map = {
+    'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'm4a',
+    'audio/x-m4a': 'm4a', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/webm': 'webm', 'audio/flac': 'flac',
+    'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+    'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/x-m4v': 'm4v', 'video/webm': 'webm', 'video/3gpp': '3gp',
+  }
+  if (map[t]) return map[t]
+  if (kind === 'image') return 'jpg'
+  if (kind === 'video') return 'mp4'
+  return 'ogg'
+}
+
+const MAX_MEDIA_BYTES = Number(process.env.MAX_MEDIA_BYTES || 100 * 1024 * 1024)
+
+// Download audio, images, and videos right away (WhatsApp media links expire) and keep them under ./media.
+async function saveMedia(m) {
+  const media = mediaPartOf(m)
+  if (!media || !m.key?.id) return
+  const { kind, part } = media
+  const declaredLen = Number(part.fileLength || 0)
+  if (declaredLen > MAX_MEDIA_BYTES) {
+    console.warn(`${new Date().toISOString()} Skipping ${kind} ${m.key.id}: ${declaredLen} bytes exceeds ${MAX_MEDIA_BYTES}`)
+    return
+  }
   try {
     const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage })
+    if (!buf?.length || buf.length > MAX_MEDIA_BYTES) {
+      console.warn(`${new Date().toISOString()} Skipping ${kind} ${m.key.id}: downloaded size ${buf?.length || 0} invalid`)
+      return
+    }
     fs.mkdirSync(MEDIA_DIR, { recursive: true })
     const safeId = String(m.key.id).replace(/[^A-Za-z0-9_-]/g, '')
-    const file = `${safeId}.${extFor(audio.mimetype)}`
+    const file = `${safeId}.${extFor(part.mimetype, kind)}`
     fs.writeFileSync(path.join(MEDIA_DIR, file), buf)
     const entry = messages.find((x) => x.id === m.key.id)
     if (entry) {
-      entry.audio = { ...(entry.audio || {}), file, bytes: buf.length }
+      entry[kind] = { ...(entry[kind] || {}), file, bytes: buf.length }
       saveMessages()
     }
-    console.log(`${new Date().toISOString()} Saved audio ${file} (${buf.length} bytes)`)
+    console.log(`${new Date().toISOString()} Saved ${kind} ${file} (${buf.length} bytes)`)
   } catch (e) {
-    console.error(`${new Date().toISOString()} Could not download audio ${m.key.id}:`, e?.message || e)
+    console.error(`${new Date().toISOString()} Could not download ${kind} ${m.key.id}:`, e?.message || e)
   }
 }
 
@@ -346,7 +444,7 @@ async function startWhatsApp() {
       const before = messages.length
       recordMessage(m)
       if (messages.length > before) added = true
-      if (audioPartOf(m)) saveAudio(m)
+      if (mediaPartOf(m)) saveMedia(m)
     }
     if (added) saveMessages()
     if (cChanged) saveContacts()
@@ -428,11 +526,12 @@ const server = http.createServer(async (req, res) => {
     })
   }
 
-  // Signed, short-lived audio download (no bearer): /media/<file>?exp=<unix>&sig=<hmac>.
-  // Lets the audio portfolio import fetch the file without ever seeing the bridge key.
-  const mediaMatch = url.pathname.match(/^\/media\/([A-Za-z0-9_-]+\.(ogg|mp3|m4a|wav|webm|flac))$/)
-  if (mediaMatch && req.method === 'GET') {
+  // Signed, short-lived media download (no bearer): /media/<file>?exp=<unix>&sig=<hmac>.
+  // Serves audio, images, and videos with inline disposition and HTTP Range support for smooth playback.
+  const mediaMatch = url.pathname.match(/^\/media\/([A-Za-z0-9_-]+\.(ogg|mp3|m4a|wav|webm|flac|jpg|jpeg|png|webp|gif|mp4|m4v|mov|3gp))$/i)
+  if (mediaMatch && (req.method === 'GET' || req.method === 'HEAD')) {
     const file = mediaMatch[1]
+    const ext = mediaMatch[2].toLowerCase()
     const exp = Number(url.searchParams.get('exp') || 0)
     const sig = String(url.searchParams.get('sig') || '')
     const good = signMedia(file, exp)
@@ -440,9 +539,44 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 403, { error: 'Link expired or invalid' })
     }
     const full = path.join(MEDIA_DIR, file)
-    if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Audio file not found' })
-    const types = { ogg: 'audio/ogg', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', webm: 'audio/webm', flac: 'audio/flac' }
-    res.writeHead(200, { 'Content-Type': types[mediaMatch[2]], 'Content-Length': fs.statSync(full).size, 'Content-Disposition': `attachment; filename="${file}"` })
+    if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Media file not found' })
+    const size = fs.statSync(full).size
+    let contentType = MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream'
+    if (ext === 'webm') {
+      const entry = messages.find((x) => x.video?.file === file)
+      if (entry) contentType = 'video/webm'
+    }
+    const commonHeaders = {
+      'Content-Type': contentType,
+      'Accept-Ranges': 'bytes',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'private, max-age=3600',
+      'Content-Disposition': `inline; filename="${file}"`,
+    }
+    const range = req.headers.range
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim())
+      if (!m || (!m[1] && !m[2])) {
+        res.writeHead(416, { ...commonHeaders, 'Content-Range': `bytes */${size}` })
+        return res.end()
+      }
+      let start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]))
+      let end = m[2] && m[1] ? Number(m[2]) : size - 1
+      if (start >= size || start > end || end < 0) {
+        res.writeHead(416, { ...commonHeaders, 'Content-Range': `bytes */${size}` })
+        return res.end()
+      }
+      end = Math.min(end, size - 1)
+      res.writeHead(206, {
+        ...commonHeaders,
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+        'Content-Length': end - start + 1,
+      })
+      if (req.method === 'HEAD') return res.end()
+      return fs.createReadStream(full, { start, end }).pipe(res)
+    }
+    res.writeHead(200, { ...commonHeaders, 'Content-Length': size })
+    if (req.method === 'HEAD') return res.end()
     return fs.createReadStream(full).pipe(res)
   }
 
@@ -464,7 +598,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 401, { error: 'Unauthorized: provide Authorization: Bearer <WHATSAPP_BRIDGE_KEY>' })
   }
 
-  // POST /media-link { messageId } -> a signed path to the saved audio of that message.
+  // POST /media-link { messageId } -> a signed path to the saved audio, image, or video of that message.
   if (url.pathname === '/media-link' && req.method === 'POST') {
     let body
     try {
@@ -474,17 +608,31 @@ const server = http.createServer(async (req, res) => {
     }
     const entry = messages.find((x) => x.id === String(body.messageId || ''))
     if (!entry) return sendJson(res, 404, { error: 'No message with that id' })
-    if (!entry.audio && entry.type !== 'audioMessage') return sendJson(res, 400, { error: 'That message has no audio' })
-    if (!entry.audio?.file || !fs.existsSync(path.join(MEDIA_DIR, entry.audio.file))) {
-      return sendJson(res, 404, { error: 'The audio of this message was not saved (it arrived before audio saving was turned on, or the download failed). Forward it again.' })
+    const kind =
+      entry.audio || entry.type === 'audioMessage'
+        ? 'audio'
+        : entry.image || entry.type === 'imageMessage'
+          ? 'image'
+          : entry.video || entry.type === 'videoMessage'
+            ? 'video'
+            : null
+    if (!kind) return sendJson(res, 400, { error: 'That message has no audio, image, or video' })
+    const media = entry[kind]
+    if (!media?.file || !fs.existsSync(path.join(MEDIA_DIR, media.file))) {
+      return sendJson(res, 404, { error: `The ${kind} of this message was not saved (it arrived before ${kind} saving was turned on, or the download failed). Forward it again.` })
     }
     const exp = Math.floor(Date.now() / 1000) + MEDIA_LINK_TTL_SEC
-    const file = entry.audio.file
+    const file = media.file
     return sendJson(res, 200, {
+      kind,
       path: `/media/${file}?exp=${exp}&sig=${signMedia(file, exp)}`,
       fileName: file,
-      seconds: entry.audio.seconds,
-      bytes: entry.audio.bytes || null,
+      mimetype: media.mimetype || null,
+      seconds: media.seconds ?? null,
+      width: media.width ?? null,
+      height: media.height ?? null,
+      bytes: media.bytes || null,
+      caption: entry.text || '',
       chat: entry.chat,
       sender: entry.pushName || entry.sender,
       timestamp: entry.timestamp,
@@ -559,12 +707,18 @@ const server = http.createServer(async (req, res) => {
     if (query) {
       filtered = filtered.filter((m) => (m.text || '').toLowerCase().includes(query))
     }
-    // Saved audio gets a signed play path (24 h), so the chat can show a player.
+    // Saved audio, images, and videos get a signed path (24 h), so the chat can render them directly.
     const playExp = Math.floor(Date.now() / 1000) + Number(process.env.PLAY_LINK_TTL_SEC || 86400)
-    const withPlay = (m) =>
-      m.audio?.file && fs.existsSync(path.join(MEDIA_DIR, m.audio.file))
-        ? { ...m, audio: { ...m.audio, path: `/media/${m.audio.file}?exp=${playExp}&sig=${signMedia(m.audio.file, playExp)}` } }
-        : m
+    const withPlay = (m) => {
+      let out = m
+      for (const k of ['audio', 'image', 'video']) {
+        const f = out[k]?.file
+        if (f && fs.existsSync(path.join(MEDIA_DIR, f))) {
+          out = { ...out, [k]: { ...out[k], path: `/media/${f}?exp=${playExp}&sig=${signMedia(f, playExp)}` } }
+        }
+      }
+      return out
+    }
     return sendJson(res, 200, {
       messages: filtered.slice(-limit).reverse().map(withPlay),
       total: filtered.length,

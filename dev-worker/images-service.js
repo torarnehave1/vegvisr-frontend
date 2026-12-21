@@ -689,9 +689,39 @@ export function albumForActor(actor) {
 }
 
 /**
+ * Sniff image or video bytes from magic numbers (JPEG, PNG, WebP, GIF, MP4/M4V/MOV, WebM).
+ * Returns { ext, mime, kind: 'image' | 'video' } or null.
+ */
+export function sniffMediaBytes(bytes) {
+  if (!bytes || bytes.length < 12) return null
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { ext: 'jpg', mime: 'image/jpeg', kind: 'image' }
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return { ext: 'png', mime: 'image/png', kind: 'image' }
+  const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3])
+  const webp = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11])
+  if (riff === 'RIFF' && webp === 'WEBP') return { ext: 'webp', mime: 'image/webp', kind: 'image' }
+  const gif = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5])
+  if (gif === 'GIF87a' || gif === 'GIF89a') return { ext: 'gif', mime: 'image/gif', kind: 'image' }
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11])
+    if (brand === 'qt  ') return { ext: 'mov', mime: 'video/quicktime', kind: 'video' }
+    if (brand === 'M4V ') return { ext: 'm4v', mime: 'video/mp4', kind: 'video' }
+    return { ext: 'mp4', mime: 'video/mp4', kind: 'video' }
+  }
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return { ext: 'webm', mime: 'video/webm', kind: 'video' }
+  }
+  return null
+}
+
+const MAX_WHATSAPP_MEDIA_BYTES = 40 * 1024 * 1024
+
+/**
  * Store the bytes through photos-worker, as the authenticated user.
  */
-export async function uploadImage(env, { bytes, actor, type = { ext: 'jpg', mime: 'image/jpeg' }, album = null }) {
+export async function uploadImage(
+  env,
+  { bytes, actor, type = { ext: 'jpg', mime: 'image/jpeg' }, album = null, displayName = null, tags = null, filenamePrefix = 'mcp' },
+) {
   if (!env.PHOTOS_WORKER?.fetch) {
     return fail(ERR.INTERNAL_ERROR, 'The PHOTOS_WORKER service binding is not configured on this worker.')
   }
@@ -706,13 +736,15 @@ export async function uploadImage(env, { bytes, actor, type = { ext: 'jpg', mime
 
   // photos-worker builds the stored name as `${filename}.${ext of the File's name}`, so the
   // stem must NOT carry .jpg itself — that is where the `.jpg.jpg` keys in the album came from.
-  const stem = `mcp-${Date.now()}`
+  const stem = `${filenamePrefix}-${Date.now()}`
   const form = new FormData()
   form.append('file', new File([bytes], `${stem}.${type.ext}`, { type: type.mime }))
   form.append('filename', stem)
-  // `album` lets media-upload-service put a reel in its Instagram account's album; images keep
-  // the caller's own.
+  // `album` lets callers place media in a named album (e.g. Instagram reels or WhatsApp);
+  // default images keep the caller's own mcp-* album.
   form.append('album', album || albumForActor(actor))
+  if (displayName) form.append('displayName', String(displayName).slice(0, 200))
+  if (Array.isArray(tags) && tags.length) form.append('tags', JSON.stringify(tags))
 
   const res = await env.PHOTOS_WORKER.fetch('https://vegvisr-photos-worker/upload', {
     method: 'POST',
@@ -730,7 +762,63 @@ export async function uploadImage(env, { bytes, actor, type = { ext: 'jpg', mime
 
   const url = data.urls?.[0] || null
   if (!url) return fail(ERR.INTERNAL_ERROR, 'The upload succeeded but returned no URL.')
-  return { ok: true, url }
+  return { ok: true, url, album: data.album || album || albumForActor(actor) }
+}
+
+/**
+ * Download an image or video from a signed WhatsApp bridge URL and save it into a Vegvisr photo album.
+ */
+export async function importWhatsAppMediaToAlbum(
+  env,
+  { actor, url, album = 'WhatsApp', displayName = null, tags = ['WhatsApp'] },
+) {
+  if (!actor || actor.anonymous) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
+  const rawUrl = String(url || '').trim()
+  if (!/^https:\/\/\S+$/i.test(rawUrl)) return fail(ERR.INVALID_INPUT, 'Media URL must be an https address.')
+  const targetAlbum = String(album || 'WhatsApp').trim().slice(0, 80) || 'WhatsApp'
+
+  let res
+  try {
+    res = await fetch(rawUrl, { redirect: 'follow' })
+  } catch (e) {
+    return fail(ERR.INTERNAL_ERROR, `Could not download WhatsApp media: ${e.message}`)
+  }
+  if (!res.ok) {
+    return fail(ERR.INTERNAL_ERROR, `WhatsApp bridge returned HTTP ${res.status} when downloading the media.`)
+  }
+  const declared = Number(res.headers.get('content-length') || 0)
+  if (declared > MAX_WHATSAPP_MEDIA_BYTES) {
+    return fail(ERR.INVALID_INPUT, `Media file is ${declared} bytes; the maximum supported size is 40 MB.`)
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer())
+  if (!bytes.byteLength) return fail(ERR.INVALID_INPUT, 'Downloaded WhatsApp media file is empty.')
+  if (bytes.byteLength > MAX_WHATSAPP_MEDIA_BYTES) {
+    return fail(ERR.INVALID_INPUT, `Media file is ${bytes.byteLength} bytes; the maximum supported size is 40 MB.`)
+  }
+  const type = sniffMediaBytes(bytes)
+  if (!type) {
+    return fail(ERR.INVALID_INPUT, 'Unsupported WhatsApp media format (expected JPEG, PNG, WebP, GIF, MP4, MOV, M4V, or WebM).')
+  }
+
+  const stored = await uploadImage(env, {
+    bytes,
+    actor,
+    type,
+    album: targetAlbum,
+    displayName,
+    tags,
+    filenamePrefix: 'whatsapp',
+  })
+  if (!stored.ok) return stored
+  return {
+    ok: true,
+    url: stored.url,
+    album: stored.album || targetAlbum,
+    kind: type.kind,
+    contentType: type.mime,
+    bytes: bytes.byteLength,
+    displayName: displayName || null,
+  }
 }
 
 function countOccurrences(haystack, needle) {

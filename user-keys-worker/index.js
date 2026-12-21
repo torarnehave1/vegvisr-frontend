@@ -337,13 +337,17 @@ export default {
         }
         if (path === '/whatsapp/messages' && request.method === 'GET') {
           const r = await proxyWhatsApp(env, caller.userId, 'GET', `/messages${url.search}`)
-          // Turn the bridge's signed play paths into full URLs on the user's bridge address.
+          // Turn the bridge's signed media paths (audio, image, video) into full URLs on the user's bridge address.
           if (r.status === 200 && Array.isArray(r.body?.messages)) {
             const conn = await getWhatsAppConnection(env, caller.userId)
             if (conn.bridgeUrl) {
-              r.body.messages = r.body.messages.map((m) =>
-                m.audio?.path ? { ...m, audio: { ...m.audio, url: `${conn.bridgeUrl}${m.audio.path}` } } : m,
-              )
+              r.body.messages = r.body.messages.map((m) => {
+                let out = m
+                for (const k of ['audio', 'image', 'video']) {
+                  if (out[k]?.path) out = { ...out, [k]: { ...out[k], url: `${conn.bridgeUrl}${out[k].path}` } }
+                }
+                return out
+              })
             }
           }
           return jsonResponse(r.body, r.status)

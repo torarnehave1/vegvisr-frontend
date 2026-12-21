@@ -12718,7 +12718,11 @@ export function registerWorkerTools(server, getContext, discovered) {
     'list_whatsapp_messages',
     {
       title: 'List WhatsApp messages',
-      description: 'Read or search WhatsApp messages from your connected WhatsApp bridge (configured under Tilkoblinger → WhatsApp in vegr.ai). Saved audio messages come with a "▶ Spill av" link (valid 24 hours) — include those markdown links unchanged in your answer, so the person can play the audio right in the chat.',
+      description:
+        'Read or search WhatsApp messages from your connected WhatsApp bridge (configured under Tilkoblinger → WhatsApp in vegr.ai). ' +
+        'Saved media messages come with links valid for 24 hours: audio as "[▶ Spill av ...](url)", images as "![...](url)", and videos as "[▶ Se video ...](url)" — ' +
+        'include those markdown links and images unchanged in your answer so the person can view images and play audio/video right in the chat. ' +
+        'Use whatsapp_media_to_album to save a chosen image or video permanently into the WhatsApp photo album.',
       inputSchema: {
         chat: z.string().optional().describe('Optional phone number or WhatsApp JID to filter by (e.g. 47515374243903@lid or +4747339259).'),
         query: z.string().optional().describe('Optional text search query.'),
@@ -12737,13 +12741,24 @@ export function registerWorkerTools(server, getContext, discovered) {
       if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
       const msgs = r.data.messages || []
       const fmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+      const safeLabel = (s) => String(s || 'WhatsApp').replace(/[\[\]\r\n]+/g, ' ').trim() || 'WhatsApp'
       const lines = msgs.length
         ? msgs.map((m) => {
             const who = m.fromMe ? 'You' : (m.pushName || m.sender)
+            const caption = m.text ? ` ${m.text}` : ''
             if (m.audio) {
               const len = m.audio.seconds ? ` ${fmt(m.audio.seconds)}` : ''
               const play = m.audio.url ? ` [▶ Spill av${len}](${m.audio.url})` : (m.audio.file ? '' : ' (audio not saved)')
               return `• [${m.timestamp}] ${who}: [audio${len}]${play} (messageId ${m.id})`
+            }
+            if (m.image) {
+              const img = m.image.url ? ` ![Bilde fra ${safeLabel(who)}](${m.image.url})` : (m.image.file ? '' : ' (image not saved)')
+              return `• [${m.timestamp}] ${who}: [image]${caption}${img} (messageId ${m.id})`
+            }
+            if (m.video) {
+              const len = m.video.seconds ? ` ${fmt(m.video.seconds)}` : ''
+              const play = m.video.url ? ` [▶ Se video${len}](${m.video.url})` : (m.video.file ? '' : ' (video not saved)')
+              return `• [${m.timestamp}] ${who}: [video${len}]${caption}${play} (messageId ${m.id})`
             }
             return `• [${m.timestamp}] ${who}: ${m.text || `[${m.type}]`} (messageId ${m.id})`
           })
@@ -12813,6 +12828,64 @@ export function registerWorkerTools(server, getContext, discovered) {
       if (!r.ok) return fromService(r)
       const out = { success: true, recordingId: String(r.recordingId || ''), name: String(r.name || finalName), seconds: d.seconds ?? null }
       return ok(out, `Imported WhatsApp audio "${out.name}" into your audio portfolio — recordingId ${out.recordingId}. Pass it to transcribe_contact_recording to get the text.`)
+    },
+  )
+
+  server.registerTool(
+    'whatsapp_media_to_album',
+    {
+      title: 'Save a WhatsApp image or video to a photo album',
+      description:
+        'Copy ONE image or video from a WhatsApp message on your connected WhatsApp bridge into a permanent ' +
+        'Vegvisr photo album (defaults to "WhatsApp") and return its permanent CDN URL. Find the messageId with ' +
+        'list_whatsapp_messages (images show as [image], videos as [video]). Include the returned markdown image ' +
+        'or video link unchanged in your answer so the user sees it directly in chat. Requires the graph:write scope.',
+      inputSchema: {
+        messageId: z.string().min(1).describe('The WhatsApp messageId from list_whatsapp_messages.'),
+        album: z.string().min(1).max(80).optional().describe('Photo album name (created automatically if new). Defaults to "WhatsApp".'),
+        displayName: z.string().max(200).optional().describe('Optional display name in the album. Defaults to date, sender and message id.'),
+        tags: z.array(z.string().max(60)).max(10).optional().describe('Optional tags ("WhatsApp" is always added).'),
+      },
+      annotations: ADDITIVE_WRITE,
+    },
+    async ({ messageId, album, displayName, tags }) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const link = await callWhatsApp(env, actor, 'POST', '/whatsapp/media-link', { messageId })
+      if (!link.ok) return err(gs.ERR.INTERNAL_ERROR, link.error)
+      const d = link.data
+      if (d.kind === 'audio') {
+        return err(gs.ERR.INVALID_INPUT, 'That WhatsApp message is audio — use whatsapp_audio_to_portfolio instead.')
+      }
+      const who = String(d.sender || 'WhatsApp').replace(/[^\p{L}\p{N} ._-]/gu, '').trim().slice(0, 60) || 'WhatsApp'
+      const date = String(d.timestamp || '').slice(0, 10)
+      const finalName = displayName || `${date ? `${date} ` : ''}WhatsApp ${who} ${messageId.slice(0, 8)}`
+      const targetAlbum = String(album || 'WhatsApp').trim() || 'WhatsApp'
+      const allTags = Array.from(new Set(['WhatsApp', ...(d.kind ? [d.kind] : []), ...(tags || [])])).slice(0, 10)
+      const saved = await images.importWhatsAppMediaToAlbum(env, {
+        actor,
+        url: d.url,
+        album: targetAlbum,
+        displayName: finalName,
+        tags: allTags,
+      })
+      if (!saved.ok) return fromService(saved)
+      const safeLabel = finalName.replace(/[\[\]\r\n]+/g, ' ').trim() || 'WhatsApp'
+      const preview = saved.kind === 'video' ? `[▶ Se video: ${safeLabel}](${saved.url})` : `![${safeLabel}](${saved.url})`
+      const out = {
+        success: true,
+        url: saved.url,
+        album: saved.album,
+        kind: saved.kind,
+        contentType: saved.contentType,
+        bytes: saved.bytes,
+        displayName: finalName,
+        messageId,
+      }
+      return ok(out, `Saved WhatsApp ${saved.kind} "${finalName}" to album "${saved.album}".\n${preview}`)
     },
   )
 
