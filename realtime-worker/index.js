@@ -1041,8 +1041,8 @@ async function resolveEffectiveEmail(request, auth, asUserOverride) {
   if (!asUser || asUser === auth.email) {
     return { ok: true, email: auth.email, isImpersonating: false }
   }
-  if (auth.role !== 'Superadmin') {
-    return { ok: false, status: 403, error: 'Superadmin access required to act on behalf of another user' }
+  if (!auth.isSystemOwner) {
+    return { ok: false, status: 403, error: 'System Owner access required to act on behalf of another user' }
   }
   return { ok: true, email: asUser, isImpersonating: true }
 }
@@ -1101,7 +1101,7 @@ function meetingIdFromSharedKey(key) {
 }
 
 async function canReadSharedRecording(key, auth, eff, env) {
-  if (auth.role === 'Superadmin' && !eff.isImpersonating) return true
+  if (auth.isSystemOwner && !eff.isImpersonating) return true
   const meetingId = meetingIdFromSharedKey(key)
   if (!meetingId) return false
   try {
@@ -2348,7 +2348,7 @@ const worker = {
         // RealtimeKit app, where every meeting is theirs by construction.
         // Fails CLOSED: if ownership cannot be read, nothing is listed.
         const onSharedApp = appId === env.REALTIMEKIT_APP_ID
-        const filterByOwnership = onSharedApp && auth.role !== 'Superadmin'
+        const filterByOwnership = onSharedApp && !auth.isSystemOwner
         let visible = allMeetings
         if (filterByOwnership) {
           const owned = new Set()
@@ -2663,7 +2663,7 @@ const worker = {
         // Hoisted so the shared-bucket branch below and the RealtimeKit branch
         // further down apply one and the same ownership rule. A Superadmin's own
         // (non-impersonated) view stays unfiltered over the legacy central store.
-        const filterByOwnership = eff.isImpersonating || auth.role !== 'Superadmin'
+        const filterByOwnership = eff.isImpersonating || !auth.isSystemOwner
         const ownedMeetingIds = new Set()
         if (filterByOwnership) {
           try {

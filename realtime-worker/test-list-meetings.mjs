@@ -26,12 +26,13 @@ function world({ ownershipTable = true } = {}) {
     cf_account_id TEXT, cf_api_token TEXT, cf_rtk_app_id TEXT, cf_rtk_token TEXT, cf_r2_account_id TEXT,
     cf_r2_bucket TEXT, cf_r2_access_key_id TEXT, cf_r2_secret TEXT, cf_r2_public_base TEXT,
     cf_kv_namespace_id TEXT, cf_kv_token TEXT)`)
-  const user = d.prepare('INSERT INTO config(email, user_id, Role, emailVerificationToken, data, cf_rtk_app_id, cf_rtk_token) VALUES (?,?,?,?,?,?,?)')
-  user.run('alice@example.com', 'u-alice', 'User', 'sess-alice', JSON.stringify({ realtime: { personalMeetingId: 'm-alice-personal' } }), null, null)
-  user.run('bob@example.com', 'u-bob', 'Admin', 'sess-bob', '{}', null, null)
-  user.run('root@example.com', 'u-root', 'Superadmin', 'sess-root', '{}', null, null)
-  user.run('own@example.com', 'u-own', 'User', 'sess-own', '{}', 'own-app', 'own-tok')
-  user.run('nobody@example.com', 'u-nobody', 'User', 'sess-nobody', '{}', null, null)
+  const user = d.prepare('INSERT INTO config(email, user_id, Role, Systemowner, emailVerificationToken, data, cf_rtk_app_id, cf_rtk_token) VALUES (?,?,?,?,?,?,?,?)')
+  user.run('alice@example.com', 'u-alice', 'User', 0, 'sess-alice', JSON.stringify({ realtime: { personalMeetingId: 'm-alice-personal' } }), null, null)
+  user.run('bob@example.com', 'u-bob', 'Admin', 0, 'sess-bob', '{}', null, null)
+  user.run('root@example.com', 'u-root', 'Superadmin', 0, 'sess-root', '{}', null, null)
+  user.run('owner@example.com', 'u-owner', 'Superadmin', 1, 'sess-owner', '{}', null, null)
+  user.run('own@example.com', 'u-own', 'User', 0, 'sess-own', '{}', 'own-app', 'own-tok')
+  user.run('nobody@example.com', 'u-nobody', 'User', 0, 'sess-nobody', '{}', null, null)
   if (ownershipTable) {
     d.exec('CREATE TABLE meeting_ownership(meeting_id TEXT PRIMARY KEY, owner_email TEXT, room_type TEXT)')
     const own = d.prepare('INSERT INTO meeting_ownership VALUES (?,?,?)')
@@ -91,8 +92,14 @@ await check('a user who owns nothing sees nothing', async () => {
   assert.equal(r.status, 200)
 })
 
-await check('a Superadmin sees every meeting in the app', async () => {
+await check('a non-Systemowner Superadmin is filtered like any other user', async () => {
   const r = await list(world(), 'sess-root')
+  assert.deepEqual(r.ids, [])
+  assert.equal(r.filtered, true)
+})
+
+await check('the Systemowner sees every meeting in the app', async () => {
+  const r = await list(world(), 'sess-owner')
   assert.deepEqual(r.ids, APP_MEETINGS.map((m) => m.id))
   assert.equal(r.filtered, false)
 })
