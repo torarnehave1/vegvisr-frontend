@@ -48,6 +48,7 @@ import * as mediaUpload from '../media-upload-service.js'
 import * as nodeUpload from '../node-upload-service.js'
 import * as vemotion from '../vemotion-service.js'
 import * as speech from '../speech-service.js'
+import * as chatHistory from '../chat-history-service.js'
 import * as realtime from '../realtime-service.js'
 import * as youtube from '../youtube-service.js'
 import * as webSearch from '../web-search-service.js'
@@ -12703,6 +12704,130 @@ document.querySelectorAll('[data-stripe-price="${product.priceId}"]').forEach((b
       )
     },
   )
+
+  // ── Chat history (read-only, chat-history-worker) ───────────────────────
+  server.registerTool(
+    'list_chat_history',
+    {
+      title: 'List your saved chats (Garnet, Agent-Builder, and other clients)',
+      description:
+        'List your own saved chat sessions from chat-history-worker, newest first: Garnet ' +
+        '(provider "garnet"), Agent-Builder / VEGR.AI chat (provider "agent"), and other clients ' +
+        'that keep conversations there. Filter by provider, by graph, or by a word in the title. ' +
+        'Returns session ids to pass to read_chat_history_session. Only your own sessions are ' +
+        'visible, and reading changes nothing. Requires the graph:read scope.',
+      inputSchema: {
+        provider: z.string().max(40).optional().describe('Which client\'s chats: "garnet", "agent" (Agent-Builder / VEGR.AI chat), "grok", "lipi", or "all" (default) for every provider.'),
+        search: z.string().max(200).optional().describe('Optional case-insensitive word or phrase that must appear in the session title.'),
+        graphId: z.string().max(200).optional().describe('Optional: only sessions attached to this graph id.'),
+        limit: z.number().int().min(1).max(chatHistory.LIST_MAX).optional().describe('Maximum sessions to return (default 50, max 100; the store keeps at most the 100 newest).'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        provider: z.string(),
+        search: z.string().nullable(),
+        count: z.number(),
+        matched: z.number(),
+        fetched: z.number(),
+        storeCapReached: z.boolean(),
+        byProvider: z.record(z.string(), z.number()),
+        sessions: z.array(z.object({
+          id: z.string().nullable(),
+          title: z.string(),
+          provider: z.string().nullable(),
+          graphId: z.string().nullable(),
+          createdAt: z.string().nullable(),
+          updatedAt: z.string().nullable(),
+        })),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await chatHistory.listChatHistory(env, { ...args, actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      const provText = payload.provider === 'all' ? 'all providers' : `provider "${payload.provider}"`
+      const capText = payload.storeCapReached ? ' The store returned its 100 newest; older sessions are not listed.' : ''
+      return ok(
+        { success: true, ...payload },
+        `Found ${payload.count} chat session(s) for ${provText}${payload.search ? ` matching "${payload.search}"` : ''}.${capText}`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'read_chat_history_session',
+    {
+      title: 'Read the messages of one of your saved chats',
+      description:
+        'Read one of your own saved chat sessions (Garnet, Agent-Builder, or another client) by ' +
+        'its session id from list_chat_history: the session details and its messages in reading ' +
+        'order (oldest first), with the model and map view Garnet noted on a message when present. ' +
+        'Long messages can be shortened with maxChars, and older messages are reached by raising ' +
+        'offset (the store serves at most the 200 newest messages). Only your own sessions can be ' +
+        'read, and reading changes nothing. Requires the graph:read scope.',
+      inputSchema: {
+        sessionId: z.string().min(1).max(200).describe('The session id, copied exactly from list_chat_history.'),
+        limit: z.number().int().min(1).max(chatHistory.MESSAGES_MAX).optional().describe('Maximum messages to return (default 100, max 200).'),
+        offset: z.number().int().min(0).max(chatHistory.MESSAGES_MAX - 1).optional().describe('Skip this many of the newest messages, to page back to older ones (default 0).'),
+        maxChars: z.number().int().min(100).max(chatHistory.MAX_CHARS_CEILING).optional().describe('Shorten each message to this many characters (default 4000, max 20000). Shortened messages are marked truncated.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        session: z.object({
+          id: z.string().nullable(),
+          title: z.string(),
+          provider: z.string().nullable(),
+          graphId: z.string().nullable(),
+          createdAt: z.string().nullable(),
+          updatedAt: z.string().nullable(),
+        }),
+        count: z.number(),
+        fetched: z.number(),
+        limit: z.number(),
+        offset: z.number(),
+        nextOffset: z.number().nullable(),
+        hasOlder: z.boolean(),
+        storeCap: z.number(),
+        messages: z.array(z.object({
+          id: z.string().nullable(),
+          role: z.string(),
+          content: z.string().nullable(),
+          truncated: z.boolean(),
+          createdAt: z.string().nullable(),
+          model: z.string().nullable(),
+          view: z.string().optional(),
+          graphs: z.array(z.string()).optional(),
+          decryptionFailed: z.boolean().optional(),
+        })),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await chatHistory.readChatHistorySession(env, { ...args, actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      const olderText = payload.hasOlder
+        ? payload.nextOffset !== null
+          ? ` Older messages exist; call again with offset ${payload.nextOffset}.`
+          : ' Older messages exist but are beyond the 200 newest the store serves.'
+        : ''
+      return ok(
+        { success: true, ...payload },
+        `"${payload.session.title}" (${payload.session.provider || 'unknown provider'}): ${payload.count} message(s), oldest first.${olderText}`,
+      )
+    },
+  )
 }
 
 /** A zod shape from a validated manifest's fields. */
@@ -13371,4 +13496,6 @@ export const TOOL_NAMES = [
   'world_commerce_grants',
   'world_products_sync_stripe',
   'world_products_test_buy',
+  'list_chat_history',
+  'read_chat_history_session',
 ]

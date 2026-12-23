@@ -79,6 +79,8 @@ database_id = "8789d319-5ef2-4984-b6c6-8ec27cfcc4ed"
 binding = "USER_KEYS_WORKER"
 service = "user-keys-worker"
 
+# Also used by the read-only MCP tools list_chat_history / read_chat_history_session
+# (chat-history-service.js), called as the caller with their own X-API-Token from D1 config.
 [[services]]
 binding = "CHAT_HISTORY_WORKER"
 service = "chat-history-worker"

@@ -66,6 +66,7 @@ test('no module calls a name that does not exist', async () => {
     new URL('../imap-protocol.js', import.meta.url).pathname,
     new URL('../images-service.js', import.meta.url).pathname,
     new URL('../speech-service.js', import.meta.url).pathname,
+    new URL('../chat-history-service.js', import.meta.url).pathname,
     new URL('../graph-service.js', import.meta.url).pathname,
     new URL('../users-service.js', import.meta.url).pathname,
     new URL('../publish-service.js', import.meta.url).pathname,
