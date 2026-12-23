@@ -757,7 +757,8 @@ export async function uploadImage(
     // Status only. The request carried a credential, so nothing from this exchange is echoed
     // beyond the worker's own error string.
     console.error('[images] upload refused, status', res.status)
-    return fail(ERR.INTERNAL_ERROR, data.error || `The photo service refused the upload (status ${res.status}).`)
+    // upstreamStatus lets a caller tell a refusal (e.g. 403, album owned by someone else) from an outage.
+    return { ...fail(ERR.INTERNAL_ERROR, data.error || `The photo service refused the upload (status ${res.status}).`), upstreamStatus: res.status }
   }
 
   const url = data.urls?.[0] || null

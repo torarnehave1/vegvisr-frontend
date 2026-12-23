@@ -3154,17 +3154,31 @@ ${result.warnings.join('\n')}` : ''),
   server.registerTool(
     'create_media_upload',
     {
-      title: 'Get a one-time upload URL for a reel or image',
+      title: 'Get a one-time upload URL for a video or image',
       description:
-        'Get a URL to upload ONE video or image you have made, so it gets a public link that ' +
-        'post_to_instagram can use. The file goes into the photos album of the Instagram account ' +
-        'you name (ig-reels-<username>); the account must be one list_instagram_accounts returns. ' +
+        'Get a URL to upload ONE video or image you have made, so it gets a public link. ' +
+        'Pass exactly one of: album — a photos album you own, e.g. "Assets Momentum" (names with ' +
+        'spaces and mixed case are kept; a new album is created as yours), for general video and ' +
+        'image uploads such as demo videos; or accountId — an Instagram account that ' +
+        'list_instagram_accounts returns, which puts the file in that account\'s reel album ' +
+        '(ig-reels-<username>) so post_to_instagram can use it. ' +
         'Upload by running the returned `curl` command in your own sandbox: an HTTP PUT of the raw ' +
         'file bytes. The response to that PUT carries the public `url`. The URL works once, for 10 ' +
         'minutes, for MP4, MOV, JPEG or PNG up to 40 MB — the type is checked from the file itself. ' +
+        'The file is stored as you; an album owned by another user is refused. ' +
         'Uploading does not post anything. Requires the chat:write scope.',
       inputSchema: {
-        accountId: z.string().min(1).describe('The Instagram account the media is for, as list_instagram_accounts returns it.'),
+        accountId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Instagram account the media is for, as list_instagram_accounts returns it. Pass this OR album.'),
+        album: z
+          .string()
+          .min(1)
+          .max(mediaUpload.MAX_ALBUM_NAME_LENGTH)
+          .optional()
+          .describe('Photos album to upload into, e.g. "Assets Momentum". Pass this OR accountId.'),
       },
       outputSchema: {
         success: z.boolean(),
@@ -3189,8 +3203,10 @@ ${result.warnings.join('\n')}` : ''),
       return ok(
         { success: true, ...payload },
         `One-time upload URL for album ${result.album}, valid until ${result.expiresAt}, max ${result.maxBytes} bytes.\n` +
-          `Run in your sandbox (replace reel.mp4 with your file):\n${result.curl}\n` +
-          'The JSON it prints has the public `url` to give post_to_instagram.',
+          `Run in your sandbox (replace the file name with yours):\n${result.curl}\n` +
+          (result.username
+            ? 'The JSON it prints has the public `url` to give post_to_instagram.'
+            : 'The JSON it prints has the public `url` of the uploaded file.'),
       )
     },
   )
