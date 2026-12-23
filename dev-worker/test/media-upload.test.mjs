@@ -99,3 +99,96 @@ test('sniffMedia reads the bytes, not the name', () => {
   assert.equal(mu.sniffMedia(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])).ext, 'png')
   assert.equal(mu.sniffMedia(new TextEncoder().encode('GIF89a......')), null)
 })
+
+// ── album: an explicit album the caller owns (e.g. "Assets Momentum") ─────────
+
+const ticketCount = (raw) => raw.prepare('SELECT COUNT(*) AS n FROM media_upload_tickets').get().n
+
+test('album "Assets Momentum" gets a ticket for exactly that album, spaces and case kept', async () => {
+  const { env, raw } = world()
+  const r = await mu.createMediaUpload(env, { actor: ALICE, album: '  Assets Momentum  ' })
+  assert.equal(r.ok, true, r.message)
+  assert.equal(r.album, 'Assets Momentum')
+  assert.equal(r.username, null)
+  assert.match(r.curl, /@video\.mp4/)
+  const rows = raw.prepare('SELECT * FROM media_upload_tickets').all()
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].album, 'Assets Momentum')
+  assert.equal(rows[0].account_id, null)
+  assert.equal(rows[0].email, 'alice@example.com')
+  assert.notEqual(rows[0].ticket_hash, r.uploadUrl.split('/').pop())
+
+  const res = await mu.handleMediaUpload(put(r.uploadUrl, MP4), env)
+  const body = await res.json()
+  assert.equal(res.status, 200, JSON.stringify(body))
+  assert.equal(body.album, 'Assets Momentum')
+  const [u] = env.PHOTOS_WORKER.uploads
+  assert.equal(u.album, 'Assets Momentum', 'the album reaches photos-worker unchanged')
+  assert.equal(u.token, 'sess-alice', "stored as the ticket's owner")
+})
+
+test('an album ticket does not need Instagram at all', async () => {
+  const { env } = world()
+  env.BLOTATO_WORKER = { fetch: async () => { throw new Error('blotato must not be called for an album ticket') } }
+  const r = await mu.createMediaUpload(env, { actor: ALICE, album: 'Assets Momentum' })
+  assert.equal(r.ok, true, r.message)
+})
+
+test('accountId alone still lands in ig-reels-<username> (backwards compatible)', async () => {
+  const { env } = world()
+  const r = await mu.createMediaUpload(env, { actor: ALICE, accountId: '76189' })
+  assert.equal(r.ok, true, r.message)
+  assert.equal(r.album, 'ig-reels-alice.ig')
+  assert.equal(r.username, 'Alice.IG')
+  assert.match(r.curl, /@reel\.mp4/)
+})
+
+test('neither album nor accountId, or both, is a clear validation error and makes no ticket', async () => {
+  const { env, raw } = world()
+  for (const args of [{}, { album: '   ' }, { accountId: '' }, { album: null, accountId: null }]) {
+    const r = await mu.createMediaUpload(env, { actor: ALICE, ...args })
+    assert.equal(r.code, gs.ERR.INVALID_INPUT, JSON.stringify(args))
+    assert.match(r.message, /either album .* or accountId/)
+  }
+  const both = await mu.createMediaUpload(env, { actor: ALICE, accountId: '76189', album: 'Assets Momentum' })
+  assert.equal(both.code, gs.ERR.INVALID_INPUT)
+  assert.match(both.message, /not both/)
+  assert.equal(ticketCount(raw), 0)
+})
+
+test('invalid album names are refused before a ticket exists', async () => {
+  const { env, raw } = world()
+  for (const album of ['../Assets', 'a/b', 'a\\b', 'Assets..Momentum', 'A\u0000B', 'A\nB', 'x'.repeat(81)]) {
+    const r = await mu.createMediaUpload(env, { actor: ALICE, album })
+    assert.equal(r.code, gs.ERR.INVALID_INPUT, JSON.stringify(album))
+  }
+  assert.equal(ticketCount(raw), 0)
+  assert.equal(mu.normalizeUploadAlbum('Momentum – Café').album, 'Momentum – Café')
+  assert.equal(mu.normalizeUploadAlbum('x'.repeat(80)).album.length, 80)
+})
+
+test('an anonymous caller gets no album ticket', async () => {
+  const { env, raw } = world()
+  const r = await mu.createMediaUpload(env, { actor: { anonymous: true }, album: 'Assets Momentum' })
+  assert.equal(r.code, gs.ERR.UNAUTHENTICATED)
+  assert.equal(ticketCount(raw), 0)
+})
+
+test("photos-worker's 403 for another user's album is surfaced as a clean 403", async () => {
+  const { env } = world()
+  env.PHOTOS_WORKER = new FakePhotosWorker({ status: 403, error: 'Unauthorized to modify this album' })
+  const { uploadUrl } = await mu.createMediaUpload(env, { actor: ALICE, album: 'Someone Elses Album' })
+  const res = await mu.handleMediaUpload(put(uploadUrl, MP4), env)
+  const body = await res.json()
+  assert.equal(res.status, 403, JSON.stringify(body))
+  assert.match(body.error, /not allowed to upload into the album "Someone Elses Album"/)
+  assert.equal(body.ok, undefined)
+  assert.ok(!JSON.stringify(body).includes('sess-alice'), 'the owner token is never echoed')
+})
+
+test('other photos-worker failures still answer 502', async () => {
+  const { env } = world()
+  env.PHOTOS_WORKER = new FakePhotosWorker({ status: 500, error: 'boom' })
+  const { uploadUrl } = await mu.createMediaUpload(env, { actor: ALICE, album: 'Assets Momentum' })
+  assert.equal((await mu.handleMediaUpload(put(uploadUrl, MP4), env)).status, 502)
+})

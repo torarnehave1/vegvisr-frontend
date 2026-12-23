@@ -29,6 +29,15 @@
  * Album names are global in photos-worker and owned by their first uploader, so a shared "IG Reels"
  * would 403 the second person. A ticket is made FOR an Instagram account the caller may post to
  * (checked against blotato-worker, as the caller) and the file lands in `ig-reels-<username>`.
+ *
+ * ANY ALBUM THE CALLER OWNS (2026-12-23)
+ * -------------------------------------
+ * A ticket may instead name an `album` directly (e.g. "Assets Momentum"), for videos and images
+ * that are not Instagram reels. The name is trimmed and otherwise kept as written — spaces and
+ * mixed case included, exactly as photos-worker stores it — and only path-like or control
+ * characters are refused. Ownership is NOT decided here: the PUT stores the file through
+ * photos-worker as the ticket's owner, and photos-worker refuses (403) an album owned by someone
+ * else. Exactly one of accountId or album must be given.
  */
 
 import { ERR, statusForCode } from './graph-service.js'
@@ -75,6 +84,24 @@ export function albumForInstagram(username) {
   return safe ? `ig-reels-${safe}` : null
 }
 
+// Same cap as the other MCP album parameters (vemotion, WhatsApp import).
+export const MAX_ALBUM_NAME_LENGTH = 80
+
+/**
+ * An explicit album name, trimmed the way photos-worker trims it and otherwise unchanged.
+ * Returns { album } or { error }.
+ */
+export function normalizeUploadAlbum(raw) {
+  if (typeof raw !== 'string') return { error: 'album must be a string.' }
+  const album = raw.trim()
+  if (!album) return { error: 'album is empty.' }
+  if (album.length > MAX_ALBUM_NAME_LENGTH) return { error: `album must be at most ${MAX_ALBUM_NAME_LENGTH} characters.` }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(album)) return { error: 'album must not contain control characters.' }
+  if (/[/\\]/.test(album) || album.includes('..')) return { error: 'album must not contain "/", a backslash, or "..".' }
+  return { album }
+}
+
 /** What the first bytes say the file is. Null for anything we do not accept. */
 export function sniffMedia(bytes) {
   const b = new Uint8Array(bytes.buffer ? bytes.buffer : bytes, bytes.byteOffset || 0, Math.min(bytes.byteLength, 16))
@@ -89,21 +116,41 @@ export function sniffMedia(bytes) {
 }
 
 /**
- * Make a ticket for one upload into the album of an Instagram account the caller may post to.
- * Returns { ok, uploadUrl, album, expiresAt, maxBytes, curl } — the ticket appears only in the URL.
+ * Make a ticket for one upload into either the album of an Instagram account the caller may post
+ * to (accountId → `ig-reels-<username>`) or an explicit album (album, e.g. "Assets Momentum").
+ * Returns { ok, uploadUrl, album, username, expiresAt, maxBytes, curl } — the ticket appears only
+ * in the URL.
  */
-export async function createMediaUpload(env, { actor, accountId }) {
+export async function createMediaUpload(env, { actor, accountId, album: requestedAlbum }) {
   if (!actor || actor.anonymous || !actor.email) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
   const id = String(accountId || '').trim()
-  if (!id) return fail(ERR.INVALID_INPUT, 'accountId is required — call list_instagram_accounts.')
-
-  const list = await listInstagramAccounts(env, { actor })
-  if (!list.ok) return list
-  const account = list.accounts.find((a) => a.accountId === id)
-  if (!account) {
-    return fail(ERR.FORBIDDEN_GRAPH, `Instagram account ${id} is not one you may post to. Call list_instagram_accounts.`)
+  const wantsAlbum = requestedAlbum !== undefined && requestedAlbum !== null && String(requestedAlbum).trim() !== ''
+  if (!id && !wantsAlbum) {
+    return fail(
+      ERR.INVALID_INPUT,
+      'Pass either album (a photos album you own, e.g. "Assets Momentum") or accountId (an Instagram account from list_instagram_accounts).',
+    )
   }
-  const album = albumForInstagram(account.username) || `ig-reels-${id}`
+  if (id && wantsAlbum) {
+    return fail(ERR.INVALID_INPUT, 'Pass either album or accountId, not both.')
+  }
+
+  let album
+  let username = null
+  if (wantsAlbum) {
+    const n = normalizeUploadAlbum(requestedAlbum)
+    if (n.error) return fail(ERR.INVALID_INPUT, n.error)
+    album = n.album
+  } else {
+    const list = await listInstagramAccounts(env, { actor })
+    if (!list.ok) return list
+    const account = list.accounts.find((a) => a.accountId === id)
+    if (!account) {
+      return fail(ERR.FORBIDDEN_GRAPH, `Instagram account ${id} is not one you may post to. Call list_instagram_accounts.`)
+    }
+    album = albumForInstagram(account.username) || `ig-reels-${id}`
+    username = account.username ?? null
+  }
 
   const ticket = hex(crypto.getRandomValues(new Uint8Array(32)))
   const created = now()
@@ -113,7 +160,7 @@ export async function createMediaUpload(env, { actor, accountId }) {
       .prepare(
         'INSERT INTO media_upload_tickets (ticket_hash, email, album, account_id, max_bytes, created_at, expires_at) VALUES (?,?,?,?,?,?,?)',
       )
-      .bind(await sha256(ticket), actor.email, album, id, MAX_BYTES, created, expires)
+      .bind(await sha256(ticket), actor.email, album, id || null, MAX_BYTES, created, expires)
       .run()
   } catch (e) {
     return fail(ERR.STORE_UNAVAILABLE, `Could not create the upload ticket: ${e.message}`)
@@ -124,10 +171,10 @@ export async function createMediaUpload(env, { actor, accountId }) {
     ok: true,
     uploadUrl,
     album,
-    username: account.username,
+    username,
     expiresAt: new Date(expires * 1000).toISOString(),
     maxBytes: MAX_BYTES,
-    curl: `curl -sS -X PUT --data-binary @reel.mp4 "${uploadUrl}"`,
+    curl: `curl -sS -X PUT --data-binary @${username ? 'reel' : 'video'}.mp4 "${uploadUrl}"`,
   }
 }
 
@@ -169,7 +216,17 @@ export async function handleMediaUpload(request, env) {
 
   const actor = { email: row.email, userId: row.email, anonymous: false }
   const stored = await uploadImage(env, { bytes, actor, type, album: row.album })
-  if (!stored.ok) return json({ error: stored.message }, 502)
+  if (!stored.ok) {
+    // photos-worker checks album ownership for the ticket's owner and answers 403 for someone
+    // else's album. Say so plainly instead of reporting a generic upstream failure.
+    if (stored.upstreamStatus === 403) {
+      return json(
+        { error: `You are not allowed to upload into the album "${row.album}" — it belongs to another user. Nothing was stored.`, album: row.album },
+        403,
+      )
+    }
+    return json({ error: stored.message }, 502)
+  }
 
   try {
     await env.vegvisr_org.prepare('UPDATE media_upload_tickets SET result_url = ? WHERE ticket_hash = ?').bind(stored.url, hash).run()
