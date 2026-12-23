@@ -47,6 +47,7 @@ import * as social from '../social-service.js'
 import * as mediaUpload from '../media-upload-service.js'
 import * as nodeUpload from '../node-upload-service.js'
 import * as vemotion from '../vemotion-service.js'
+import * as speech from '../speech-service.js'
 import * as realtime from '../realtime-service.js'
 import * as youtube from '../youtube-service.js'
 import * as webSearch from '../web-search-service.js'
@@ -13033,6 +13034,154 @@ export function registerWorkerTools(server, getContext, discovered) {
       const r = await callWhatsApp(env, actor, 'POST', '/whatsapp/send', { to, text })
       if (!r.ok) return err(gs.ERR.INTERNAL_ERROR, r.error)
       return ok({ success: true, id: r.data.id || null, to: r.data.to || to }, `WhatsApp message sent to ${r.data.to || to} (id: ${r.data.id || 'n/a'}).`)
+    },
+  )
+
+  // ── Gemini AI Voiceover tools (VidoCut TTS via gemini-worker) ────────────
+  server.registerTool(
+    'generate_voiceover',
+    {
+      title: 'Generate an AI voiceover WAV and upload to a Vegvisr album',
+      description:
+        'Generate a spoken AI voiceover (.wav) using VidoCut\'s Gemini TTS pipeline (gemini-worker /speech) ' +
+        'with the named voices Kore, Puck, Charon, Fenrir, or Zephyr, and upload the stitched WAV file ' +
+        'into your Vegvisr R2 photo/media album so you get a permanent public https:// URL. Supports ' +
+        'speaking pace (40–240 WPM), paragraph and punctuation pauses, multi-chunk stitching up to 6 ' +
+        'chunks, and optional Fit Start–End range planning (fitStartSec + fitEndSec) that computes the ' +
+        'target WPM and returns suggestedSpeed (0.5x–2.0x) to fit an exact video window. Identical ' +
+        'text + voice + style hits gemini-worker\'s R2 cache without a new model call. ' +
+        'Requires the graph:write scope.',
+      inputSchema: {
+        text: z.string().min(1).describe('The narration script to speak. Blank lines separate paragraphs.'),
+        voice: z.enum(speech.AI_VOICES).optional().describe('Voice name: Kore (default), Puck, Charon, Fenrir, or Zephyr.'),
+        wpm: z.number().min(speech.AI_WPM_MIN).max(speech.AI_WPM_MAX).optional().describe('Target speaking pace in words per minute (40–240, default 135). Ignored when fitStartSec + fitEndSec are given.'),
+        paraPauseSec: z.number().min(0).max(5).optional().describe('Silence inserted between paragraphs in seconds (0–5, default 1.2).'),
+        punctuationPauses: z.boolean().optional().describe('Pause gently at commas, colons, em-dashes, and sentence endings (default true).'),
+        fitStartSec: z.number().min(0).optional().describe('Optional Fit Start–End window start in seconds. Provide together with fitEndSec to auto-calculate target WPM and suggestedSpeed.'),
+        fitEndSec: z.number().min(0).optional().describe('Optional Fit Start–End window end in seconds (must be > fitStartSec + 0.2).'),
+        style: z.string().max(600).optional().describe('Optional explicit speaking style instruction; overrides the auto-built WPM/punctuation style.'),
+        model: z.string().max(120).optional().describe('Optional explicit Gemini TTS model name from list_voiceover_voices.'),
+        album: z.string().max(80).optional().describe('Target Vegvisr album name (defaults to your own mcp-<user> album).'),
+        filename: z.string().max(80).optional().describe('Optional filename stem (without .wav) for the uploaded audio file.'),
+        displayName: z.string().max(120).optional().describe('Optional human-readable label stored on the album item.'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        url: z.string(),
+        album: z.string(),
+        durationSec: z.number().nullable(),
+        bytes: z.number(),
+        voice: z.string(),
+        model: z.string().nullable(),
+        cached: z.boolean(),
+        allCached: z.boolean(),
+        styleFallback: z.boolean(),
+        chunks: z.number(),
+        wordCount: z.number(),
+        targetWpm: z.number(),
+        suggestedSpeed: z.number(),
+        speedClamped: z.boolean(),
+        fitWarning: z.string().nullable(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await speech.generateVoiceover(env, { ...args, actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      const durText = payload.durationSec !== null ? `${payload.durationSec}s` : 'unknown duration'
+      const speedText = payload.suggestedSpeed !== 1 ? ` (suggested playback speed: ${payload.suggestedSpeed}x)` : ''
+      const warnText = payload.fitWarning ? ` Note: ${payload.fitWarning}` : ''
+      return ok(
+        { success: true, ...payload },
+        `Generated ${payload.voice} voiceover (${durText}, ${payload.targetWpm} WPM, ${payload.chunks} chunk(s), ${payload.allCached ? 'cached' : 'fresh'}) and uploaded to album "${payload.album}": ${payload.url}${speedText}${warnText}`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'list_voiceover_voices',
+    {
+      title: 'List available AI voiceover voices, pace presets, and TTS models',
+      description:
+        'List the named AI voiceover voices supported by generate_voiceover (Kore, Puck, Charon, ' +
+        'Fenrir, Zephyr), the VidoCut pace presets and paragraph-pause options, and the Gemini TTS ' +
+        'models reachable by gemini-worker (/speech/voices). Reading this changes nothing. ' +
+        'Requires the graph:read scope.',
+      inputSchema: {},
+      outputSchema: {
+        success: z.boolean(),
+        voices: z.array(z.string()),
+        pacePresets: z.array(z.object({ label: z.string(), wpm: z.number() })),
+        paraPauseOptions: z.array(z.number()),
+        ttsModels: z.array(z.string()),
+        totalModels: z.number(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await speech.listVoiceoverVoices(env, { actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      return ok(
+        { success: true, ...payload },
+        `Voices: ${payload.voices.join(', ')}. Reachable TTS models: ${payload.ttsModels.join(', ') || 'none reported'}.`,
+      )
+    },
+  )
+
+  server.registerTool(
+    'list_voiceover_library',
+    {
+      title: 'List cached AI voiceover clips in gemini-worker R2 cache',
+      description:
+        'List previously generated AI voiceover clips stored in gemini-worker\'s R2 SPEECH_CACHE ' +
+        '(/speech/library) so you can inspect text previews, voices, models, and timestamps, or ' +
+        'reuse an exact text + voice + style without spending a new TTS model call. Reading this ' +
+        'changes nothing. Requires the graph:read scope.',
+      inputSchema: {
+        voice: z.enum(speech.AI_VOICES).optional().describe('Optional voice filter (Kore, Puck, Charon, Fenrir, Zephyr).'),
+        limit: z.number().int().min(1).max(200).optional().describe('Maximum items to return (default 50, max 200).'),
+      },
+      outputSchema: {
+        success: z.boolean(),
+        total: z.number(),
+        count: z.number(),
+        items: z.array(z.object({
+          key: z.string().nullable(),
+          bytes: z.number(),
+          text: z.string().nullable(),
+          voice: z.string().nullable(),
+          styled: z.boolean(),
+          model: z.string().nullable(),
+          createdAt: z.string().nullable(),
+        })),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:read')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const result = await speech.listVoiceoverLibrary(env, { ...args, actor })
+      if (!result.ok) return fromService(result)
+      const { ok: _o, ...payload } = result
+      return ok(
+        { success: true, ...payload },
+        `Voiceover cache has ${payload.total} matching clip(s) (showing ${payload.count}).`,
+      )
     },
   )
 

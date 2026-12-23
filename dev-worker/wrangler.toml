@@ -210,3 +210,10 @@ service = "openai-worker"
 [[services]]
 binding = "SEO_WORKER"
 service = "seo-worker"
+
+# gemini-worker, for the MCP generate_voiceover / list_voiceover_* tools (speech-service.js).
+# Calls /speech, /speech/voices and /speech/library with the authenticated caller's own
+# X-API-Token from D1 config, so TTS quota and R2 SPEECH_CACHE stay tied to the caller.
+[[services]]
+binding = "GEMINI_WORKER"
+service = "gemini-worker"
