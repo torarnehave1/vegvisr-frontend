@@ -851,6 +851,26 @@ describe('graph_index: the whole collection in one call', () => {
   })
 })
 
+describe('graph_index carries the category', () => {
+  test('each row has metadata.category as stored, null when none, and brief rows stay as before', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_RW)
+    const a = await callOk(client, 'create_graph', { title: 'Med kategori', metaArea: '#NINE' })
+    const b = await callOk(client, 'create_graph', { title: 'Uten kategori', metaArea: '#NINE' })
+    await callOk(client, 'update_graph_metadata', { graphId: a.graphId, fields: { category: '#Tanker #Følelser' } })
+
+    const all = await callOk(client, 'graph_index', {})
+    const byId = new Map(all.graphs.map((g) => [g.graphId, g]))
+    assert.equal(byId.get(a.graphId).category, '#Tanker #Følelser')
+    assert.equal(byId.get(b.graphId).category, null)
+    // metaArea is untouched by the new field.
+    assert.equal(byId.get(a.graphId).metaArea, '#NINE')
+    // brief rows keep their documented fields only.
+    const brief = await callOk(client, 'graph_index', { brief: true })
+    assert.equal('category' in brief.graphs[0], false)
+  })
+})
+
 describe('search_text: whole-word search in the stored content', () => {
   test('finds a word in any text field, skips html-nodes, keeps to graphIds and offers a spelling', async () => {
     const { env } = freshDb()

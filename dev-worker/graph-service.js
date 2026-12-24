@@ -2978,6 +2978,9 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
         id,
         COALESCE(j ->> '$.metadata.title', title, '') AS title,
         COALESCE(j ->> '$.metadata.metaArea', '') AS meta_area,
+        -- The graph's categories (metadata.category), one string of #tags, so a map can filter by
+        -- category the way it filters by meta area (2026-12-24).
+        COALESCE(j ->> '$.metadata.category', '') AS category,
         COALESCE(j ->> '$.metadata.publicationState', 'private') AS publication_state,
         COALESCE(j ->> '$.metadata.seoSlug', '') AS seo_slug,
         COALESCE(json_array_length(j, '$.nodes'), 0) AS node_count,
@@ -3106,6 +3109,7 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     graphId: r.id,
     title: r.title || null,
     metaArea: r.meta_area || null,
+    category: r.category || null,
     publicationState: r.publication_state || 'private',
     seoSlug: typeof r.seo_slug === 'string' && r.seo_slug.trim() ? r.seo_slug.trim() : null,
     nodeCount: r.node_count ?? 0,
