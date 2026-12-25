@@ -1,4 +1,5 @@
 import * as flowTools from './flow-tools.js'
+import { handleBaTemplates, handleBaForkGraph, handleBaChatBootstrap, handleBaChatMessages, handleBaChatPost, handleBaChatDm, handleBaEventLog, handleBaEngagement } from './ba-service.js'
 import { createWorkersAI } from 'workers-ai-provider'
 import { generateText } from 'ai'
 import {
@@ -2178,6 +2179,31 @@ const restHandler = {
           worker: 'knowledge-graph-worker',
           timestamp: new Date().toISOString()
         }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+      }
+
+      if (pathname === '/ba/templates' && request.method === 'GET') {
+        return await handleBaTemplates(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/templates/fork' && request.method === 'POST') {
+        return await handleBaForkGraph(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/chat/bootstrap' && request.method === 'GET') {
+        return await handleBaChatBootstrap(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/chat/messages' && request.method === 'GET') {
+        return await handleBaChatMessages(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/chat/messages' && request.method === 'POST') {
+        return await handleBaChatPost(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/chat/dm' && request.method === 'POST') {
+        return await handleBaChatDm(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/events' && request.method === 'POST') {
+        return await handleBaEventLog(request, env, { validateAuth, corsHeaders })
+      }
+      if (pathname === '/ba/engagement' && request.method === 'GET') {
+        return await handleBaEngagement(request, env, { validateAuth, corsHeaders })
       }
 
       // Public graph button click endpoint: requires Worker secret BUTTON_CLICK_TOKEN and limits to 10 clicks per IP per UTC day per (graphId, buttonId).

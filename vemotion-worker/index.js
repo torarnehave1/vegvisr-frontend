@@ -53,11 +53,42 @@ var normalizeAssets = (value) => {
   }).filter(Boolean);
 };
 var normalizeObject = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+var BA_TAGS = ["#NIBI", "#IIBA", "#EFBAP"];
+var BA_TAG_SET = new Set(BA_TAGS);
+function parseBaGroupTags(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  const parts = s.split(/[\s,;]+/);
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let p of parts) {
+    p = p.trim().toUpperCase();
+    if (!p) continue;
+    if (!p.startsWith("#")) p = "#" + p;
+    if (!seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+function isRecordOwner(record, auth) {
+  if (!record || !auth) return false;
+  const owner = record.userId || record.userEmail;
+  const caller = auth.userId || auth.email;
+  return Boolean(caller && (owner === caller || record.userEmail && record.userEmail === auth.email));
+}
+function canReadComposition(record, auth) {
+  if (isRecordOwner(record, auth)) return true;
+  if (auth?.isSuperadmin) return true;
+  const sharedToBa = Boolean(record?.isTemplate || record?.visibility === "ba_community");
+  return sharedToBa && Boolean(auth?.isBaMember || auth?.isAdmin);
+}
 async function validateAuth(request, env) {
   const apiToken = request.headers.get("X-API-Token");
   if (!apiToken) return { valid: false, error: "Missing X-API-Token header" };
   try {
-    const row = await env.vegvisr_org.prepare("SELECT user_id, Role, email, cf_account_id, cf_r2_bucket, data FROM config WHERE emailVerificationToken = ?").bind(apiToken).first();
+    const row = await env.vegvisr_org.prepare("SELECT user_id, Role, email, group_tags, cf_account_id, cf_r2_bucket, data FROM config WHERE emailVerificationToken = ?").bind(apiToken).first();
     if (!row) return { valid: false, error: "Invalid authentication token" };
     let extraData = {};
     try {
@@ -65,12 +96,20 @@ async function validateAuth(request, env) {
     } catch {
       extraData = {};
     }
+    const groupTags = parseBaGroupTags(row.group_tags);
+    const baOrgTag = groupTags.find((t) => BA_TAG_SET.has(t)) || null;
+    const roleLower = String(row.Role || "").toLowerCase();
     return {
       valid: true,
       authToken: apiToken,
       userId: row.user_id,
       email: row.email || null,
       role: row.Role || null,
+      groupTags,
+      isBaMember: Boolean(baOrgTag),
+      baOrgTag,
+      isSuperadmin: roleLower === "superadmin",
+      isAdmin: roleLower === "admin" || roleLower === "superadmin",
       cfAccountId: row.cf_account_id || null,
       cfR2Bucket: row.cf_r2_bucket || null,
       data: extraData
@@ -275,7 +314,8 @@ async function trimCompVersions(env, compId, keep = 30) {
   const stale = keys.slice(keep);
   await Promise.all(stale.map((item) => env.VEMOTION_PROJECTS.delete(item.name)));
 }
-function compSummary(c) {
+function compSummary(c, auth = null) {
+  const isMine = auth ? isRecordOwner(c, auth) : void 0;
   return {
     id: c.id,
     name: c.name,
@@ -287,6 +327,12 @@ function compSummary(c) {
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
     version: c.version || 1,
+    visibility: c.visibility || "private",
+    isTemplate: Boolean(c.isTemplate),
+    forkedFrom: c.forkedFrom || null,
+    orgTag: c.orgTag || null,
+    ownerEmail: c.userEmail || null,
+    ...(auth ? { isMine, readOnly: !isMine && !auth.isSuperadmin } : {}),
     // Inline meta in the list summary so portfolio clients don't need to
     // N+1-fetch each composition just to read its tags/category/area.
     // Pass through whatever's stored under composition.meta (may be undefined).
@@ -297,7 +343,13 @@ function metaBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj)).length;
 }
 function compMetadata(record) {
-  const base = { userId: record.userId, name: record.name, updatedAt: record.updatedAt };
+  const base = {
+    userId: record.userId,
+    name: record.name,
+    updatedAt: record.updatedAt,
+    visibility: record.visibility || "private",
+    isTemplate: Boolean(record.isTemplate)
+  };
   const summary = compSummary(record);
   const full = { ...base, summary };
   if (metaBytes(full) <= 1024) return full;
@@ -408,6 +460,50 @@ function refitAnimation(anim, sx, sy) {
   };
 }
 async function handleListCompositions(url, env, auth) {
+  const scope = (url.searchParams.get("scope") || "").trim().toLowerCase();
+  if (scope === "ba" && !auth.isBaMember && !auth.isAdmin) {
+    return error("BA Animator requires #NIBI, #IIBA, or #EFBAP membership", 403);
+  }
+  if (scope === "ba") {
+    const allKeys = [];
+    let nextCursor = void 0;
+    let pages = 0;
+    do {
+      const page = await env.VEMOTION_PROJECTS.list({ prefix: COMP_PREFIX, limit: 1000, cursor: nextCursor });
+      allKeys.push(...(page.keys || []));
+      nextCursor = page.list_complete ? void 0 : page.cursor;
+      pages += 1;
+    } while (nextCursor && pages < 10);
+
+    const results = await Promise.all(allKeys.map(async (item) => {
+      const md = item.metadata;
+      const mdMine = Boolean(md && md.userId && md.userId === auth.userId);
+      const mdShared = Boolean(md && (md.isTemplate || md.visibility === "ba_community"));
+      if (md && md.userId && !mdMine && !mdShared) return null;
+      if (md && md.summary && (mdMine || mdShared)) {
+        return {
+          ...md.summary,
+          visibility: md.visibility || md.summary.visibility || "private",
+          isTemplate: Boolean(md.isTemplate || md.summary.isTemplate),
+          isMine: mdMine,
+          readOnly: !mdMine && !auth.isSuperadmin
+        };
+      }
+      const record2 = await readComp(env, item.name.slice(COMP_PREFIX.length));
+      if (!record2) return null;
+      const mine2 = isRecordOwner(record2, auth);
+      const shared2 = Boolean(record2.isTemplate || record2.visibility === "ba_community");
+      if (!mine2 && !shared2) return null;
+      try {
+        await env.VEMOTION_PROJECTS.put(item.name, JSON.stringify(record2), { metadata: compMetadata(record2) });
+      } catch {
+      }
+      return compSummary(record2, auth);
+    }));
+    const compositions = results.filter(Boolean);
+    compositions.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    return json({ ok: true, scope: "ba", compositions, count: compositions.length, cursor: null, truncated: false });
+  }
   const limit = Math.min(Math.max(Number(url.searchParams.get("limit") || 50), 1), 200);
   const cursor = url.searchParams.get("cursor") || void 0;
   const list = await env.VEMOTION_PROJECTS.list({ prefix: COMP_PREFIX, limit, cursor });
@@ -425,15 +521,27 @@ async function handleListCompositions(url, env, auth) {
   }));
   const compositions = results.filter(Boolean);
   compositions.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-  return json({ ok: true, compositions, count: compositions.length, cursor: list.cursor || null, truncated: Boolean(list.cursor) });
+  return json({ ok: true, scope: "mine", compositions, count: compositions.length, cursor: list.cursor || null, truncated: Boolean(list.cursor) });
 }
 async function handleGetComposition(url, env, auth) {
   const id = url.searchParams.get("id") || "";
   if (!id) return error("id is required", 400);
   const record = await readComp(env, id);
   if (!record) return error("Composition not found", 404);
-  assertOwner(record, auth);
-  return json({ ok: true, ...record });
+  if (!canReadComposition(record, auth)) {
+    throw Object.assign(new Error("Forbidden"), { status: 403 });
+  }
+  const isMine = isRecordOwner(record, auth);
+  return json({
+    ok: true,
+    ...record,
+    visibility: record.visibility || "private",
+    isTemplate: Boolean(record.isTemplate),
+    forkedFrom: record.forkedFrom || null,
+    orgTag: record.orgTag || null,
+    isMine,
+    readOnly: !isMine && !auth.isSuperadmin
+  });
 }
 async function handleGetCompositionHistory(url, env, auth) {
   const id = url.searchParams.get("id") || "";
@@ -503,12 +611,22 @@ async function handleSaveComposition(request, env, auth) {
   if (!changed) {
     return json({ ok: true, id, summary: compSummary(existing), version: existing.version || 1, unchanged: true });
   }
+  const visibility = input.visibility === "ba_community" || input.visibility === "private"
+    ? input.visibility
+    : (existing?.visibility || "private");
+  const isTemplate = typeof input.isTemplate === "boolean" && auth.isAdmin
+    ? input.isTemplate
+    : Boolean(existing?.isTemplate);
   const record = {
     id,
     userId: auth.userId,
     userEmail: auth.email,
     name: trimmedName,
     composition,
+    visibility,
+    isTemplate,
+    forkedFrom: existing?.forkedFrom || (typeof input.forkedFrom === "string" ? input.forkedFrom.trim() || null : null),
+    orgTag: existing?.orgTag || auth.baOrgTag || null,
     createdAt: existing?.createdAt || now,
     updatedAt: now,
     version: existing ? Number(existing.version || 1) + 1 : 1
@@ -520,7 +638,73 @@ async function handleSaveComposition(request, env, auth) {
     metadata: { userId: record.userId, name: record.name, updatedAt: record.updatedAt, version: record.version }
   });
   await trimCompVersions(env, id, 30);
-  return json({ ok: true, id, summary: compSummary(record), version: record.version }, existing ? 200 : 201);
+  return json({ ok: true, id, summary: compSummary(record, auth), version: record.version }, existing ? 200 : 201);
+}
+async function handleForkComposition(request, env, auth) {
+  const input = await request.json().catch(() => ({}));
+  const sourceId = String(input.sourceId || input.id || "").trim();
+  if (!sourceId) return error("sourceId (or id) is required", 400);
+  const source = await readComp(env, sourceId);
+  if (!source) return error("Source composition not found", 404);
+  if (!canReadComposition(source, auth)) {
+    return error("Forbidden: you do not have read access to this composition", 403);
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const id = `comp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const customName = typeof input.name === "string" && input.name.trim() ? input.name.trim() : `${source.name} (kopi)`;
+  const record = {
+    id,
+    userId: auth.userId,
+    userEmail: auth.email,
+    name: customName,
+    composition: JSON.parse(JSON.stringify(source.composition)),
+    visibility: "private",
+    isTemplate: false,
+    forkedFrom: sourceId,
+    orgTag: auth.baOrgTag || null,
+    createdAt: now,
+    updatedAt: now,
+    version: 1
+  };
+  await env.VEMOTION_PROJECTS.put(getCompKey(id), JSON.stringify(record), {
+    metadata: compMetadata(record)
+  });
+  await env.VEMOTION_PROJECTS.put(getCompVersionKey(id, 1), JSON.stringify(record), {
+    metadata: { userId: record.userId, name: record.name, updatedAt: record.updatedAt, version: 1 }
+  });
+  return json({ ok: true, id, forkedFrom: sourceId, summary: compSummary(record, auth), version: 1 }, 201);
+}
+async function handleSetCompositionVisibility(request, env, auth) {
+  const input = await request.json().catch(() => ({}));
+  const id = String(input.id || "").trim();
+  if (!id) return error("id is required", 400);
+  const existing = await readComp(env, id);
+  if (!existing) return error("Composition not found", 404);
+  if (!isRecordOwner(existing, auth) && !auth.isAdmin) {
+    return error("Forbidden", 403);
+  }
+  let visibility = existing.visibility || "private";
+  if (input.visibility !== void 0) {
+    if (input.visibility !== "private" && input.visibility !== "ba_community") {
+      return error("visibility must be 'private' or 'ba_community'", 400);
+    }
+    visibility = input.visibility;
+  }
+  let isTemplate = Boolean(existing.isTemplate);
+  if (input.isTemplate !== void 0) {
+    if (!auth.isAdmin) return error("Only Admin/Superadmin may set isTemplate", 403);
+    isTemplate = Boolean(input.isTemplate);
+  }
+  const updated = {
+    ...existing,
+    visibility,
+    isTemplate,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  await env.VEMOTION_PROJECTS.put(getCompKey(id), JSON.stringify(updated), {
+    metadata: compMetadata(updated)
+  });
+  return json({ ok: true, id, visibility, isTemplate, summary: compSummary(updated, auth) });
 }
 async function handleDeleteComposition(url, env, auth) {
   const id = url.searchParams.get("id") || "";
@@ -2519,6 +2703,10 @@ var index_default = {
         return await handleGetCompositionVersion(url, env, auth);
       if (pathname === "/vemotion/composition/save" && method === "POST")
         return await handleSaveComposition(request, env, auth);
+      if (pathname === "/vemotion/composition/fork" && method === "POST")
+        return await handleForkComposition(request, env, auth);
+      if (pathname === "/vemotion/composition/visibility" && (method === "PATCH" || method === "POST"))
+        return await handleSetCompositionVisibility(request, env, auth);
       if (pathname === "/vemotion/composition/refit" && method === "POST")
         return await handleRefitComposition(request, env, auth);
       if (pathname === "/vemotion/composition" && method === "DELETE")

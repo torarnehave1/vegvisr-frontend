@@ -23,7 +23,7 @@
  */
 
 import { storeUserApiKey, getUserApiKey, deleteUserApiKey, listUserApiKeys } from './src/utils/secretsManager.js'
-import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, checkAccess, logKeyEvent, emailOf, ACCESS_PROVIDERS, KEY_OVER_BINDING } from './src/access.js'
+import { resolveSuperadmin, listAccess, putAccess, putAssignedKey, deleteAssignedKey, hideAssigned, isAssignedKey, myAccess, checkAccess, logKeyEvent, emailOf, getBaPoolStatus, putBaPool, deleteBaPool, ACCESS_PROVIDERS, KEY_OVER_BINDING } from './src/access.js'
 import { getWhatsAppConnection, saveWhatsAppConnection, deleteWhatsAppConnection, testWhatsAppConnection, proxyWhatsApp, whatsAppMediaLink } from './src/whatsapp.js'
 
 // CORS configuration (matches api-worker and anthropic-worker)
@@ -285,16 +285,28 @@ export default {
       }
 
       // Access panel (vegr.ai), Superadmin only — see src/access.js.
-      //   GET    /admin/access                          users, grants, key dates
+      //   GET    /admin/access                          users, grants, key dates, baPool
       //   PUT    /admin/access                          { userId, provider, dailyLimitUsd }
       //   PUT    /admin/user-api-keys                   { userId, provider, apiKey }
       //   DELETE /admin/user-api-keys/:provider?userId=
-      if (path === '/admin/access' || path.startsWith('/admin/user-api-keys')) {
+      //   GET/PUT/DELETE /admin/ba-pool                 dedicated Claude key + daily limit for #NIBI #IIBA #EFBAP
+      if (path === '/admin/access' || path === '/admin/ba-pool' || path.startsWith('/admin/user-api-keys')) {
         const admin = await resolveSuperadmin(request, env, jsonResponse)
         if (!admin.ok) return admin.response
         if (path === '/admin/access' && request.method === 'GET') return jsonResponse(await listAccess(env))
         if (path === '/admin/access' && request.method === 'PUT') {
           const r = await putAccess(env, admin, await request.json())
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/admin/ba-pool' && request.method === 'GET') {
+          return jsonResponse({ success: true, baPool: await getBaPoolStatus(env) })
+        }
+        if (path === '/admin/ba-pool' && request.method === 'PUT') {
+          const r = await putBaPool(env, admin, await request.json().catch(() => ({})))
+          return jsonResponse(r.body, r.status)
+        }
+        if (path === '/admin/ba-pool' && request.method === 'DELETE') {
+          const r = await deleteBaPool(env, admin)
           return jsonResponse(r.body, r.status)
         }
         if (path === '/admin/user-api-keys' && request.method === 'PUT') {

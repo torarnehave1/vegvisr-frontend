@@ -35,6 +35,122 @@ const KEYLESS = new Set(['kimi'])
 export const KEY_OVER_BINDING = new Set(['anthropic', 'openai', 'azure', 'azure-endpoint'])
 const ASSIGNED_PREFIX = 'assigned:'
 
+// Dedicated Claude (Anthropic) pool for Bioenergetic Analysis Animator (#NIBI, #IIBA, #EFBAP).
+// Stored encrypted under synthetic user_id '__pool:ba' in user_api_keys, with default daily limit
+// in access_settings. Never exposed to browsers; only used via /access/check for tagged members.
+export const BA_TAGS = ['#NIBI', '#IIBA', '#EFBAP']
+const BA_TAG_SET = new Set(BA_TAGS)
+const BA_POOL_USER_ID = '__pool:ba'
+const BA_POOL_LIMIT_KEY = 'ba_pool_daily_limit_usd'
+const DEFAULT_BA_DAILY_LIMIT_USD = 2
+
+export function parseGroupTags(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return []
+  const parts = s.split(/[\s,;]+/)
+  const out = []
+  const seen = new Set()
+  for (let p of parts) {
+    p = p.trim().toUpperCase()
+    if (!p) continue
+    if (!p.startsWith('#')) p = '#' + p
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  }
+  return out
+}
+
+export function hasBaTag(groupTags) {
+  const list = Array.isArray(groupTags) ? groupTags : parseGroupTags(groupTags)
+  return list.some((t) => BA_TAG_SET.has(t))
+}
+
+async function userProfile(env, userId) {
+  const row = await env.DB
+    .prepare('SELECT email, Role, group_tags FROM config WHERE user_id = ?1 LIMIT 1')
+    .bind(userId)
+    .first()
+  const groupTags = parseGroupTags(row?.group_tags)
+  const role = row?.Role || null
+  const roleLower = String(role || '').toLowerCase()
+  return {
+    email: row?.email || null,
+    role,
+    isSuperadmin: roleLower === 'superadmin',
+    isAdmin: roleLower === 'admin' || roleLower === 'superadmin',
+    groupTags,
+    isBaMember: hasBaTag(groupTags),
+  }
+}
+
+export async function getBaPoolStatus(env) {
+  await ensureSchema(env)
+  const [keyRowData, limitRow] = await Promise.all([
+    env.DB.prepare(
+      'SELECT display_name, updated_at, last_used FROM user_api_keys WHERE user_id = ?1 AND provider = ?2 AND enabled = 1 LIMIT 1',
+    ).bind(BA_POOL_USER_ID, 'anthropic').first(),
+    env.DB.prepare('SELECT value, updated_by, updated_at FROM access_settings WHERE key = ?1 LIMIT 1')
+      .bind(BA_POOL_LIMIT_KEY).first(),
+  ])
+  const parsedLimit = limitRow?.value != null ? Number(limitRow.value) : DEFAULT_BA_DAILY_LIMIT_USD
+  const dailyLimitUsd = Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : DEFAULT_BA_DAILY_LIMIT_USD
+  const setBy = keyRowData?.display_name && String(keyRowData.display_name).startsWith(ASSIGNED_PREFIX)
+    ? String(keyRowData.display_name).slice(ASSIGNED_PREFIX.length)
+    : (limitRow?.updated_by || null)
+  return {
+    configured: Boolean(keyRowData),
+    provider: 'anthropic',
+    tags: BA_TAGS,
+    dailyLimitUsd,
+    setBy,
+    updatedAt: keyRowData?.updated_at || limitRow?.updated_at || null,
+    lastUsed: keyRowData?.last_used || null,
+  }
+}
+
+/** PUT /admin/ba-pool { apiKey?, dailyLimitUsd? } — Superadmin sets/rotates BA Claude key and/or daily limit. */
+export async function putBaPool(env, admin, body) {
+  await ensureSchema(env)
+  const actor = admin.email || admin.userId
+  const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+  const hasLimit = body.dailyLimitUsd !== undefined && body.dailyLimitUsd !== null && body.dailyLimitUsd !== ''
+  if (!apiKey && !hasLimit) {
+    return { status: 400, body: { error: 'Provide apiKey and/or dailyLimitUsd' } }
+  }
+  if (hasLimit) {
+    const limit = Number(body.dailyLimitUsd)
+    if (!Number.isFinite(limit) || limit < 0 || limit > 1000) {
+      return { status: 400, body: { error: 'dailyLimitUsd must be a number from 0 to 1000' } }
+    }
+    await env.DB.prepare(`
+      INSERT INTO access_settings (key, value, updated_by, updated_at)
+      VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
+      .bind(BA_POOL_LIMIT_KEY, String(limit), actor)
+      .run()
+  }
+  if (apiKey) {
+    await storeUserApiKey(env, BA_POOL_USER_ID, 'anthropic', apiKey, {
+      keyName: `BA Animator Claude key (${BA_TAGS.join(' ')})`,
+      displayName: `${ASSIGNED_PREFIX}${actor}`,
+    })
+    await logKeyEvent(env, BA_POOL_USER_ID, 'anthropic', 'ba_pool_saved', actor)
+  }
+  return { status: 200, body: { success: true, baPool: await getBaPoolStatus(env) } }
+}
+
+/** DELETE /admin/ba-pool — Superadmin removes the BA group Claude key. */
+export async function deleteBaPool(env, admin) {
+  await ensureSchema(env)
+  const actor = admin.email || admin.userId
+  await deleteUserApiKey(env, BA_POOL_USER_ID, 'anthropic')
+  await logKeyEvent(env, BA_POOL_USER_ID, 'anthropic', 'ba_pool_removed', actor)
+  return { status: 200, body: { success: true, baPool: await getBaPoolStatus(env) } }
+}
+
 let schemaReady = false
 async function ensureSchema(env) {
   if (schemaReady) return
@@ -121,23 +237,57 @@ export async function checkAccess(env, userId, provider) {
     'SELECT daily_limit_usd FROM provider_access WHERE user_id = ?1 AND provider = ?2 LIMIT 1',
   ).bind(userId, provider).first()
   const row = KEYLESS.has(provider) ? null : await keyRow(env, userId, provider)
-  const out = {
+  if (row) {
+    const out = {
+      enforced: true,
+      granted: true,
+      source: isAssigned(row.display_name) ? 'admin' : 'user',
+      keySource: 'assigned',
+      dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : null,
+      apiKey: null,
+      keyMissing: false,
+    }
+    if (KEY_OVER_BINDING.has(provider)) {
+      try {
+        out.apiKey = await getUserApiKey(env, userId, row.provider)
+      } catch {
+        out.keyMissing = true
+      }
+    }
+    return out
+  }
+
+  // Dedicated BA group Claude key fallback for #NIBI, #IIBA, #EFBAP members without their own key.
+  if (provider === 'anthropic') {
+    const [profile, baPool] = await Promise.all([userProfile(env, userId), getBaPoolStatus(env)])
+    if (profile.isBaMember && baPool.configured) {
+      const out = {
+        enforced: true,
+        granted: true,
+        source: 'ba_group',
+        keySource: 'ba_pool',
+        dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : baPool.dailyLimitUsd,
+        apiKey: null,
+        keyMissing: false,
+      }
+      try {
+        out.apiKey = await getUserApiKey(env, BA_POOL_USER_ID, 'anthropic')
+      } catch {
+        out.keyMissing = true
+      }
+      return out
+    }
+  }
+
+  return {
     enforced: true,
-    granted: Boolean(row),
-    source: row ? (isAssigned(row.display_name) ? 'admin' : 'user') : null,
-    keySource: row ? 'assigned' : null,
+    granted: false,
+    source: null,
+    keySource: null,
     dailyLimitUsd: g && g.daily_limit_usd != null ? g.daily_limit_usd : null,
     apiKey: null,
     keyMissing: false,
   }
-  if (row && KEY_OVER_BINDING.has(provider)) {
-    try {
-      out.apiKey = await getUserApiKey(env, userId, row.provider)
-    } catch {
-      out.keyMissing = true
-    }
-  }
-  return out
 }
 
 /** The Superadmin behind X-API-Token, or a ready error response. */
@@ -161,8 +311,8 @@ export const hideAssigned = (keys) => keys.filter((k) => !isAssigned(k.displayNa
 /** GET /admin/access — every user, every grant, and every assigned key's dates (never the key). */
 export async function listAccess(env) {
   await ensureSchema(env)
-  const [users, grants, keys, events] = await Promise.all([
-    env.DB.prepare(`SELECT user_id, email, display_name, Role FROM config
+  const [users, grants, keys, events, baPool] = await Promise.all([
+    env.DB.prepare(`SELECT user_id, email, display_name, Role, group_tags FROM config
                     WHERE user_id IS NOT NULL AND email IS NOT NULL ORDER BY lower(email)`).all(),
     env.DB.prepare(`SELECT user_id, provider, allowed, key_source, daily_limit_usd, granted_by, updated_at
                     FROM provider_access`).all(),
@@ -170,11 +320,14 @@ export async function listAccess(env) {
                     WHERE provider IN ('anthropic','openai','grok','google','perplexity','azure')`).all(),
     env.DB.prepare(`SELECT e.user_id, c.email, e.provider, e.action, e.actor, e.at FROM api_key_events e
                     LEFT JOIN config c ON c.user_id = e.user_id ORDER BY e.id DESC LIMIT 200`).all(),
+    getBaPoolStatus(env),
   ])
   return {
     providers: ACCESS_PROVIDERS,
+    baPool,
     users: (users.results || []).map((u) => ({
       userId: u.user_id, email: u.email, name: u.display_name || null, role: u.Role || null,
+      groupTags: parseGroupTags(u.group_tags),
     })),
     grants: (grants.results || []).map((g) => ({
       userId: g.user_id, provider: g.provider, allowed: Boolean(g.allowed), keySource: g.key_source,
@@ -265,20 +418,37 @@ export async function isAssignedKey(env, userId, provider) {
  */
 export async function myAccess(env, userId) {
   await ensureSchema(env)
-  const [limits, keys] = await Promise.all([
+  const [limits, keys, profile, baPool] = await Promise.all([
     env.DB.prepare(`SELECT provider, daily_limit_usd FROM provider_access WHERE user_id = ?1`).bind(userId).all(),
     env.DB.prepare(`SELECT provider, display_name, updated_at, last_used FROM user_api_keys WHERE user_id = ?1
                     AND provider IN ('anthropic','openai','grok','google','gemini','perplexity','azure','azure-endpoint')`).bind(userId).all(),
+    userProfile(env, userId),
+    getBaPoolStatus(env),
   ])
-  // Access follows the key: a provider is open when a key for it exists (theirs or the administrator's).
+  // Access follows the key: a provider is open when a key for it exists (theirs, administrator's, or BA group Claude pool).
   const has = new Set((keys.results || []).map((k) => k.provider))
   if (has.has('gemini')) has.add('google')
   const limitOf = Object.fromEntries((limits.results || []).map((l) => [l.provider, l.daily_limit_usd]))
+  const baEligible = profile.isBaMember
+  const baAnthropicGrant = !has.has('anthropic') && baEligible && baPool.configured
   return {
     providers: ACCESS_PROVIDERS,
-    grants: ACCESS_PROVIDERS.map((p) => ({
-      provider: p, allowed: has.has(p), dailyLimitUsd: limitOf[p] ?? null,
-    })),
+    groupTags: profile.groupTags,
+    isBaMember: baEligible,
+    baPool: {
+      configured: baPool.configured,
+      eligible: baEligible,
+      dailyLimitUsd: baPool.dailyLimitUsd,
+      tags: baPool.tags,
+    },
+    grants: ACCESS_PROVIDERS.map((p) => {
+      if (p === 'anthropic' && baAnthropicGrant) {
+        return { provider: p, allowed: true, source: 'ba_group', dailyLimitUsd: limitOf[p] ?? baPool.dailyLimitUsd }
+      }
+      return {
+        provider: p, allowed: has.has(p), dailyLimitUsd: limitOf[p] ?? null,
+      }
+    }),
     keys: (keys.results || []).map((k) => isAssigned(k.display_name)
       ? { provider: k.provider === 'gemini' ? 'google' : k.provider, assigned: true, updatedAt: null, lastUsed: null }
       : { provider: k.provider === 'gemini' ? 'google' : k.provider, assigned: false, updatedAt: k.updated_at, lastUsed: k.last_used }),
