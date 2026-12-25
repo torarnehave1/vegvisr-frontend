@@ -101,6 +101,156 @@ export async function runCompositionTool(env, { actor, tool, input = {} }) {
   return { ok: true, result: data.result ?? {} }
 }
 
+// ── Change named layers only (2026-12-25) ────────────────────────────────────────────────────────
+//
+// vemotion_save_composition takes the WHOLE composition, so changing one number in one layer meant
+// the client had to send every layer again (a 36-layer dot film is ~27 000 characters; the change
+// was ~50). changeCompositionLayers loads the stored composition HERE, applies the named changes,
+// and saves it back through the same save tool — so the gate and the meta merge are still the one
+// implementation in agent-worker, and every layer that is not named is stored back exactly as it was.
+
+const SETTINGS_KEYS = ['duration', 'fps', 'width', 'height', 'fontFamily']
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/** Index of the layer a reference names: its id first, otherwise its name when exactly one layer has it. */
+function findLayer(layers, ref) {
+  const key = String(ref ?? '').trim()
+  if (!key) return { error: 'a layer reference is empty' }
+  const byId = layers.findIndex((l) => l?.id === key)
+  if (byId >= 0) return { index: byId }
+  const byName = layers.map((l, i) => (l?.name === key ? i : -1)).filter((i) => i >= 0)
+  if (byName.length === 1) return { index: byName[0] }
+  if (byName.length > 1) return { error: `${byName.length} layers are named "${key}" — use the layer id` }
+  return { error: `no layer with id or name "${key}"` }
+}
+
+/** Shallow merge: a null value removes the key. */
+function mergeInto(target, patch) {
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete target[k]
+    else target[k] = v
+  }
+}
+
+/**
+ * Apply named layer changes to a copy of `composition`. Pure. All or nothing: any problem and
+ * nothing is changed. Order: remove, update, add, settings.
+ *   update:   [{ layer, properties?, set? }]   properties merges into layer.properties, set into the layer
+ *   add:      [{ layer: {id, type, …}, before?, after? }]   default: on top (end of the list)
+ *   remove:   [ref]
+ *   settings: { duration?, fps?, width?, height?, fontFamily? }
+ */
+export function applyLayerChanges(composition, { update = [], add = [], remove = [], settings } = {}) {
+  const problems = []
+  if (!isPlainObject(composition) || !Array.isArray(composition.layers)) return { ok: false, problems: ['the stored composition has no layers'] }
+  if (!Array.isArray(update) || !Array.isArray(add) || !Array.isArray(remove)) return { ok: false, problems: ['update, add and remove must be lists'] }
+  if (!update.length && !add.length && !remove.length && !(isPlainObject(settings) && Object.keys(settings).length)) {
+    return { ok: false, problems: ['nothing to change: give update, add, remove or settings'] }
+  }
+  const next = JSON.parse(JSON.stringify(composition))
+  const layers = next.layers
+  const before = new Map(layers.map((l) => [l?.id, JSON.stringify(l)]))
+  const removed = []
+  const added = []
+
+  for (const ref of remove) {
+    const f = findLayer(layers, ref)
+    if (f.error) { problems.push(`remove: ${f.error}`); continue }
+    removed.push(layers[f.index].id)
+    layers.splice(f.index, 1)
+  }
+
+  for (const item of update) {
+    if (!isPlainObject(item)) { problems.push('update: each entry is { layer, properties?, set? }'); continue }
+    const f = findLayer(layers, item.layer)
+    if (f.error) { problems.push(`update: ${f.error}`); continue }
+    const layer = layers[f.index]
+    const hasProps = item.properties !== undefined
+    const hasSet = item.set !== undefined
+    if (!hasProps && !hasSet) { problems.push(`update "${item.layer}": give properties or set`); continue }
+    if (hasProps) {
+      if (!isPlainObject(item.properties)) { problems.push(`update "${item.layer}": properties must be an object`); continue }
+      if (!isPlainObject(layer.properties)) layer.properties = {}
+      mergeInto(layer.properties, item.properties)
+    }
+    if (hasSet) {
+      if (!isPlainObject(item.set)) { problems.push(`update "${item.layer}": set must be an object`); continue }
+      if ('id' in item.set) { problems.push(`update "${item.layer}": a layer's id cannot be changed`); continue }
+      if ('properties' in item.set) { problems.push(`update "${item.layer}": change properties with "properties", not "set"`); continue }
+      mergeInto(layer, item.set)
+    }
+  }
+
+  for (const item of add) {
+    const layer = isPlainObject(item) ? item.layer : null
+    if (!isPlainObject(layer) || !String(layer.id || '').trim() || !String(layer.type || '').trim()) {
+      problems.push('add: each entry is { layer: { id, type, … }, before?, after? }')
+      continue
+    }
+    if (layers.some((l) => l?.id === layer.id)) { problems.push(`add: a layer with id "${layer.id}" already exists — update it instead`); continue }
+    if (item.before !== undefined && item.after !== undefined) { problems.push(`add "${layer.id}": give before or after, not both`); continue }
+    let at = layers.length
+    if (item.before !== undefined || item.after !== undefined) {
+      const f = findLayer(layers, item.before ?? item.after)
+      if (f.error) { problems.push(`add "${layer.id}": ${f.error}`); continue }
+      at = item.before !== undefined ? f.index : f.index + 1
+    }
+    layers.splice(at, 0, JSON.parse(JSON.stringify(layer)))
+    added.push(layer.id)
+  }
+
+  const settingsChanged = []
+  if (settings !== undefined) {
+    if (!isPlainObject(settings)) problems.push('settings must be an object')
+    else {
+      for (const [k, v] of Object.entries(settings)) {
+        if (!SETTINGS_KEYS.includes(k)) { problems.push(`settings: "${k}" is not one of ${SETTINGS_KEYS.join(', ')}`); continue }
+        if (JSON.stringify(next[k]) !== JSON.stringify(v)) { next[k] = v; settingsChanged.push(k) }
+      }
+    }
+  }
+
+  if (problems.length) return { ok: false, problems }
+  const changed = layers.filter((l) => before.has(l?.id) && before.get(l.id) !== JSON.stringify(l)).map((l) => l.id)
+  const untouched = layers.filter((l) => before.has(l?.id) && before.get(l.id) === JSON.stringify(l)).length
+  return { ok: true, composition: next, changed, added, removed, settingsChanged, untouched }
+}
+
+/** Load a stored composition, change only the named layers, save it back through the one save tool. */
+export async function changeCompositionLayers(env, { actor, compositionId, update, add, remove, settings }) {
+  const id = String(compositionId || '').trim()
+  if (!id) return fail(ERR.INVALID_INPUT, 'compositionId is required.')
+  const loaded = await runCompositionTool(env, { actor, tool: 'vemotion_get_composition', input: { compositionId: id } })
+  if (!loaded.ok) return loaded
+  const stored = loaded.result?.composition
+  const applied = applyLayerChanges(stored, { update, add, remove, settings })
+  if (!applied.ok) {
+    return fail(ERR.INVALID_INPUT, `Nothing was changed. ${applied.problems.map((p, i) => `${i + 1}. ${p}`).join(' ')}`, {
+      layers: Array.isArray(stored?.layers) ? stored.layers.map((l) => ({ id: l?.id, name: l?.name, type: l?.type })) : [],
+    })
+  }
+  if (!applied.changed.length && !applied.added.length && !applied.removed.length && !applied.settingsChanged.length) {
+    return { ok: true, compositionId: id, name: loaded.result?.name ?? null, saved: false, changed: [], added: [], removed: [], settingsChanged: [], untouched: applied.untouched, layerCount: applied.composition.layers.length, editorUrl: loaded.result?.editorUrl ?? null }
+  }
+  const input = { compositionId: id, composition: applied.composition }
+  if (loaded.result?.name) input.name = loaded.result.name
+  const saved = await runCompositionTool(env, { actor, tool: 'vemotion_save_composition', input })
+  if (!saved.ok) return saved
+  return {
+    ok: true,
+    compositionId: id,
+    name: saved.result?.name ?? loaded.result?.name ?? null,
+    saved: true,
+    changed: applied.changed,
+    added: applied.added,
+    removed: applied.removed,
+    settingsChanged: applied.settingsChanged,
+    untouched: applied.untouched,
+    layerCount: applied.composition.layers.length,
+    editorUrl: saved.result?.editorUrl ?? loaded.result?.editorUrl ?? null,
+  }
+}
+
 async function callVemotion(env, token, path, init = {}) {
   if (!env.VEMOTION_WORKER?.fetch) return fail(ERR.INTERNAL_ERROR, 'The VEMOTION_WORKER service binding is not configured on this worker.')
   let res

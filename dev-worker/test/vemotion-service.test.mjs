@@ -158,3 +158,126 @@ test('pixel grid queues a no-composition job with validated cols/colors', async 
   assert.equal((await vm.queuePixelGrid(env, { actor: ALICE, imageUrl: 'https://x/a.png', cols: 500 })).code, gs.ERR.INVALID_INPUT)
   assert.equal(env.VEMOTION_WORKER.calls.length, 1)
 })
+
+// ── vemotion_change_layers (2026-12-25): change the named layers, leave the rest as stored ──────
+
+const FILM = () => ({
+  duration: 10, fps: 30, width: 1080, height: 1920,
+  meta: { audioTrack: { sampleRate: 30, mono: [0.1, 0.2] } },
+  layers: [
+    { id: 'bg', type: 'shape', name: 'Background', properties: { color: '#000' } },
+    { id: 'arms', type: 'dot-field', name: 'Body flow, arms', properties: { count: 180, radius: 3.6, xFormula: 'x0+i' } },
+    { id: 'voice1', type: 'audio', name: 'Charon voice 1', startTime: 1, properties: { r2Url: 'https://x/a.wav', volume: 1 } },
+  ],
+})
+
+test('applyLayerChanges: only the named layer changes, by id or by unique name; null removes a key', () => {
+  const film = FILM()
+  const r = vm.applyLayerChanges(film, { update: [{ layer: 'Body flow, arms', properties: { radius: 5, xFormula: null }, set: { startTime: 2 } }] })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.changed, ['arms'])
+  assert.equal(r.untouched, 2)
+  const arms = r.composition.layers[1]
+  assert.deepEqual(arms.properties, { count: 180, radius: 5 })
+  assert.equal(arms.startTime, 2)
+  assert.deepEqual(r.composition.layers[0], film.layers[0])
+  assert.deepEqual(r.composition.layers[2], film.layers[2])
+  assert.deepEqual(r.composition.meta, film.meta, 'meta rides along untouched')
+  assert.equal(film.layers[1].properties.radius, 3.6, 'the input is not mutated')
+})
+
+test('applyLayerChanges: add before/after/on top, remove, settings', () => {
+  const r = vm.applyLayerChanges(FILM(), {
+    remove: ['voice1'],
+    add: [
+      { layer: { id: 'legs', type: 'dot-field', properties: { count: 1 } }, before: 'arms' },
+      { layer: { id: 'head', type: 'dot-field', properties: { count: 1 } }, after: 'arms' },
+      { layer: { id: 'top', type: 'text', properties: { text: 'x' } } },
+    ],
+    settings: { duration: 12, fps: 30 },
+  })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.composition.layers.map((l) => l.id), ['bg', 'legs', 'arms', 'head', 'top'])
+  assert.deepEqual(r.added, ['legs', 'head', 'top'])
+  assert.deepEqual(r.removed, ['voice1'])
+  assert.deepEqual(r.settingsChanged, ['duration'], 'an unchanged setting is not reported')
+  assert.equal(r.composition.duration, 12)
+  assert.equal(r.untouched, 2)
+})
+
+test('applyLayerChanges: all or nothing — any problem and nothing is applied', () => {
+  for (const bad of [
+    {},
+    { update: [{ layer: 'nope', properties: { radius: 1 } }] },
+    { update: [{ layer: 'arms' }] },
+    { update: [{ layer: 'arms', set: { id: 'other' } }] },
+    { update: [{ layer: 'arms', set: { properties: {} } }] },
+    { add: [{ layer: { id: 'arms', type: 'text' } }] },
+    { add: [{ layer: { type: 'text' } }] },
+    { add: [{ layer: { id: 'n', type: 'text' }, before: 'bg', after: 'arms' }] },
+    { remove: ['ghost'] },
+    { settings: { layers: [] } },
+    { update: [{ layer: 'arms', properties: { radius: 9 } }, { layer: 'ghost', properties: { a: 1 } }] },
+  ]) {
+    const r = vm.applyLayerChanges(FILM(), bad)
+    assert.equal(r.ok, false, JSON.stringify(bad))
+    assert.ok(r.problems.length >= 1)
+    assert.equal(r.composition, undefined)
+  }
+  const twins = FILM()
+  twins.layers[2].name = 'Background'
+  assert.equal(vm.applyLayerChanges(twins, { remove: ['Background'] }).ok, false, 'an ambiguous name is refused')
+})
+
+function filmWorld(saveAnswer) {
+  const { env, raw } = freshDb()
+  seedUsers(raw)
+  env.AGENT_WORKER = new Recorder((u, b) => {
+    if (b.tool === 'vemotion_get_composition') return j({ success: true, result: { compositionId: 'comp_x', name: 'Film', composition: FILM(), editorUrl: 'https://vemotion.vegvisr.org/?compositionId=comp_x' } })
+    return saveAnswer ? saveAnswer(b) : j({ success: true, result: { compositionId: 'comp_x', name: 'Film', editorUrl: 'https://vemotion.vegvisr.org/?compositionId=comp_x' } })
+  })
+  return env
+}
+
+test('changeCompositionLayers: loads, changes one layer, saves the whole stored film back through the save tool', async () => {
+  const env = filmWorld()
+  const r = await vm.changeCompositionLayers(env, { actor: ALICE, compositionId: 'comp_x', update: [{ layer: 'arms', properties: { radius: 5 } }] })
+  assert.equal(r.ok, true)
+  assert.equal(r.saved, true)
+  assert.deepEqual(r.changed, ['arms'])
+  assert.equal(r.untouched, 2)
+  assert.equal(r.layerCount, 3)
+  assert.deepEqual(env.AGENT_WORKER.calls.map((c) => c.body.tool), ['vemotion_get_composition', 'vemotion_save_composition'])
+  const sent = env.AGENT_WORKER.calls[1].body.input
+  assert.equal(sent.compositionId, 'comp_x')
+  assert.equal(sent.name, 'Film')
+  const want = FILM()
+  want.layers[1].properties.radius = 5
+  assert.deepEqual(sent.composition, want, 'everything not named goes back exactly as stored, meta included')
+})
+
+test('changeCompositionLayers: a problem saves nothing and lists the layers that exist', async () => {
+  const env = filmWorld()
+  const r = await vm.changeCompositionLayers(env, { actor: ALICE, compositionId: 'comp_x', update: [{ layer: 'arm', properties: { radius: 5 } }] })
+  assert.equal(r.ok, false)
+  assert.equal(r.code, gs.ERR.INVALID_INPUT)
+  assert.match(r.message, /Nothing was changed/)
+  assert.deepEqual(r.layers.map((l) => l.id), ['bg', 'arms', 'voice1'])
+  assert.equal(env.AGENT_WORKER.calls.length, 1, 'no save call')
+})
+
+test('changeCompositionLayers: values already stored → no save; the gate refusing the result is passed on', async () => {
+  const same = filmWorld()
+  const r = await vm.changeCompositionLayers(same, { actor: ALICE, compositionId: 'comp_x', update: [{ layer: 'arms', properties: { radius: 3.6 } }] })
+  assert.equal(r.ok, true)
+  assert.equal(r.saved, false)
+  assert.equal(same.AGENT_WORKER.calls.length, 1)
+
+  const refused = filmWorld(() => j({ success: false, error: '1. layer arms: unknown property colour' }, 400))
+  const r2 = await vm.changeCompositionLayers(refused, { actor: ALICE, compositionId: 'comp_x', update: [{ layer: 'arms', properties: { colour: 'red' } }] })
+  assert.equal(r2.ok, false)
+  assert.match(r2.message, /unknown property colour/)
+
+  const r3 = await vm.changeCompositionLayers(filmWorld(), { actor: ALICE, compositionId: ' ' })
+  assert.equal(r3.ok, false)
+})

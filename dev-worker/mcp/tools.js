@@ -3338,7 +3338,8 @@ ${result.warnings.join('\n')}` : ''),
       'with vemotion_get_composition first, never rebuild from memory. A composition in the wrong ' +
       'property names, keyframes on the video clock, or text off the canvas is REFUSED with a ' +
       'numbered list of what to fix. For an Instagram reel use width 1080, height 1920. Saving ' +
-      'does not render: use render_vemotion_for_instagram. Requires the graph:write scope.',
+      'does not render: use render_vemotion_for_instagram. To edit a few layers of a saved ' +
+      'composition use vemotion_change_layers instead — it sends only the change. Requires the graph:write scope.',
     inputSchema: {
       name: z.string().optional().describe('Title in the VEmotion library.'),
       compositionId: z.string().optional().describe('Update this composition in place. Omit to create a new one.'),
@@ -3436,6 +3437,67 @@ ${result.warnings.join('\n')}` : ''),
     outputSchema: { success: z.boolean(), result: AnyObject },
     annotations: READ_ONLY,
   })
+
+  // Change named layers only (2026-12-25). The save tool takes the whole composition; this one
+  // loads the stored one on the server, changes the layers that are named and saves it back through
+  // the same gate — the caller sends the change, not the film.
+  const LayerObject = z.record(z.string(), z.any())
+  server.registerTool(
+    'vemotion_change_layers',
+    {
+      title: 'Change named layers of a VEmotion composition',
+      description:
+        'Change ONLY the named layers of a saved composition; every other layer is stored back ' +
+        'exactly as it was, and you do not send them. Prefer this to vemotion_save_composition for ' +
+        'any edit of an existing composition: send the change, not the whole film. A layer is ' +
+        'named by its id, or by its name when that name is unique. `update`: [{ layer, properties?, ' +
+        'set? }] — `properties` merges into the layer\'s properties (e.g. { radius: 4, xFormula: ' +
+        '"…" }), `set` merges into the layer itself (name, position, size, startTime, layerDuration, ' +
+        'animations); a null value removes that key. `add`: [{ layer: { id, type, … }, before?, ' +
+        'after? }] — default on top. `remove`: [layer]. `settings`: { duration, fps, width, height, ' +
+        'fontFamily }. All or nothing: one problem and nothing is changed; the answer then lists ' +
+        'the layers that exist. The result is checked by the same gate as vemotion_save_composition. ' +
+        'Returns which layers changed and how many were left untouched. Requires the graph:write scope.',
+      inputSchema: {
+        compositionId: z.string().min(1).describe('The saved composition to change.'),
+        update: z.array(z.object({
+          layer: z.string().min(1).describe('Layer id, or its name when unique.'),
+          properties: LayerObject.optional().describe('Merged into layer.properties. null removes a key.'),
+          set: LayerObject.optional().describe('Merged into the layer itself (not id, not properties). null removes a key.'),
+        })).optional(),
+        add: z.array(z.object({
+          layer: LayerObject.describe('A full layer: { id, type, name, position, size, properties, … }.'),
+          before: z.string().optional().describe('Put it under this layer (earlier in the list).'),
+          after: z.string().optional().describe('Put it right above this layer.'),
+        })).optional(),
+        remove: z.array(z.string().min(1)).optional().describe('Layers to delete, by id or unique name.'),
+        settings: LayerObject.optional().describe('duration, fps, width, height, fontFamily.'),
+      },
+      outputSchema: { success: z.boolean(), result: AnyObject },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const { auth, env, props } = getContext()
+      const scopeErr = requireScope(auth, 'graph:write')
+      if (scopeErr) return scopeErr
+      const actor = actorFromAuth(auth, props)
+      if (!actor) return err(gs.ERR.UNAUTHENTICATED, 'No authenticated user on this request.')
+      const r = await vemotion.changeCompositionLayers(env, { ...(args || {}), actor })
+      if (!r.ok) return fromService(r)
+      const { ok: _o, ...result } = r
+      const parts = []
+      if (result.changed.length) parts.push(`changed ${result.changed.join(', ')}`)
+      if (result.added.length) parts.push(`added ${result.added.join(', ')}`)
+      if (result.removed.length) parts.push(`removed ${result.removed.join(', ')}`)
+      if (result.settingsChanged.length) parts.push(`settings ${result.settingsChanged.join(', ')}`)
+      return ok(
+        { success: true, result },
+        result.saved
+          ? `Composition ${result.compositionId}: ${parts.join('; ')}. ${result.untouched} other layer(s) untouched. ${result.editorUrl || ''}`.trim()
+          : `Composition ${result.compositionId}: the stored layers already had these values — nothing saved.`,
+      )
+    },
+  )
 
   // The Add Layer tabs' media (2026-10-19): what a person picks from in the Images, Video and Audio
   // tabs, and the file facts a layer needs. Agent-Builder's own executors, forwarded like the rest.
@@ -13378,6 +13440,7 @@ export const TOOL_NAMES = [
   'list_vemotion_library',
   'get_vemotion_library_item',
   'check_vemotion_composition',
+  'vemotion_change_layers',
   'preview_vemotion_frames',
   'album_list',
   'get_album_images',
