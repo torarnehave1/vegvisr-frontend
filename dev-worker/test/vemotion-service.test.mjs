@@ -281,3 +281,30 @@ test('changeCompositionLayers: values already stored → no save; the gate refus
   const r3 = await vm.changeCompositionLayers(filmWorld(), { actor: ALICE, compositionId: ' ' })
   assert.equal(r3.ok, false)
 })
+
+test('applyLayerChanges: defs merge into meta.defs beside the stored meta; null removes; bad ones are refused', () => {
+  const film = FILM()
+  film.meta.defs = { open: 'smooth(1,2,time)', old: '1' }
+  const r = vm.applyLayerChanges(film, { defs: { armAngle: ' 0.15+2.25*open ', old: null, open: 'smooth(1,2,time)' } })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.defsChanged, ['armAngle', 'old'], 'an unchanged name is not reported')
+  assert.deepEqual(r.composition.meta.defs, { open: 'smooth(1,2,time)', armAngle: '0.15+2.25*open' })
+  assert.deepEqual(r.composition.meta.audioTrack, film.meta.audioTrack, 'the rest of meta is kept')
+  assert.equal(r.untouched, 3)
+  for (const bad of [{ 'two words': '1' }, { sin: '2' }, { time: '2' }, { a: 'pow(2,3)^2' }, { a: '' }, { a: 5 }]) {
+    assert.equal(vm.applyLayerChanges(FILM(), { defs: bad }).ok, false, JSON.stringify(bad))
+  }
+  const noMeta = FILM(); delete noMeta.meta
+  assert.deepEqual(vm.applyLayerChanges(noMeta, { defs: { a: 'i*2' } }).composition.meta, { defs: { a: 'i*2' } })
+})
+
+test('changeCompositionLayers: a named value and the layer that uses it are saved in one call', async () => {
+  const env = filmWorld()
+  const r = await vm.changeCompositionLayers(env, { actor: ALICE, compositionId: 'comp_x', defs: { sway: 'sin(time)*20' }, update: [{ layer: 'arms', properties: { xFormula: 'x0+i+sway' } }] })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.defsChanged, ['sway'])
+  assert.deepEqual(r.changed, ['arms'])
+  const sent = env.AGENT_WORKER.calls[1].body.input.composition
+  assert.deepEqual(sent.meta.defs, { sway: 'sin(time)*20' })
+  assert.deepEqual(sent.meta.audioTrack, FILM().meta.audioTrack)
+})

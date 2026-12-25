@@ -3455,7 +3455,11 @@ ${result.warnings.join('\n')}` : ''),
         '"…" }), `set` merges into the layer itself (name, position, size, startTime, layerDuration, ' +
         'animations); a null value removes that key. `add`: [{ layer: { id, type, … }, before?, ' +
         'after? }] — default on top. `remove`: [layer]. `settings`: { duration, fps, width, height, ' +
-        'fontFamily }. All or nothing: one problem and nothing is changed; the answer then lists ' +
+        'fontFamily }. `defs`: { name: "formula" } — NAMED VALUES, stored in composition.meta.defs: ' +
+        'every dot-field formula of the composition may use such a name as a variable, and a named ' +
+        'value may use other named values (no cycles) and the whole dot-field vocabulary (i, time, ' +
+        'rnd, m, …). Write a long expression ONCE as a named value and keep the layer formulas ' +
+        'short; null removes a name. All or nothing: one problem and nothing is changed; the answer then lists ' +
         'the layers that exist. The result is checked by the same gate as vemotion_save_composition. ' +
         'Returns which layers changed and how many were left untouched. Requires the graph:write scope.',
       inputSchema: {
@@ -3472,6 +3476,7 @@ ${result.warnings.join('\n')}` : ''),
         })).optional(),
         remove: z.array(z.string().min(1)).optional().describe('Layers to delete, by id or unique name.'),
         settings: LayerObject.optional().describe('duration, fps, width, height, fontFamily.'),
+        defs: z.record(z.string(), z.string().nullable()).optional().describe('Named values for dot-field formulas, merged into composition.meta.defs: { armAngle: "0.15+2.25*open" }. null removes a name.'),
       },
       outputSchema: { success: z.boolean(), result: AnyObject },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
@@ -3490,6 +3495,7 @@ ${result.warnings.join('\n')}` : ''),
       if (result.added.length) parts.push(`added ${result.added.join(', ')}`)
       if (result.removed.length) parts.push(`removed ${result.removed.join(', ')}`)
       if (result.settingsChanged.length) parts.push(`settings ${result.settingsChanged.join(', ')}`)
+      if (result.defsChanged.length) parts.push(`named values ${result.defsChanged.join(', ')}`)
       return ok(
         { success: true, result },
         result.saved

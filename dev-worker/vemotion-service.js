@@ -111,6 +111,15 @@ export async function runCompositionTool(env, { actor, tool, input = {} }) {
 
 const SETTINGS_KEYS = ['duration', 'fps', 'width', 'height', 'fontFamily']
 const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+// Named values (composition.meta.defs) — the same rules as VEmotion's dotField.ts cleanFormulaDefs,
+// which silently ignores what breaks them; here a broken one is refused so the caller hears of it.
+const DEF_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+const FORMULA_SAFE = /^[0-9+\-*/%().,\s_a-zA-Z]+$/
+const FORMULA_BUILT_INS = [
+  't', 'p', 'start', 'end', 'duration', 'x0', 'y0', 'w', 'h', 'amp', 'ampL', 'ampR', 'time',
+  'i', 'n', 'u', 'rnd', 'rnd2', 'm', 'r',
+  'sin', 'cos', 'tan', 'abs', 'min', 'max', 'pow', 'sqrt', 'pi', 'floor', 'smooth',
+]
 
 /** Index of the layer a reference names: its id first, otherwise its name when exactly one layer has it. */
 function findLayer(layers, ref) {
@@ -139,13 +148,16 @@ function mergeInto(target, patch) {
  *   add:      [{ layer: {id, type, …}, before?, after? }]   default: on top (end of the list)
  *   remove:   [ref]
  *   settings: { duration?, fps?, width?, height?, fontFamily? }
+ *   defs:     { name: "formula" | null }   merged into composition.meta.defs — the named values every
+ *             dot-field formula may use (VEmotion dotField.ts); null removes a name
  */
-export function applyLayerChanges(composition, { update = [], add = [], remove = [], settings } = {}) {
+export function applyLayerChanges(composition, { update = [], add = [], remove = [], settings, defs } = {}) {
   const problems = []
   if (!isPlainObject(composition) || !Array.isArray(composition.layers)) return { ok: false, problems: ['the stored composition has no layers'] }
   if (!Array.isArray(update) || !Array.isArray(add) || !Array.isArray(remove)) return { ok: false, problems: ['update, add and remove must be lists'] }
-  if (!update.length && !add.length && !remove.length && !(isPlainObject(settings) && Object.keys(settings).length)) {
-    return { ok: false, problems: ['nothing to change: give update, add, remove or settings'] }
+  const hasKeys = (v) => isPlainObject(v) && Object.keys(v).length > 0
+  if (!update.length && !add.length && !remove.length && !hasKeys(settings) && !hasKeys(defs)) {
+    return { ok: false, problems: ['nothing to change: give update, add, remove, settings or defs'] }
   }
   const next = JSON.parse(JSON.stringify(composition))
   const layers = next.layers
@@ -210,27 +222,48 @@ export function applyLayerChanges(composition, { update = [], add = [], remove =
     }
   }
 
+  const defsChanged = []
+  if (defs !== undefined) {
+    if (!isPlainObject(defs)) problems.push('defs must be an object of name: "formula" (null removes a name)')
+    else {
+      const meta = isPlainObject(next.meta) ? next.meta : {}
+      const current = isPlainObject(meta.defs) ? { ...meta.defs } : {}
+      for (const [name, value] of Object.entries(defs)) {
+        if (!DEF_NAME.test(name)) { problems.push(`defs: "${name}" is not a plain name (letters, digits, _; not starting with a digit)`); continue }
+        if (FORMULA_BUILT_INS.includes(name)) { problems.push(`defs: "${name}" is already part of the formula vocabulary — choose another name`); continue }
+        if (value === null) {
+          if (name in current) { delete current[name]; defsChanged.push(name) }
+          continue
+        }
+        if (typeof value !== 'string' || !value.trim()) { problems.push(`defs: "${name}" must be a formula (a non-empty string) or null`); continue }
+        if (!FORMULA_SAFE.test(value.trim())) { problems.push(`defs: "${name}" may only hold letters, digits, + - * / % ( ) and commas — no ^, use pow(a, b)`); continue }
+        if (current[name] !== value.trim()) { current[name] = value.trim(); defsChanged.push(name) }
+      }
+      if (defsChanged.length) next.meta = { ...meta, defs: current }
+    }
+  }
+
   if (problems.length) return { ok: false, problems }
   const changed = layers.filter((l) => before.has(l?.id) && before.get(l.id) !== JSON.stringify(l)).map((l) => l.id)
   const untouched = layers.filter((l) => before.has(l?.id) && before.get(l.id) === JSON.stringify(l)).length
-  return { ok: true, composition: next, changed, added, removed, settingsChanged, untouched }
+  return { ok: true, composition: next, changed, added, removed, settingsChanged, defsChanged, untouched }
 }
 
 /** Load a stored composition, change only the named layers, save it back through the one save tool. */
-export async function changeCompositionLayers(env, { actor, compositionId, update, add, remove, settings }) {
+export async function changeCompositionLayers(env, { actor, compositionId, update, add, remove, settings, defs }) {
   const id = String(compositionId || '').trim()
   if (!id) return fail(ERR.INVALID_INPUT, 'compositionId is required.')
   const loaded = await runCompositionTool(env, { actor, tool: 'vemotion_get_composition', input: { compositionId: id } })
   if (!loaded.ok) return loaded
   const stored = loaded.result?.composition
-  const applied = applyLayerChanges(stored, { update, add, remove, settings })
+  const applied = applyLayerChanges(stored, { update, add, remove, settings, defs })
   if (!applied.ok) {
     return fail(ERR.INVALID_INPUT, `Nothing was changed. ${applied.problems.map((p, i) => `${i + 1}. ${p}`).join(' ')}`, {
       layers: Array.isArray(stored?.layers) ? stored.layers.map((l) => ({ id: l?.id, name: l?.name, type: l?.type })) : [],
     })
   }
-  if (!applied.changed.length && !applied.added.length && !applied.removed.length && !applied.settingsChanged.length) {
-    return { ok: true, compositionId: id, name: loaded.result?.name ?? null, saved: false, changed: [], added: [], removed: [], settingsChanged: [], untouched: applied.untouched, layerCount: applied.composition.layers.length, editorUrl: loaded.result?.editorUrl ?? null }
+  if (!applied.changed.length && !applied.added.length && !applied.removed.length && !applied.settingsChanged.length && !applied.defsChanged.length) {
+    return { ok: true, compositionId: id, name: loaded.result?.name ?? null, saved: false, changed: [], added: [], removed: [], settingsChanged: [], defsChanged: [], untouched: applied.untouched, layerCount: applied.composition.layers.length, editorUrl: loaded.result?.editorUrl ?? null }
   }
   const input = { compositionId: id, composition: applied.composition }
   if (loaded.result?.name) input.name = loaded.result.name
@@ -245,6 +278,7 @@ export async function changeCompositionLayers(env, { actor, compositionId, updat
     added: applied.added,
     removed: applied.removed,
     settingsChanged: applied.settingsChanged,
+    defsChanged: applied.defsChanged,
     untouched: applied.untouched,
     layerCount: applied.composition.layers.length,
     editorUrl: saved.result?.editorUrl ?? loaded.result?.editorUrl ?? null,
