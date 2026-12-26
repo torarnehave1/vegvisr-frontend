@@ -746,6 +746,48 @@ describe('graph_index: the whole collection in one call', () => {
     assert.equal(refused.code, gs.ERR.INVALID_INPUT)
   })
 
+  test('headerImage rule: ![Header|…] first, then a markdown-image path, then a regular ![…] in info; https only', async () => {
+    const { env } = freshDb()
+    const { client } = await connect(env, ALICE_RW)
+    const mk = async (title, nodes) => {
+      const g = await callOk(client, 'create_graph', { title, metaArea: '#RULE' })
+      for (const node of nodes) await callOk(client, 'add_node', { graphId: g.graphId, node })
+      return g.graphId
+    }
+    // 1 wins: the ![Header|…] address, even when a markdown-image path and a regular image exist too.
+    const one = await mk('Regel 1', [
+      { label: 'Portrett', type: 'fulltext', info: '## Ada\n### Forsker\n\n![Ada](https://cdn.example.test/ada.jpg)\n\nTekst' },
+      { label: 'Cover', type: 'markdown-image', path: 'https://cdn.example.test/cover.jpg' },
+      { label: 'Header', type: 'fulltext', info: '![Header|height: 200px](https://cdn.example.test/header.jpg)\n\nTekst' },
+    ])
+    // 2: the path of the first markdown-image node (a cover), with no ![Header.
+    const two = await mk('Regel 2', [
+      { label: 'Cover', type: 'markdown-image', path: 'https://cdn.example.test/cover2.jpg', info: '![Cover](https://cdn.example.test/cover2-info.jpg)' },
+      { label: 'Tekst', type: 'fulltext', info: '![Figur](https://cdn.example.test/figur.jpg)' },
+    ])
+    // 3: a regular ![…] in info (a biography portrait), with neither ![Header nor markdown-image.
+    const three = await mk('Regel 3', [
+      { label: 'Biografi', type: 'fulltext', info: '## Grace\n### Matematiker\n\n![Grace](https://cdn.example.test/grace.jpg)\n\nTekst' },
+    ])
+    // Only non-https addresses: null.
+    const none = await mk('Ikke https', [
+      { label: 'Cover', type: 'markdown-image', path: 'http://cdn.example.test/cover.jpg' },
+      { label: 'Biografi', type: 'fulltext', info: '## Linus\n\n![Linus](http://cdn.example.test/linus.jpg)' },
+    ])
+    // A portfolio-image is still not a header image.
+    const course = await mk('Kurs', [
+      { label: 'Kursbilde', type: 'portfolio-image', path: 'https://cdn.example.test/kurs.jpg' },
+    ])
+    const idx = await callOk(client, 'graph_index', {})
+    const by = Object.fromEntries(idx.graphs.map((g) => [g.graphId, g]))
+    assert.equal(by[one].headerImage, 'https://cdn.example.test/header.jpg')
+    assert.equal(by[two].headerImage, 'https://cdn.example.test/cover2.jpg')
+    assert.equal(by[three].headerImage, 'https://cdn.example.test/grace.jpg')
+    assert.equal(by[none].headerImage, null)
+    assert.equal(by[course].headerImage, null)
+    assert.equal(by[course].image, 'https://cdn.example.test/kurs.jpg')
+  })
+
   test('nodeType keeps the graphs holding that type, in any meta area, and returns their nodes whole', async () => {
     const { env } = freshDb()
     const { client } = await connect(env, ALICE_RW)
