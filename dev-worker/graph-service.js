@@ -2907,6 +2907,26 @@ export function headerImageOf(text) {
   return m ? m[1] : null
 }
 
+// The address of a regular ![…](address) element, read from the first ![ in the text; only https
+// addresses are passed on. Step 3 of the graph_index headerImage rule (2026-12-26).
+export function markdownImageOf(text) {
+  const m = /^!\[[^\]]*\]\(\s*(https:\/\/[^)\s]+)\s*\)/.exec(typeof text === 'string' ? text : '')
+  return m ? m[1] : null
+}
+
+// The graph_index headerImage rule (2026-12-26), in order:
+//  1. the address in the first ![Header|…](address) of a node's info,
+//  2. the path of the first markdown-image node (https only), e.g. a cover or a portrait node,
+//  3. the address of the first regular ![…](address) in a node's info, e.g. a biography portrait.
+// Null when none of the three gives an https address.
+export function headerImageByRule(row) {
+  const header = headerImageOf(row.header_md)
+  if (header) return header
+  const p = typeof row.md_image_path === 'string' ? row.md_image_path.trim() : ''
+  if (/^https:\/\//.test(p)) return p
+  return markdownImageOf(row.first_md_img)
+}
+
 export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeType = null, includeNodes = false, graphIds = null, actor }) {
   if (!actor) return fail(ERR.UNAUTHENTICATED, 'Authentication required.')
   const all = scope === 'all'
@@ -3003,6 +3023,19 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
           FROM (SELECT value ->> '$.info' AS i FROM json_each(j, '$.nodes'))
           WHERE instr(i, '![Header') > 0
           LIMIT 1) END AS header_md,
+        -- Steps 2 and 3 of the headerImage rule (see headerImageByRule), each read only when the
+        -- graph's JSON can hold it, like the ![Header guard above (2026-12-26).
+        CASE WHEN instr(data, 'markdown-image') > 0 THEN (
+          SELECT value ->> '$.path'
+          FROM json_each(j, '$.nodes')
+          WHERE value ->> '$.type' = 'markdown-image'
+            AND value ->> '$.path' LIKE 'https://%'
+          LIMIT 1) END AS md_image_path,
+        CASE WHEN instr(data, '![') > 0 THEN (
+          SELECT substr(i, instr(i, '!['), 900)
+          FROM (SELECT value ->> '$.info' AS i FROM json_each(j, '$.nodes'))
+          WHERE instr(i, '![') > 0
+          LIMIT 1) END AS first_md_img,
         created_date,
         updated_at${nodeCols}
       FROM (SELECT *, ${dataSql} AS j FROM knowledge_graphs)`
@@ -3131,10 +3164,13 @@ export async function graphIndex(env, { scope = 'mine', metaArea = null, nodeTyp
     // (architect 2026-12-05: a graph with a header needs no extra node to get a card picture),
     // exactly as /getknowgraphsummaries picks portfolioImagePath. A map draws it on a course (2026-11-16).
     image: typeof r.image_path === 'string' && r.image_path ? r.image_path : headerImageOf(r.header_md),
-    // The graph's header image: the address in the first ![Header|…](address) of its nodes, as
-    // the viewers show it on top of the graph. A map draws it inside the graph's circle when
-    // the circle is large on screen (2026-11-19). Null: no node has a header image.
-    headerImage: headerImageOf(r.header_md),
+    // The graph's header image, by the headerImage rule (headerImageByRule): the address in the
+    // first ![Header|…](address) of its nodes, as the viewers show it on top of the graph; else
+    // the path of its first markdown-image node; else the first regular ![…](address) in a node's
+    // info (2026-12-26). A map draws it inside the graph's circle when the circle is large on
+    // screen (2026-11-19). Null: none of the three gives an image. The card image above keeps
+    // its own rule (portfolio-image, else the ![Header|…] address).
+    headerImage: headerImageByRule(r),
     // The node's own stamp only; the caller merges it with the publish registry, as the lists do.
     publishedDomainsCsv: r.published_domains_csv || '',
     ...(includeNodes
