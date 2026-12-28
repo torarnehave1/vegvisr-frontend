@@ -2411,9 +2411,8 @@ var index_default = {
           url: messageType === "voice" ? audioUrl : mediaUrl,
           messageType
         }, result.meta.last_row_id);
-        const isSuperadmin = auth.role === "Superadmin";
-        if (isSuperadmin) {
-          console.log("[Push] Superadmin sending message, triggering push notifications");
+        // Membership and posting permission have already been verified above.
+        if (!botUserId) {
           ctx.waitUntil((async () => {
             try {
               const group = await env.CHAT_DB.prepare(
@@ -2445,8 +2444,6 @@ var index_default = {
               console.error("[Push] Error in background task:", err);
             }
           })());
-        } else {
-          console.log("[Push] User role is", auth.role, "- skipping push notification");
         }
         return jsonResponse({
           success: true,
