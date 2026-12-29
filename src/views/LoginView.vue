@@ -70,14 +70,14 @@
       <p class="small text-muted">We need to verify your phone before continuing.</p>
       <form @submit.prevent="handleSendCode">
         <div class="mb-3">
-          <label for="phone" class="form-label">Phone (Norway, 8 digits)</label>
+          <label for="phone" class="form-label">Mobile number (add country code outside Norway, e.g. +34)</label>
           <input
             type="tel"
             class="form-control"
             id="phone"
             v-model="phone"
-            inputmode="numeric"
-            pattern="[0-9]{8}"
+            inputmode="tel"
+            pattern="\+?[0-9 ]{8,18}"
             :disabled="sendingCode"
             required
           />
@@ -486,7 +486,13 @@ async function handleSendCode() {
     const payload = { email: email.value, phone: phone.value }
     const res = await fetch('https://sms-gateway.torarnehave.workers.dev/api/auth/phone/send-code', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        // Required by the gateway when the account has no phone number yet.
+        ...(pendingUser.value.emailVerificationToken
+          ? { 'X-API-Token': pendingUser.value.emailVerificationToken }
+          : {}),
+      },
       body: JSON.stringify(payload),
     })
 
