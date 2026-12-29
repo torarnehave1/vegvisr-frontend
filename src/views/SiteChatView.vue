@@ -241,7 +241,7 @@ import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/userStore'
 import { useBranding } from '@/composables/useBranding'
-import { API_CONFIG } from '@/config/api'
+import { API_CONFIG, ownerHeaders } from '@/config/api'
 import SiteChatMessagesView from '@/components/SiteChatMessagesView.vue'
 import SiteChatGroupInfo from '@/components/SiteChatGroupInfo.vue'
 import HamburgerMenu from '@/components/HamburgerMenu.vue'
@@ -616,6 +616,7 @@ const createRoom = async () => {
       // Fetching user_id for room creation
       const response = await fetch(
         `${API_CONFIG.baseUrl}/userdata?email=${encodeURIComponent(userStore.email)}`,
+        { headers: ownerHeaders() },
       )
       const userData = await response.json()
 

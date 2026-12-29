@@ -1,3 +1,5 @@
+import { accessLevel, callerFrom, isOwner, limitUserdata } from './userdata-access.js'
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
@@ -226,8 +228,8 @@ export default {
           phoneVerifiedAt: row.phone_verified_at || null,
           data: parsedData,
         }
-        console.log('Returning response for GET /userdata:', JSON.stringify(response, null, 2))
-        return new Response(JSON.stringify(response), {
+        const level = await accessLevel(db, request, email)
+        return new Response(JSON.stringify(limitUserdata(response, level)), {
           status: 200,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         })
@@ -366,8 +368,14 @@ export default {
       try {
         const db = env.vegvisr_org
         const body = await request.json()
-        console.log('Received PUT /userdata request:', JSON.stringify(body, null, 2))
         const { email, data, profileimage, appPassword, saveAppPassword } = body
+
+        if (!(await isOwner(db, request, email))) {
+          return new Response(JSON.stringify({ error: 'Sign in to change this account' }), {
+            status: 401,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          })
+        }
 
         // Validate required fields
         if (!email || !data) {
@@ -606,19 +614,17 @@ export default {
 
         const db = env.vegvisr_org
 
-        // Idempotent: if user already exists, return their data
+        // Open to anyone, so it only says whether the account was created. Never the login token:
+        // that would hand an account to anybody who knows the e-mail address.
         const existing = await db
-          .prepare('SELECT user_id, email, emailVerificationToken, Role FROM config WHERE email = ?')
+          .prepare('SELECT email FROM config WHERE email = ?')
           .bind(email)
           .first()
         if (existing) {
           return new Response(JSON.stringify({
             success: true,
             created: false,
-            user_id: existing.user_id,
             email: existing.email,
-            emailVerificationToken: existing.emailVerificationToken,
-            role: existing.Role,
           }), {
             status: 200,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -639,9 +645,7 @@ export default {
         return new Response(JSON.stringify({
           success: true,
           created: true,
-          user_id,
           email,
-          emailVerificationToken,
           role: 'Realtime',
         }), {
           status: 201,
@@ -659,8 +663,9 @@ export default {
     // Admin: register a user directly (Superadmin only)
     if (pathname === '/admin/register-user' && request.method === 'POST') {
       try {
-        const callerRole = (request.headers.get('x-user-role') || '').trim()
-        if (callerRole !== 'Superadmin') {
+        // The role comes from the caller's token. An x-user-role header proves nothing.
+        const caller = await callerFrom(env.vegvisr_org, request)
+        if (caller?.role !== 'Superadmin') {
           return new Response(JSON.stringify({ error: 'Superadmin role required' }), {
             status: 403,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' },

@@ -535,8 +535,11 @@ async function handleVerifyCode() {
     }
 
     const nowSeconds = Math.floor(Date.now() / 1000)
+    // The login token is only handed out once the code is accepted, so fetch the account again.
+    const verifiedUser = await fetchUserContext(email.value)
     userStore.setUser({
       ...pendingUser.value,
+      ...verifiedUser,
       phone: data.phone || phone.value,
       phoneVerifiedAt: nowSeconds,
     })

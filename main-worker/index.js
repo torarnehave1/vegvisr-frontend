@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid' // Import UUID library
 import { SignJWT } from 'jose' // Import jose for JWT handling
+import { accessLevel, isOwner, limitUserdata } from '../dash-worker/userdata-access.js'
 
 // Middleware to add CORS headers
 function addCorsHeaders(response) {
@@ -7,7 +8,7 @@ function addCorsHeaders(response) {
   response.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
   response.headers.set(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Requested-With',
+    'Content-Type, Authorization, X-Requested-With, X-API-Token',
   )
   response.headers.set('Access-Control-Max-Age', '86400')
   return response
@@ -425,8 +426,6 @@ export default {
                 .setExpirationTime('730d') // Set expiration time to 2 years
                 .sign(jwtSecret)
 
-              console.log('Generated JWT Token:', jwtToken)
-
               const redirectTarget =
                 url.searchParams.get('redirect') || 'https://www.vegvisr.org/user'
               const redirectUrl = (() => {
@@ -623,6 +622,13 @@ export default {
 
         const db = env.vegvisr_org // Access the D1 database binding
 
+        // The JWT payload is readable by anyone who holds it, and it carries the login token.
+        if ((await accessLevel(db, request, userEmail)) === 'public') {
+          return addCorsHeaders(
+            new Response(JSON.stringify({ error: 'Sign in first' }), { status: 401 }),
+          )
+        }
+
         try {
           // Retrieve the emailVerificationToken for the given email
           const query = `
@@ -650,8 +656,6 @@ export default {
             .setProtectedHeader({ alg: 'HS256' })
             .setExpirationTime('730d') // Set expiration time to 2 years
             .sign(jwtSecret)
-
-          console.log('Generated JWT Token:', jwtToken)
 
           // Return the JWT token to the client
           return addCorsHeaders(
@@ -946,7 +950,6 @@ export default {
 
         const query = `SELECT user_id, role, data, profileimage, emailVerificationToken, bio, phone, phone_verified_at FROM config WHERE email = ?;`
         const row = await db.prepare(query).bind(userEmail).first()
-        console.log('Database row:', row)
         if (!row) {
           return addCorsHeaders(
             new Response(
@@ -984,8 +987,10 @@ export default {
           phone: row.phone || null,
           phoneVerifiedAt: row.phone_verified_at || null,
         }
-        console.log('Sending response:', response)
-        return addCorsHeaders(new Response(JSON.stringify(response), { status: 200 }))
+        const level = await accessLevel(db, request, userEmail)
+        return addCorsHeaders(
+          new Response(JSON.stringify(limitUserdata(response, level)), { status: 200 }),
+        )
       }
 
       if (path === '/admin/users' && method === 'GET') {
@@ -1165,13 +1170,17 @@ export default {
       if (path === '/userdata' && method === 'PUT') {
         const db = env.vegvisr_org
         const body = await request.json()
-        console.log('📥 Received PUT /userdata request:', JSON.stringify(body, null, 2))
+        if (!(await isOwner(db, request, body?.email))) {
+          return addCorsHeaders(
+            new Response(JSON.stringify({ error: 'Sign in to change this account' }), { status: 401 }),
+          )
+        }
         console.log(
           '🔍 Checking for domainConfigs in body.data:',
           body.data?.domainConfigs ? 'FOUND' : 'NOT FOUND',
         )
         if (body.data?.domainConfigs) {
-          console.log('📋 Domain configs array:', JSON.stringify(body.data.domainConfigs, null, 2))
+          console.log('Domain configs:', body.data.domainConfigs.length)
         }
 
         const { email, bio, data, profileimage } = body
