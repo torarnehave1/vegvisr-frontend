@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { apiUrls } from '@/config/api'
+import { apiUrls, ownerHeaders } from '@/config/api'
 
 export const useDomainStore = defineStore('domain', {
   state: () => ({
@@ -73,7 +73,7 @@ export const useDomainStore = defineStore('domain', {
         // Step 1: Try to get domain list from user profile first
         let domainList = []
         try {
-          const response = await fetch(apiUrls.getUserData(userEmail))
+          const response = await fetch(apiUrls.getUserData(userEmail), { headers: ownerHeaders() })
           if (response.ok) {
             const userData = await response.json()
 
@@ -313,7 +313,7 @@ export const useDomainStore = defineStore('domain', {
     async updateUserProfile(userEmail) {
       try {
         // Get current user data
-        const currentResponse = await fetch(apiUrls.getUserData(userEmail))
+        const currentResponse = await fetch(apiUrls.getUserData(userEmail), { headers: ownerHeaders() })
         let currentData = {}
         if (currentResponse.ok) {
           currentData = await currentResponse.json()
@@ -340,7 +340,7 @@ export const useDomainStore = defineStore('domain', {
 
         const response = await fetch(apiUrls.updateUserData(), {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...ownerHeaders() },
           body: JSON.stringify(payload)
         })
 

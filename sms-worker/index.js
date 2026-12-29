@@ -7,7 +7,12 @@
  *   SMS_API_BASE_URL     - Base URL for SMS API
  *   CLICKSEND_USERNAME   - ClickSend account username (secret)
  *   CLICKSEND_API_KEY    - ClickSend API key (secret)
+ *   SMS_FROM_BY_COUNTRY  - Optional JSON of registered senders per country code,
+ *                          e.g. {"1":"+18335550100","90":"VEGVISR"} (see phone-numbers.js)
  */
+
+import { normalizePhoneNumber, senderFor } from './phone-numbers.js'
+import { hit, reset, HOUR, MAX_SENDS_PER_HOUR, MAX_VERIFY_ATTEMPTS } from './otp-limits.js'
 
 export default {
   async fetch(request, env, ctx) {
@@ -287,54 +292,6 @@ function normalizePhoneNumbers(input) {
   return [normalizePhoneNumber(input)].filter(num => num !== null)
 }
 
-function normalizePhoneNumber(phone) {
-  if (!phone) return null
-
-  let phoneStr = String(phone).trim()
-  if (!phoneStr) return null
-
-  // Remove common separators
-  const cleaned = phoneStr.replace(/[()\s-]/g, '')
-
-  // Extract digits only for length checks
-  const digits = cleaned.replace(/\D/g, '')
-
-  // Handle international style starting with +
-  if (cleaned.startsWith('+')) {
-    // keep plus and digits
-    if (cleaned.startsWith('+47')) {
-      return '+' + digits
-    }
-    // Other country codes are not allowed in this system (only Norway)
-    console.log(`Rejected non-Norwegian number (starts with +): ${phoneStr}`)
-    return null
-  }
-
-  // Handle international 00 prefix (e.g., 0047...)
-  if (cleaned.startsWith('00')) {
-    const after00 = digits.replace(/^00/, '')
-    if (after00.startsWith('47')) {
-      return '+' + after00
-    }
-    console.log(`Rejected non-Norwegian number (00 prefix but not 47): ${phoneStr}`)
-    return null
-  }
-
-  // If digits.length is 8 -> assume local Norwegian number and prepend +47
-  if (digits.length === 8) {
-    return '+47' + digits
-  }
-
-  // If digits length is 10 and starts with 47 -> add +
-  if (digits.length === 10 && digits.startsWith('47')) {
-    return '+' + digits
-  }
-
-  // If digits length matches other patterns, reject - we only support Norway (+47)
-  console.log(`Rejected phone number (unsupported format): ${phoneStr}`)
-  return null
-}
-
 async function sendSMSViaClickSend(recipients, message, sender, env) {
   const result = {
     success: false,
@@ -347,9 +304,17 @@ async function sendSMSViaClickSend(recipients, message, sender, env) {
     error: null
   }
 
+  // Countries that need a registered sender we do not have yet are never sent to ClickSend.
+  const ready = recipients.filter(phoneNumber => senderFor(phoneNumber, env).ready)
+  if (ready.length === 0) {
+    result.error = { code: 'COUNTRY_NOT_READY', message: 'SMS to this country is not available yet' }
+    return result
+  }
+
   try {
-    const messages = recipients.map(phoneNumber => ({
+    const messages = ready.map(phoneNumber => ({
       source: sender,
+      from: senderFor(phoneNumber, env).from,
       body: message,
       to: phoneNumber
     }))
@@ -385,17 +350,23 @@ async function sendSMSViaClickSend(recipients, message, sender, env) {
       const data = responseData.data || {}
       const messageDetails = data.messages || []
 
-      result.success = true
-      result.successfulSends = data.total_count || recipients.length
-      result.messageIds = messageDetails.map(msg => msg.message_id)
+      // HTTP 200 only means the request was read. Each message carries its own status, e.g.
+      // COUNTRY_NOT_ENABLED or INVALID_SENDER_ID.
+      const accepted = messageDetails.filter(msg => !msg.status || msg.status === 'SUCCESS')
+      result.success = messageDetails.length === 0 || accepted.length > 0
+      result.successfulSends = messageDetails.length === 0 ? ready.length : accepted.length
+      result.messageIds = accepted.map(msg => msg.message_id)
+      if (!result.success) {
+        result.error = { code: messageDetails[0].status, message: 'ClickSend did not accept the message' }
+      }
       result.totalPrice = data.total_price || 0
 
-      // We only send to Norway (+47). Ensure we report currency as NOK for clarity
+      // The ClickSend account is billed in NOK, whatever country the SMS goes to.
       // ClickSend may return USD; for the UI we force NOK label. No conversion is applied.
       result.currency = 'NOK'
       result.messages = messageDetails
 
-      console.log(`✅ SMS sent: ${result.successfulSends} recipients, ${result.totalPrice} ${result.currency}`)
+      console.log(`SMS accepted: ${result.successfulSends} of ${recipients.length} recipients, ${result.totalPrice} ${result.currency}`)
     } else {
       const errorMessage = responseData.response_msg || responseData.message || 'Unknown error'
       const errorCode = responseData.response_code || responseData.http_code || response.status
@@ -742,7 +713,10 @@ async function handleSendVerificationCode(request, env) {
     const phone = normalizePhoneNumber(body.phone)
 
     if (!phone) {
-      return jsonResponse({ error: 'A valid Norwegian phone number is required' }, 400)
+      return jsonResponse({ error: 'A valid mobile number from a supported country is required' }, 400)
+    }
+    if (!senderFor(phone, env).ready) {
+      return jsonResponse({ success: false, error: 'SMS to this country is not available yet' }, 400)
     }
 
     // Check if user exists - by email or phone
@@ -765,6 +739,25 @@ async function handleSendVerificationCode(request, env) {
       }, 404)
     }
 
+    // With an e-mail, the caller picks both the account and the phone. The code must only ever go
+    // to the number already on that account, otherwise anyone could move an account to their own
+    // phone. Changing a stored number is an admin task. An account with no number yet can add one
+    // while signed in (X-API-Token).
+    if (email) {
+      if (userRow.phone) {
+        if (normalizePhoneNumber(userRow.phone) !== phone) {
+          return jsonResponse({ success: false, error: 'This phone number does not match the account' }, 403)
+        }
+      } else if ((await resolveCaller(request, env)) !== email) {
+        return jsonResponse({ success: false, error: 'Sign in with the e-mail link before adding a phone number' }, 403)
+      }
+    }
+
+    const sends = await hit(env, 'send:' + (await sha256Hex(phone)), HOUR)
+    if (sends > MAX_SENDS_PER_HOUR) {
+      return jsonResponse({ success: false, error: 'Too many codes requested. Try again in an hour.' }, 429)
+    }
+
     // Generate verification code
     const code = generateVerificationCode()
     const codeHash = await sha256Hex(code)
@@ -772,13 +765,19 @@ async function handleSendVerificationCode(request, env) {
 
     // Update user record with verification code
     await env.VEGVISR_DB.prepare(
-      'UPDATE config SET phone = ?, phone_verified_at = NULL, phone_verification_code = ?, phone_verification_expires_at = ? WHERE email = ?'
+      // Asking for a code must not sign the person out elsewhere, so an unchanged number stays verified.
+      `UPDATE config SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
+         phone = ?1, phone_verification_code = ?2, phone_verification_expires_at = ?3 WHERE email = ?4`
     ).bind(phone, codeHash, expiresAt, userRow.email).run()
+    await reset(env, 'verify:' + (await sha256Hex(userRow.email)))
 
     // Send SMS via ClickSend
     const smsResult = await sendSMSViaClickSend(
       [phone],
-      `Your Vegvisr verification code is: ${code}`,
+      // The bound-domain line lets the Hallo call page fill in the code by itself.
+      body.halloCallWebOtp === true
+        ? `Your Hallo video call code is: ${code}\n\n@hallo.vegr.ai #${code}`
+        : `Your Vegvisr verification code is: ${code}`,
       'Vegvisr',
       env
     )
@@ -849,6 +848,12 @@ async function handleVerifyCode(request, env) {
     const now = Math.floor(Date.now() / 1000)
     if (row.phone_verification_expires_at < now) {
       return jsonResponse({ error: 'Verification code expired. Please request a new one.' }, 400)
+    }
+
+    // A 6-digit code can be guessed if the number of tries is unlimited.
+    const attempts = await hit(env, 'verify:' + (await sha256Hex(row.email)), HOUR)
+    if (attempts > MAX_VERIFY_ATTEMPTS) {
+      return jsonResponse({ error: 'Too many attempts. Please request a new code.' }, 429)
     }
 
     // Verify code hash
@@ -1777,7 +1782,7 @@ function getOpenAPISpec(url) {
     openapi: '3.0.3',
     info: {
       title: 'SMS Gateway Worker API',
-      description: 'SMS Gateway Worker using ClickSend for sending SMS messages. Supports Norwegian phone numbers (+47) only.',
+      description: 'SMS Gateway Worker using ClickSend for sending SMS messages. Supports Norway (+47), Spain (+34) and Italy (+39), plus USA (+1) and Turkey (+90) once a registered sender is configured.',
       version: '3.1.0',
       contact: {
         name: 'Vegvisr',
@@ -1821,7 +1826,7 @@ function getOpenAPISpec(url) {
       '/api/sms': {
         post: {
           summary: 'Send SMS',
-          description: 'Send SMS message to one or more Norwegian phone numbers via ClickSend',
+          description: 'Send SMS message to one or more phone numbers via ClickSend',
           operationId: 'sendSMS',
           tags: ['SMS'],
           requestBody: {
@@ -1837,7 +1842,7 @@ function getOpenAPISpec(url) {
                         { type: 'string', description: 'Single phone number' },
                         { type: 'array', items: { type: 'string' }, description: 'Array of phone numbers' }
                       ],
-                      description: 'Recipient phone number(s). Norwegian numbers only (+47).'
+                      description: 'Recipient phone number(s). Include the country code; 8 digits alone are read as Norwegian.'
                     },
                     recipients: {
                       type: 'array',
@@ -2228,7 +2233,7 @@ function getOpenAPISpec(url) {
                   required: ['phone'],
                   properties: {
                     email: { type: 'string', format: 'email', description: 'User email (optional for phone-only login)' },
-                    phone: { type: 'string', description: 'Norwegian phone number to verify' }
+                    phone: { type: 'string', description: 'Phone number to verify, with country code' }
                   }
                 },
                 example: {

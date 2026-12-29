@@ -217,7 +217,10 @@ async function requireAdmin(request, env) {
   const dashboardBase = String(env.DASHBOARD_BASE || 'https://dashboard.vegvisr.org').replace(/\/+$/, '');
   const fetcher = env._verifyFetch || fetch;
   try {
-    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`);
+    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`, {
+      // /userdata only returns the login token to its owner.
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (!res.ok) {
       return { ok: false, status: 401, error: 'Unable to verify session token' };
     }
@@ -1843,7 +1846,10 @@ async function requireAuthenticatedUser(request, env, url) {
   const dashboardBase = String(env.DASHBOARD_BASE || 'https://dashboard.vegvisr.org').replace(/\/+$/, '');
   const fetcher = env._verifyFetch || fetch;
   try {
-    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`);
+    const res = await fetcher(`${dashboardBase}/userdata?email=${encodeURIComponent(email)}`, {
+      // /userdata only returns the login token to its owner.
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (!res.ok) return { ok: false, status: 401, error: 'Unable to verify session token' };
     const userData = await res.json();
     if (!userData?.emailVerificationToken || !timingSafeEqual(token, userData.emailVerificationToken)) {

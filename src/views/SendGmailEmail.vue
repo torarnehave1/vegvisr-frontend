@@ -133,6 +133,7 @@
 
 <script setup>
 import { reactive, ref, onMounted } from 'vue'
+import { ownerHeaders } from '@/config/api'
 import { useRoute } from 'vue-router'
 import { useUserStore } from '@/stores/userStore'
 import { kgAuthHeaders } from '@/utils/kgAuth'
@@ -177,7 +178,9 @@ onMounted(() => {
 async function loadUserData() {
   if (!userStore.email) return
   try {
-    const res = await fetch(`${dashboardBase}/userdata?email=${encodeURIComponent(userStore.email)}`)
+    const res = await fetch(`${dashboardBase}/userdata?email=${encodeURIComponent(userStore.email)}`, {
+      headers: ownerHeaders(),
+    })
     const data = await res.json()
     if (!res.ok) throw new Error(data.error || 'Failed to load user data')
     userData.value = data
@@ -265,7 +268,7 @@ async function persistAliases(updatedAliases) {
   }
   const res = await fetch(`${dashboardBase}/userdata`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...ownerHeaders() },
     body: JSON.stringify(payload),
   })
   const result = await res.json().catch(() => ({}))

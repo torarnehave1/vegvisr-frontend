@@ -790,7 +790,7 @@ import { useUserStore } from '@/stores/userStore' // Import Pinia store
 import { usePortfolioStore } from '@/stores/portfolioStore' // Import portfolio store for meta areas
 import { marked } from 'marked' // Import marked.js
 import { useRouter } from 'vue-router' // Import router
-import { apiUrls } from '@/config/api' // Import API configuration
+import { apiUrls, ownerHeaders } from '@/config/api' // Import API configuration
 import BrandingModal from '@/components/BrandingModal.vue' // Import branding modal
 import AffiliateManagement from '@/components/AffiliateManagement.vue' // Import affiliate management
 import TokenManagement from '@/components/TokenManagement.vue' // Import token management
@@ -1024,7 +1024,7 @@ export default {
     },
     async fetchUserData() {
       try {
-        const response = await fetch(apiUrls.getUserData(this.email))
+        const response = await fetch(apiUrls.getUserData(this.email), { headers: ownerHeaders() })
         if (!response.ok) {
           throw new Error(`HTTP error! status: ${response.status}`)
         }
@@ -1187,6 +1187,7 @@ export default {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
+            ...ownerHeaders(),
           },
           body: JSON.stringify(payload),
         })

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { apiUrls } from '@/config/api'
+import { apiUrls, ownerHeaders } from '@/config/api'
 
 export const useUserStore = defineStore('user', {
   state: () => ({
@@ -536,7 +536,7 @@ export const useUserStore = defineStore('user', {
     async hydrateProfileImageFromConfig() {
       if (this.profileimage || !this.email) return null
       try {
-        const response = await fetch(apiUrls.getUserData(this.email))
+        const response = await fetch(apiUrls.getUserData(this.email), { headers: ownerHeaders() })
         if (!response.ok) return null
         const data = await response.json()
         if (data?.profileimage) {
@@ -558,7 +558,7 @@ export const useUserStore = defineStore('user', {
       try {
         console.log('🔄 Fetching user data from config table for:', this.email)
 
-        const response = await fetch(apiUrls.getUserData(this.email))
+        const response = await fetch(apiUrls.getUserData(this.email), { headers: ownerHeaders() })
         if (!response.ok) {
           console.error('❌ Failed to fetch user data:', response.status)
           return null

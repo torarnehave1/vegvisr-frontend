@@ -32,6 +32,16 @@ export const API_CONFIG = {
   },
 }
 
+// /userdata only gives private data to, and only takes changes from, the signed-in owner.
+export function ownerHeaders() {
+  try {
+    const token = JSON.parse(localStorage.getItem('user') || '{}').emailVerificationToken
+    return token ? { Authorization: `Bearer ${token}` } : {}
+  } catch {
+    return {}
+  }
+}
+
 // Helper function to build full API URLs
 export function getApiUrl(endpoint, params = {}, useKnowledgeWorker = false) {
   const baseUrl = useKnowledgeWorker ? API_CONFIG.knowledgeWorkerUrl : API_CONFIG.baseUrl
